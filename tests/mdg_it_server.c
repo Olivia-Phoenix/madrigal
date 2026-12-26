@@ -902,29 +902,53 @@ static void test_queue_cap_close(void)
                         "non-reading target\n");
                 g_failures++;
             } else {
-                sp_node *reply = NULL;
+                int attempts;
+                int got_after_cap = 0;
 
                 CHECK(log_contains_needle("error mdg_server:"));
                 CHECK(mdg_tc_is_ready(sender));
                 /* The server is still healthy and the target session was
-                 * removed: a new IQ to it gets service-unavailable. */
+                 * removed: a new IQ to it gets service-unavailable. A request
+                 * sent just before the overflow was detected may also have
+                 * been routed after the target was removed, so its error can
+                 * arrive first; drain replies until the after-cap one. */
                 snprintf(id, sizeof id, "after-cap");
                 if (send_forward_iq(sender, id, "admin@example.test/t",
-                                    "ping") != 0 ||
-                    mdg_tc_collect_stanza(sender, 3000, &reply) != 1) {
+                                    "ping") != 0) {
                     fprintf(stderr,
-                            "FAIL queue cap: no error reply after target "
+                            "FAIL queue cap: cannot send after target "
                             "close\n");
                     g_failures++;
                 } else {
-                    const char *type = sp_attr_local(reply, "type");
-                    const char *rid = sp_attr_local(reply, "id");
+                    for (attempts = 0; attempts < 4; attempts++) {
+                        sp_node *reply = NULL;
+                        const char *type;
+                        const char *rid;
 
-                    CHECK(reply->local != NULL &&
-                          strcmp(reply->local, "iq") == 0);
-                    CHECK(type != NULL && strcmp(type, "error") == 0);
-                    CHECK(rid != NULL && strcmp(rid, "after-cap") == 0);
-                    mdg_tc_stanza_free(reply);
+                        if (mdg_tc_collect_stanza(sender, 3000, &reply) != 1) {
+                            fprintf(stderr,
+                                    "FAIL queue cap: no error reply after "
+                                    "target close\n");
+                            g_failures++;
+                            break;
+                        }
+                        type = sp_attr_local(reply, "type");
+                        rid = sp_attr_local(reply, "id");
+                        if (rid != NULL && strcmp(rid, "after-cap") == 0) {
+                            CHECK(reply->local != NULL &&
+                                  strcmp(reply->local, "iq") == 0);
+                            CHECK(type != NULL &&
+                                  strcmp(type, "error") == 0);
+                            mdg_tc_stanza_free(reply);
+                            got_after_cap = 1;
+                            break;
+                        }
+                        /* Error for a request still in flight when the
+                         * target's queue overflow closed its connection. */
+                        CHECK(type != NULL && strcmp(type, "error") == 0);
+                        mdg_tc_stanza_free(reply);
+                    }
+                    CHECK(got_after_cap);
                 }
             }
         }
