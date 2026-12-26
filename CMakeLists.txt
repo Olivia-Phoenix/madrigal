@@ -59,7 +59,8 @@ add_library(madrigal_core STATIC
     src/mdg_jid.c
     src/mdg_stanza.c
     src/mdg_registry.c
-    src/mdg_router.c)
+    src/mdg_router.c
+    src/mdg_server.c)
 target_include_directories(madrigal_core PUBLIC src)
 target_link_libraries(madrigal_core PRIVATE xmppconnection xmpp_auth xmpp_platform
     xmpp_i18n op_hashtable)
@@ -106,4 +107,12 @@ if(MDG_BUILD_TESTS)
     target_link_libraries(test_mdg_router PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable)
     mdg_enable_warnings(test_mdg_router)
     add_test(NAME mdg_router COMMAND test_mdg_router)
+
+    add_executable(test_mdg_server_it tests/mdg_it_server.c tests/mdg_test_client.c tests/mdg_test_support.c)
+    target_link_libraries(test_mdg_server_it PRIVATE madrigal_core xmppconnection xmpp_auth xmpp_platform xmpp_i18n op_hashtable)
+    target_compile_definitions(test_mdg_server_it PRIVATE
+        MDG_BINARY="$<TARGET_FILE:madrigald>"
+        MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
+    mdg_enable_warnings(test_mdg_server_it)
+    add_test(NAME mdg_server_it COMMAND test_mdg_server_it)
 endif()

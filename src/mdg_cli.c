@@ -1,6 +1,7 @@
 #include "mdg_cli.h"
 
 #include "mdg_auth.h"
+#include "mdg_server.h"
 #include "mdg_settings.h"
 #include "xmpp_i18n.h"
 #include "xmpp_platform.h"
@@ -12,6 +13,7 @@
 #define MDG_CLI_RAW_PASSWORD_MAX 4096
 
 typedef enum {
+    MDG_CMD_RUN,
     MDG_CMD_BOOTSTRAP,
     MDG_CMD_ACCOUNT_ADD,
     MDG_CMD_ACCOUNT_PASSWORD
@@ -34,6 +36,9 @@ static void mdg_cli_usage(FILE *out)
     fputs("Usage: madrigald <command> [options]\n"
           "\n"
           "Commands:\n"
+          "  run --config PATH\n"
+          "      Run the server in the foreground (also accepted as\n"
+          "      'madrigald --config PATH').\n"
           "  bootstrap --config PATH --jid JID\n"
           "      Create the first admin account in the auth database. Reads\n"
           "      the password from the first line of standard input.\n"
@@ -80,7 +85,8 @@ static int mdg_cli_usage_error(const char *fmt, ...)
 }
 
 static mdg_parse_result mdg_parse_options(int argc, char **argv, int start,
-                                          int want_actor, mdg_cli_opts *opts)
+                                          int want_actor, int want_jid,
+                                          mdg_cli_opts *opts)
 {
     int i;
 
@@ -136,7 +142,7 @@ static mdg_parse_result mdg_parse_options(int argc, char **argv, int start,
         (void)mdg_cli_usage_error("missing required option '--config'");
         return MDG_PARSE_ERROR;
     }
-    if (!opts->jid) {
+    if (want_jid && !opts->jid) {
         (void)mdg_cli_usage_error("missing required option '--jid'");
         return MDG_PARSE_ERROR;
     }
@@ -337,11 +343,64 @@ done:
     return exit_code;
 }
 
+static int mdg_run_server(const mdg_cli_opts *opts)
+{
+    mdg_settings *settings = NULL;
+    mdg_config cfg;
+    char err[1024];
+    xa_db *db = NULL;
+    mdg_server *srv = NULL;
+    int code = 1;
+
+    err[0] = '\0';
+    if (mdg_settings_load_file(opts->config_path, &settings, err,
+                               sizeof err) != 0) {
+        mdg_cli_err("%s", err);
+        goto done;
+    }
+    if (mdg_config_resolve(settings, 1, &cfg, err, sizeof err) != 0) {
+        mdg_cli_err("%s", err);
+        goto done;
+    }
+    mdg_settings_free(settings);
+    settings = NULL;
+
+    mdg_log_set_level(cfg.log_level);
+    if (mdg_auth_open(cfg.auth_db, &db, err, sizeof err) != 0) {
+        mdg_cli_err("%s", err);
+        goto done;
+    }
+    if (mdg_auth_check_ready(db, cfg.domain, NULL, NULL, err, sizeof err) !=
+        0) {
+        mdg_cli_err("%s", err);
+        goto done;
+    }
+    srv = mdg_server_create(&cfg, db, err, sizeof err);
+    if (!srv) {
+        mdg_cli_err("%s", err);
+        goto done;
+    }
+    code = mdg_server_run(srv);
+    mdg_server_destroy(srv);
+    srv = NULL;
+
+done:
+    if (srv) {
+        mdg_server_destroy(srv);
+    }
+    if (db) {
+        mdg_auth_close(db);
+    }
+    mdg_settings_free(settings);
+    return code;
+}
+
 int mdg_cli_main(int argc, char **argv, FILE *in)
 {
     mdg_command cmd;
     int opt_start;
     int want_actor;
+    int want_jid = 1;
     mdg_cli_opts opts;
     mdg_parse_result pr;
 
@@ -357,7 +416,17 @@ int mdg_cli_main(int argc, char **argv, FILE *in)
         fflush(stdout);
         return 0;
     }
-    if (strcmp(argv[1], "bootstrap") == 0) {
+    if (strcmp(argv[1], "run") == 0) {
+        cmd = MDG_CMD_RUN;
+        opt_start = 2;
+        want_actor = 0;
+        want_jid = 0;
+    } else if (strcmp(argv[1], "--config") == 0) {
+        cmd = MDG_CMD_RUN;
+        opt_start = 1;
+        want_actor = 0;
+        want_jid = 0;
+    } else if (strcmp(argv[1], "bootstrap") == 0) {
         cmd = MDG_CMD_BOOTSTRAP;
         opt_start = 2;
         want_actor = 0;
@@ -386,12 +455,15 @@ int mdg_cli_main(int argc, char **argv, FILE *in)
         return mdg_cli_usage_error("unknown command '%s'", argv[1]);
     }
 
-    pr = mdg_parse_options(argc, argv, opt_start, want_actor, &opts);
+    pr = mdg_parse_options(argc, argv, opt_start, want_actor, want_jid, &opts);
     if (pr == MDG_PARSE_HELP) {
         return 0;
     }
     if (pr == MDG_PARSE_ERROR) {
         return 2;
+    }
+    if (cmd == MDG_CMD_RUN) {
+        return mdg_run_server(&opts);
     }
     return mdg_run_command(cmd, &opts, in);
 }

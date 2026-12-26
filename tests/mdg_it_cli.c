@@ -338,7 +338,9 @@ int main(void)
     /* usage errors */
     {
         const char *noargs[] = { MDG_BINARY, NULL };
+        const char *run_noargs[] = { MDG_BINARY, "run", NULL };
         const char *run_argv[] = { MDG_BINARY, "run", "--config", g_cfg, NULL };
+        const char *dash_cfg_no_val[] = { MDG_BINARY, "--config", NULL };
         const char *unknown_cmd[] = { MDG_BINARY, "frobnicate", NULL };
         const char *account_only[] = { MDG_BINARY, "account", NULL };
         const char *account_bad[] = { MDG_BINARY, "account", "delete", NULL };
@@ -357,7 +359,10 @@ int main(void)
                                       g_cfg,      "--jid", NULL };
 
         expect_cli("no args", noargs, NULL, 2, "Usage");
-        expect_cli("run unimplemented", run_argv, NULL, 2, "Usage");
+        expect_cli("run without --config", run_noargs, NULL, 2, "Usage");
+        expect_cli("--config without value", dash_cfg_no_val, NULL, 2, "Usage");
+        /* g_cfg has no TLS keys, so the server configuration is rejected. */
+        expect_cli("run with CLI-only config", run_argv, NULL, 1, "cert");
         expect_cli("unknown command", unknown_cmd, NULL, 2, "Usage");
         expect_cli("account without subcommand", account_only, NULL, 2,
                    "Usage");

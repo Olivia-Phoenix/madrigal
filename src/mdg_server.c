@@ -1,0 +1,1227 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#endif
+
+#include "mdg_server.h"
+
+#include "mdg_auth.h"
+#include "mdg_jid.h"
+#include "mdg_log.h"
+#include "mdg_registry.h"
+#include "mdg_router.h"
+#include "mdg_stanza.h"
+#include "xmpp_conn.h"
+#include "xmpp_io.h"
+#include "xmpp_platform.h"
+#include "xmpp_server.h"
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef _WIN32
+#include <sys/socket.h>
+#endif
+
+#define MDG_SRV_IN_CAP 16384u
+#define MDG_SRV_OUT_CAP (256u * 1024u)
+#define MDG_SRV_XM_OUT_CAP 16384u
+#define MDG_SRV_MAX_FILE (1024u * 1024u)
+#define MDG_SRV_DRAIN_MS 2000u
+#define MDG_SRV_COMPONENT "mdg_server"
+
+typedef struct mdg_conn mdg_conn;
+
+typedef enum { MDG_TIMER_CONN, MDG_TIMER_DRAIN } mdg_timer_kind;
+
+typedef struct {
+    mdg_timer_kind kind;
+    void *owner; /* mdg_conn * or mdg_server * */
+} mdg_timer_node;
+
+struct mdg_conn {
+    mdg_server *srv;
+    xp_stream *stream;
+    xm_conn *xm;
+    mdg_session *session;
+    unsigned char *in_buf;
+    size_t in_cap;
+    size_t in_off;
+    size_t in_len;
+    unsigned char *out_buf;
+    size_t out_cap;
+    size_t out_off;
+    size_t out_len;
+    char *xm_out;
+    size_t xm_out_cap;
+    int recv_pending;
+    int send_pending;
+    int peer_closed;
+    int peer_error;
+    int xm_closed;
+    int draining;
+    int close_submitted;
+    int needs_drive;
+    xp_timer *timer;
+    mdg_timer_node timer_node;
+    xa_scram_verifier scram;
+    mdg_conn *next;
+};
+
+struct mdg_server {
+    mdg_config cfg;
+    xa_db *db;
+    mdg_registry *registry;
+    mdg_router router;
+    xm_tls *tls;
+    xm_rng *rng;
+    xp_io *loop;
+    xp_listener *listener;
+    mdg_conn *conns;
+    int stopping;
+    int global_inited;
+    xp_timer *drain_timer;
+    mdg_timer_node drain_timer_node;
+};
+
+/* ---- small helpers ----------------------------------------------------- */
+
+static void mdg_srv_set_err(char *err, size_t err_cap, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (!err || err_cap == 0) {
+        return;
+    }
+    va_start(ap, fmt);
+    vsnprintf(err, err_cap, fmt, ap);
+    va_end(ap);
+    err[err_cap - 1] = '\0';
+}
+
+static const char *mdg_io_error_name(xp_io_error e)
+{
+    switch (e) {
+    case XP_IO_ERR_NONE: return "no error";
+    case XP_IO_ERR_INVALID: return "invalid argument";
+    case XP_IO_ERR_BUSY: return "busy";
+    case XP_IO_ERR_ADDRESS_IN_USE: return "address already in use";
+    case XP_IO_ERR_ACCESS: return "permission denied";
+    case XP_IO_ERR_REFUSED: return "connection refused";
+    case XP_IO_ERR_RESET: return "connection reset";
+    case XP_IO_ERR_TIMEOUT: return "timed out";
+    case XP_IO_ERR_NO_MEMORY: return "out of memory";
+    case XP_IO_ERR_SYSTEM: return "system error";
+    default: return "unknown error";
+    }
+}
+
+static int mdg_read_pem_file(const char *path, const char *label,
+                             unsigned char **out, size_t *out_len, char *err,
+                             size_t err_cap)
+{
+    FILE *f;
+    long size;
+    unsigned char *buf;
+    size_t got;
+
+    *out = NULL;
+    *out_len = 0;
+    f = fopen(path, "rb");
+    if (!f) {
+        mdg_srv_set_err(err, err_cap, "cannot open %s file '%s': %s", label,
+                        path, strerror(errno));
+        return -1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        mdg_srv_set_err(err, err_cap, "cannot read %s file '%s'", label, path);
+        return -1;
+    }
+    size = ftell(f);
+    if (size < 0 || (unsigned long)size > MDG_SRV_MAX_FILE ||
+        fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        mdg_srv_set_err(err, err_cap,
+                        "%s file '%s' is unreadable or larger than %u bytes",
+                        label, path, (unsigned)MDG_SRV_MAX_FILE);
+        return -1;
+    }
+    buf = (unsigned char *)malloc((size_t)size + 1);
+    if (!buf) {
+        fclose(f);
+        mdg_srv_set_err(err, err_cap, "out of memory");
+        return -1;
+    }
+    got = size > 0 ? fread(buf, 1, (size_t)size, f) : 0;
+    fclose(f);
+    if (got != (size_t)size) {
+        free(buf);
+        mdg_srv_set_err(err, err_cap, "cannot read %s file '%s'", label, path);
+        return -1;
+    }
+    buf[got] = '\0';
+    *out = buf;
+    *out_len = got;
+    return 0;
+}
+
+/* ---- forward declarations --------------------------------------------- */
+
+static void mdg_server_on_completion(void *user,
+                                     const xp_io_completion *completion);
+static void mdg_conn_drive(mdg_conn *c, unsigned ready);
+static void mdg_conn_free(mdg_conn *c);
+
+/* ---- connection timers and buffers ------------------------------------ */
+
+static void mdg_conn_cancel_timer(mdg_conn *c)
+{
+    if (c->timer) {
+        xp_io_timer_cancel(c->srv->loop, c->timer);
+        c->timer = NULL;
+    }
+}
+
+static void mdg_conn_arm_timer(mdg_conn *c)
+{
+    int ms;
+
+    if (c->timer) {
+        xp_io_timer_cancel(c->srv->loop, c->timer);
+        c->timer = NULL;
+    }
+    if (!c->xm || c->xm_closed) {
+        return;
+    }
+    ms = xm_next_timeout_ms(c->xm);
+    if (ms >= 0) {
+        uint64_t deadline =
+            xp_io_now_ms(c->srv->loop) + (uint64_t)(unsigned)ms;
+
+        c->timer = xp_io_timer_add(c->srv->loop, deadline, &c->timer_node);
+    }
+}
+
+static void mdg_conn_out_compact(mdg_conn *c)
+{
+    if (c->send_pending || c->out_off == 0) {
+        return;
+    }
+    if (c->out_len > 0) {
+        memmove(c->out_buf, c->out_buf + c->out_off, c->out_len);
+    }
+    c->out_off = 0;
+}
+
+/* ---- lifecycle --------------------------------------------------------- */
+
+static void mdg_conn_submit_close(mdg_conn *c)
+{
+    if (c->close_submitted) {
+        return;
+    }
+    mdg_conn_cancel_timer(c);
+    c->out_off = 0;
+    c->out_len = 0;
+    c->close_submitted = 1;
+    if (c->stream) {
+        xp_io_error e = xp_io_close(c->srv->loop, c->stream, c);
+        if (e != XP_IO_ERR_NONE) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "cannot close stream: %s", mdg_io_error_name(e));
+        }
+    }
+}
+
+static void mdg_conn_try_send(mdg_conn *c)
+{
+    if (!c->stream || c->close_submitted || c->send_pending ||
+        c->out_len == 0 || c->peer_error) {
+        return;
+    }
+    mdg_conn_out_compact(c);
+    if (xp_io_send(c->srv->loop, c->stream, c->out_buf + c->out_off,
+                   c->out_len, c) == XP_IO_ERR_NONE) {
+        c->send_pending = 1;
+    } else {
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT, "cannot submit send");
+        c->peer_error = 1;
+        c->out_off = 0;
+        c->out_len = 0;
+    }
+}
+
+static void mdg_conn_try_recv(mdg_conn *c)
+{
+    size_t unread;
+    size_t free_space;
+
+    if (!c->stream || !c->xm || c->xm_closed || c->draining ||
+        c->close_submitted || c->recv_pending || c->peer_closed ||
+        c->peer_error) {
+        return;
+    }
+    unread = c->in_len - c->in_off;
+    if (unread >= 1024) {
+        return;
+    }
+    if (c->in_off > 0) {
+        if (unread > 0) {
+            memmove(c->in_buf, c->in_buf + c->in_off, unread);
+        }
+        c->in_off = 0;
+        c->in_len = unread;
+    }
+    free_space = c->in_cap - c->in_len;
+    if (free_space < 1024) {
+        return;
+    }
+    if (xp_io_recv(c->srv->loop, c->stream, c->in_buf + c->in_len,
+                   free_space, c) == XP_IO_ERR_NONE) {
+        c->recv_pending = 1;
+    } else {
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT, "cannot submit receive");
+        c->peer_error = 1;
+    }
+}
+
+static void mdg_conn_release_session(mdg_conn *c)
+{
+    if (c->session) {
+        mdg_registry_release(c->srv->registry, c->session);
+        mdg_session_free(c->session);
+        c->session = NULL;
+    }
+}
+
+static void mdg_conn_force_close(mdg_conn *c, const char *reason)
+{
+    if (c->close_submitted) {
+        return;
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "closing connection: %s",
+            reason);
+    mdg_conn_cancel_timer(c);
+    if (c->xm) {
+        xm_destroy(c->xm);
+        c->xm = NULL;
+    }
+    c->xm_closed = 1;
+    c->draining = 1;
+    mdg_conn_release_session(c);
+    mdg_conn_submit_close(c);
+}
+
+static void mdg_conn_finalize_closed(mdg_conn *c)
+{
+    if (c->xm) {
+        xm_destroy(c->xm);
+        c->xm = NULL;
+    }
+    c->xm_closed = 1;
+    mdg_conn_cancel_timer(c);
+    mdg_conn_release_session(c);
+    c->draining = 1;
+    if (c->out_len > 0) {
+        mdg_conn_try_send(c);
+    } else {
+        mdg_conn_submit_close(c);
+    }
+}
+
+static void mdg_conn_schedule(mdg_conn *c)
+{
+    if (!c->xm || c->xm_closed || c->draining || c->close_submitted) {
+        return;
+    }
+    if (!c->peer_error) {
+        mdg_conn_try_recv(c);
+        if (!c->peer_error) {
+            mdg_conn_try_send(c);
+        }
+    }
+    if (c->peer_error) {
+        mdg_conn_force_close(c, "transport error");
+        return;
+    }
+    mdg_conn_arm_timer(c);
+}
+
+static void mdg_conn_drive(mdg_conn *c, unsigned ready)
+{
+    int guard = 0;
+
+    c->needs_drive = 0;
+    if (c->close_submitted) {
+        return;
+    }
+    if (!c->xm) {
+        if (c->draining) {
+            if (c->out_len > 0) {
+                mdg_conn_try_send(c);
+            } else {
+                mdg_conn_submit_close(c);
+            }
+        }
+        return;
+    }
+    while (c->xm && !c->xm_closed && guard < 256) {
+        size_t before = c->in_len - c->in_off;
+        unsigned want = 0;
+        unsigned r = ready;
+
+        if (before > 0 || c->peer_error) {
+            r |= XM_IO_READ;
+        }
+        guard++;
+        (void)xm_drive(c->xm, r, &want);
+        ready = 0;
+        if (c->xm_closed || !c->xm) {
+            break;
+        }
+        if (c->in_len > c->in_off && (want & XM_IO_READ) &&
+            c->in_len - c->in_off < before) {
+            continue;
+        }
+        break;
+    }
+    if (c->xm_closed) {
+        mdg_conn_finalize_closed(c);
+        return;
+    }
+    if (c->xm) {
+        mdg_conn_schedule(c);
+    }
+}
+
+static void mdg_conn_free(mdg_conn *c)
+{
+    mdg_server *srv = c->srv;
+    mdg_conn **link = &srv->conns;
+
+    if (c->timer && srv->loop) {
+        xp_io_timer_cancel(srv->loop, c->timer);
+        c->timer = NULL;
+    }
+    while (*link && *link != c) {
+        link = &(*link)->next;
+    }
+    if (*link == c) {
+        *link = c->next;
+    }
+    if (c->xm) {
+        xm_destroy(c->xm);
+        c->xm = NULL;
+    }
+    mdg_conn_release_session(c);
+    free(c->in_buf);
+    free(c->out_buf);
+    free(c->xm_out);
+    free(c);
+}
+
+/* ---- transport callbacks ---------------------------------------------- */
+
+static xm_io_status mdg_conn_transport_read(void *ctx, unsigned char *buf,
+                                            size_t cap, size_t *n)
+{
+    mdg_conn *c = (mdg_conn *)ctx;
+    size_t avail = c->in_len - c->in_off;
+
+    *n = 0;
+    if (avail > 0) {
+        size_t take = avail < cap ? avail : cap;
+
+        memcpy(buf, c->in_buf + c->in_off, take);
+        c->in_off += take;
+        if (c->in_off == c->in_len) {
+            c->in_off = 0;
+            c->in_len = 0;
+        }
+        *n = take;
+        return XM_IO_OK;
+    }
+    if (c->peer_error) {
+        return XM_IO_ERROR;
+    }
+    if (c->peer_closed) {
+        return XM_IO_EOF;
+    }
+    return XM_IO_AGAIN;
+}
+
+static xm_io_status mdg_conn_transport_write(void *ctx,
+                                             const unsigned char *buf,
+                                             size_t len, size_t *n)
+{
+    mdg_conn *c = (mdg_conn *)ctx;
+    size_t avail;
+    size_t take;
+
+    *n = 0;
+    if (len == 0) {
+        return XM_IO_OK;
+    }
+    if (c->peer_error) {
+        return XM_IO_ERROR;
+    }
+    mdg_conn_out_compact(c);
+    avail = c->out_cap - c->out_off - c->out_len;
+    if (avail == 0) {
+        return XM_IO_AGAIN;
+    }
+    take = len < avail ? len : avail;
+    memcpy(c->out_buf + c->out_off + c->out_len, buf, take);
+    c->out_len += take;
+    *n = take;
+    return XM_IO_OK;
+}
+
+/* ---- auth and bind callbacks ------------------------------------------ */
+
+static int mdg_conn_secret(void *ctx, const char *authcid, xm_sasl_mech mech,
+                           xm_secret *out)
+{
+    mdg_conn *c = (mdg_conn *)ctx;
+    mdg_server *srv = c->srv;
+    xm_sasl_mech lookup_mech;
+
+    if (!authcid || !out) {
+        return 1;
+    }
+    /* Channel-bound -PLUS variants use the same SCRAM verifier as the base
+     * mechanism; XmppConnection verifies the binding itself. */
+    switch (mech) {
+    case XM_SASL_SCRAM_SHA_256_PLUS:
+        lookup_mech = XM_SASL_SCRAM_SHA_256;
+        break;
+    case XM_SASL_SCRAM_SHA_1_PLUS:
+        lookup_mech = XM_SASL_SCRAM_SHA_1;
+        break;
+    case XM_SASL_SCRAM_SHA_256:
+    case XM_SASL_SCRAM_SHA_1:
+        lookup_mech = mech;
+        break;
+    default:
+        return 1;
+    }
+    if (mdg_auth_secret_lookup(srv->db, srv->cfg.domain, authcid, lookup_mech,
+                               &c->scram) != 0) {
+        return 1;
+    }
+    out->kind = XM_SECRET_SCRAM;
+    out->salt = c->scram.salt;
+    out->salt_len = c->scram.salt_len;
+    out->iterations = (unsigned)c->scram.iterations;
+    out->stored_key = c->scram.stored_key;
+    out->stored_key_len = c->scram.stored_key_len;
+    out->server_key = c->scram.server_key;
+    out->server_key_len = c->scram.server_key_len;
+    return 0;
+}
+
+static int mdg_conn_random(void *ctx, unsigned char *buf, size_t len)
+{
+    (void)ctx;
+    return xp_random_bytes(buf, len);
+}
+
+static xm_bind_result mdg_conn_bind(void *ctx, const char *authcid,
+                                    const char *requested_resource,
+                                    char *jid_out, size_t jid_cap)
+{
+    mdg_conn *c = (mdg_conn *)ctx;
+    mdg_server *srv = c->srv;
+    mdg_session *session = NULL;
+    mdg_session *superseded = NULL;
+    mdg_bind_status st;
+    size_t need;
+
+    if (!authcid || !jid_out || jid_cap == 0) {
+        return XM_BIND_RESOURCE_CONSTRAINT;
+    }
+    st = mdg_registry_bind(srv->registry, authcid, srv->cfg.domain,
+                           requested_resource, c, mdg_conn_random, srv,
+                           &session, &superseded);
+    if (st == MDG_BIND_NOT_ALLOWED) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "bind not allowed for '%s'", authcid);
+        return XM_BIND_NOT_ALLOWED;
+    }
+    if (st != MDG_BIND_OK || !session) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "bind failed for '%s' (resource constraint)", authcid);
+        return XM_BIND_RESOURCE_CONSTRAINT;
+    }
+    need = strlen(session->full) + 1;
+    if (need > jid_cap) {
+        mdg_log(MDG_LOG_WARN, MDG_SRV_COMPONENT,
+                "bound JID does not fit the connection buffer");
+        mdg_registry_release(srv->registry, session);
+        mdg_session_free(session);
+        return XM_BIND_RESOURCE_CONSTRAINT;
+    }
+    memcpy(jid_out, session->full, need);
+    if (c->session != NULL) {
+        mdg_registry_release(srv->registry, c->session);
+        mdg_session_free(c->session);
+    }
+    c->session = session;
+    if (superseded != NULL) {
+        mdg_conn *old = (mdg_conn *)superseded->conn;
+
+        mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "superseding session %s",
+                superseded->full);
+        if (old && old->xm && !old->xm_closed) {
+            (void)xm_close(old->xm);
+            old->needs_drive = 1;
+        } else if (old) {
+            old->needs_drive = 1;
+        }
+    }
+    return XM_BIND_OK;
+}
+
+/* ---- event callback ---------------------------------------------------- */
+
+static void mdg_conn_deliver(mdg_conn *target, const sg_node *stanza)
+{
+    xm_status st;
+
+    if (!target || !target->xm || target->xm_closed || target->draining ||
+        target->close_submitted) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "dropping stanza for closed connection");
+        return;
+    }
+    st = xm_send_stanza(target->xm, stanza);
+    if (st == XM_OK) {
+        target->needs_drive = 1;
+    } else {
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                "cannot send stanza (%d); closing connection", (int)st);
+        (void)xm_close(target->xm);
+        target->needs_drive = 1;
+    }
+}
+
+static void mdg_conn_event(void *user, const xm_event *ev)
+{
+    mdg_conn *c = (mdg_conn *)user;
+    mdg_server *srv = c->srv;
+
+    switch (ev->kind) {
+    case XM_EV_READY:
+        if (c->session) {
+            mdg_session_activate(c->session);
+            mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "bound %s",
+                    c->session->full);
+        }
+        break;
+    case XM_EV_STANZA: {
+        mdg_route_result res;
+
+        if (!c->session || !c->session->active) {
+            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                    "stanza before bind; dropped");
+            break;
+        }
+        if (mdg_router_handle(&srv->router, c->session, ev->root, &res) != 0) {
+            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                    "routing failed: %s",
+                    res.reason ? res.reason : "allocation error");
+            mdg_router_result_free(&res);
+            break;
+        }
+        if (res.kind == MDG_ROUTE_FORWARD) {
+            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "forwarding stanza");
+            mdg_conn_deliver((mdg_conn *)res.target_conn, res.stanza);
+        } else if (res.kind == MDG_ROUTE_ERROR_TO_SENDER) {
+            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                    "sending error to sender: %s",
+                    res.reason ? res.reason : "");
+            mdg_conn_deliver((mdg_conn *)res.target_conn, res.stanza);
+        } else {
+            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "dropping stanza: %s",
+                    res.reason ? res.reason : "dropped");
+        }
+        mdg_router_result_free(&res);
+        break;
+    }
+    case XM_EV_OTHER_TOP:
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "ignoring other top-level element");
+        break;
+    case XM_EV_AUTH_FAILED:
+        mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
+                "authentication failed (sasl %d, mech %d)", (int)ev->sasl,
+                (int)ev->mech);
+        break;
+    case XM_EV_SM_ENABLED:
+    case XM_EV_SM_ACKED:
+    case XM_EV_SM_RESUMED:
+    case XM_EV_SM_FAILED:
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "stream management event %d",
+                (int)ev->kind);
+        break;
+    case XM_EV_DIALBACK_REQUEST:
+    case XM_EV_DIALBACK_RESULT:
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "dialback event %d",
+                (int)ev->kind);
+        break;
+    case XM_EV_ERROR:
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "connection error (failure %d, condition %d, sasl %d)%s%s",
+                (int)ev->failure, (int)ev->condition, (int)ev->sasl,
+                ev->text ? ": " : "", ev->text ? ev->text : "");
+        break;
+    case XM_EV_CLOSED:
+        c->xm_closed = 1;
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "stream closed");
+        break;
+    default:
+        break;
+    }
+}
+
+/* ---- connection completion handlers ----------------------------------- */
+
+static void mdg_conn_on_recv(mdg_conn *c, const xp_io_completion *cpl)
+{
+    c->recv_pending = 0;
+    if (c->close_submitted || c->draining || !c->xm) {
+        return;
+    }
+    switch (cpl->result) {
+    case XP_IO_OK:
+        if (cpl->bytes > 0) {
+            c->in_len += cpl->bytes;
+            mdg_conn_drive(c, XM_IO_READ);
+        }
+        break;
+    case XP_IO_EOF:
+        c->peer_closed = 1;
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "peer closed connection");
+        mdg_conn_drive(c, XM_IO_READ);
+        break;
+    case XP_IO_ERROR:
+        c->peer_error = 1;
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "receive failed: %s",
+                mdg_io_error_name(cpl->error));
+        mdg_conn_drive(c, XM_IO_READ);
+        break;
+    case XP_IO_CANCELLED:
+    default:
+        break;
+    }
+}
+
+static void mdg_conn_on_send(mdg_conn *c, const xp_io_completion *cpl)
+{
+    c->send_pending = 0;
+    if (cpl->result == XP_IO_OK) {
+        if (cpl->bytes > 0) {
+            if (cpl->bytes >= c->out_len) {
+                c->out_off = 0;
+                c->out_len = 0;
+            } else {
+                c->out_off += cpl->bytes;
+                c->out_len -= cpl->bytes;
+            }
+        }
+    } else if (cpl->result == XP_IO_ERROR) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "send failed: %s",
+                mdg_io_error_name(cpl->error));
+        c->peer_error = 1;
+        c->out_off = 0;
+        c->out_len = 0;
+    } else {
+        return;
+    }
+    if (c->close_submitted) {
+        return;
+    }
+    if (c->peer_error) {
+        if (c->xm && !c->xm_closed) {
+            mdg_conn_drive(c, XM_IO_READ);
+        } else if (c->draining) {
+            c->out_off = 0;
+            c->out_len = 0;
+            mdg_conn_submit_close(c);
+        }
+        return;
+    }
+    if (c->xm && !c->xm_closed) {
+        mdg_conn_drive(c, XM_IO_WRITE);
+    } else if (c->draining) {
+        if (c->out_len > 0) {
+            mdg_conn_try_send(c);
+        } else {
+            mdg_conn_submit_close(c);
+        }
+    }
+}
+
+static void mdg_conn_on_close(mdg_conn *c, const xp_io_completion *cpl)
+{
+    (void)cpl;
+    c->stream = NULL;
+    mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "connection closed");
+    mdg_conn_free(c);
+}
+
+static mdg_conn *mdg_conn_create(mdg_server *srv, xp_stream *stream)
+{
+    mdg_conn *c;
+    xm_server_config sc;
+
+    c = (mdg_conn *)calloc(1, sizeof *c);
+    if (!c) {
+        return NULL;
+    }
+    c->srv = srv;
+    c->stream = stream;
+    c->in_cap = MDG_SRV_IN_CAP;
+    c->out_cap = MDG_SRV_OUT_CAP;
+    c->xm_out_cap = MDG_SRV_XM_OUT_CAP;
+    c->in_buf = (unsigned char *)malloc(c->in_cap);
+    c->out_buf = (unsigned char *)malloc(c->out_cap);
+    c->xm_out = (char *)malloc(c->xm_out_cap);
+    if (!c->in_buf || !c->out_buf || !c->xm_out) {
+        free(c->in_buf);
+        free(c->out_buf);
+        free(c->xm_out);
+        free(c);
+        return NULL;
+    }
+    c->timer_node.kind = MDG_TIMER_CONN;
+    c->timer_node.owner = c;
+
+    memset(&sc, 0, sizeof sc);
+    sc.domain = srv->cfg.domain;
+    sc.role = XM_ROLE_C2S;
+    sc.tls = srv->tls;
+    sc.rng = srv->rng;
+    sc.transport.ctx = c;
+    sc.transport.read = mdg_conn_transport_read;
+    sc.transport.write = mdg_conn_transport_write;
+    sc.event = mdg_conn_event;
+    sc.event_user = c;
+    sc.out_buf = c->xm_out;
+    sc.out_cap = c->xm_out_cap;
+    sc.timeout_ms = 0;
+    sc.require_tls = 1;
+    sc.direct_tls = 0;
+    sc.verify_client = 0;
+    sc.allow_plain = 0;
+    sc.max_auth_attempts = 0;
+    sc.dialback_secret = NULL;
+    sc.secret = mdg_conn_secret;
+    sc.secret_ctx = c;
+    sc.bind = mdg_conn_bind;
+    sc.bind_ctx = c;
+    sc.peer_auth = NULL;
+    sc.peer_auth_ctx = NULL;
+    sc.domain_fn = NULL;
+    sc.domain_ctx = NULL;
+    sc.precis = 0;
+    sc.stream_management = 0;
+    sc.sm_resume = 0;
+    sc.require_channel_binding = 0;
+    sc.s2s_require_sasl = 0;
+    if (xms_create(&sc, &c->xm) != XM_OK) {
+        free(c->in_buf);
+        free(c->out_buf);
+        free(c->xm_out);
+        free(c);
+        return NULL;
+    }
+    c->next = srv->conns;
+    srv->conns = c;
+    return c;
+}
+
+/* ---- server scheduling and completions -------------------------------- */
+
+static void mdg_server_service_needs_drive(mdg_server *srv)
+{
+    int guard;
+
+    for (guard = 0; guard < 1024; guard++) {
+        mdg_conn *c;
+        int any = 0;
+
+        for (c = srv->conns; c; c = c->next) {
+            if (!c->needs_drive) {
+                continue;
+            }
+            c->needs_drive = 0;
+            if (c->xm && !c->xm_closed && !c->close_submitted) {
+                mdg_conn_drive(c, 0);
+                any = 1;
+                break;
+            }
+        }
+        if (!any) {
+            break;
+        }
+    }
+}
+
+static void mdg_server_start_shutdown(mdg_server *srv)
+{
+    mdg_conn *c;
+
+    if (srv->stopping) {
+        return;
+    }
+    srv->stopping = 1;
+    mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "shutting down");
+    if (srv->listener) {
+        xp_listener_free(srv->listener);
+        srv->listener = NULL;
+    }
+    for (c = srv->conns; c; c = c->next) {
+        if (c->xm && !c->xm_closed) {
+            xm_status st = xm_close(c->xm);
+
+            if (st != XM_OK && st != XM_EBUSY) {
+                mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                        "xm_close during shutdown returned %d", (int)st);
+            }
+            c->needs_drive = 1;
+        }
+    }
+    mdg_server_service_needs_drive(srv);
+    if (srv->conns != NULL) {
+        uint64_t deadline = xp_io_now_ms(srv->loop) + MDG_SRV_DRAIN_MS;
+
+        srv->drain_timer_node.kind = MDG_TIMER_DRAIN;
+        srv->drain_timer_node.owner = srv;
+        srv->drain_timer =
+            xp_io_timer_add(srv->loop, deadline, &srv->drain_timer_node);
+    }
+}
+
+static void mdg_server_force_close_all(mdg_server *srv)
+{
+    mdg_conn *c;
+
+    for (c = srv->conns; c; c = c->next) {
+        if (!c->close_submitted) {
+            mdg_conn_force_close(c, "shutdown deadline");
+        }
+    }
+}
+
+static void mdg_server_on_timer(mdg_server *srv, const xp_io_completion *cpl)
+{
+    mdg_timer_node *tn = (mdg_timer_node *)cpl->user;
+
+    if (!tn) {
+        return;
+    }
+    if (tn->kind == MDG_TIMER_CONN) {
+        mdg_conn *c = (mdg_conn *)tn->owner;
+
+        c->timer = NULL;
+        if (!c->close_submitted && c->xm && !c->xm_closed) {
+            mdg_conn_drive(c, 0);
+        }
+    } else if (tn->kind == MDG_TIMER_DRAIN) {
+        srv->drain_timer = NULL;
+        mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
+                "shutdown deadline reached; closing remaining connections");
+        mdg_server_force_close_all(srv);
+    }
+}
+
+static void mdg_server_on_accept(mdg_server *srv,
+                                 const xp_io_completion *cpl)
+{
+    if (srv->stopping) {
+        if (cpl->result == XP_IO_OK && cpl->stream) {
+            (void)xp_io_close(srv->loop, cpl->stream, NULL);
+        }
+        return;
+    }
+    if (cpl->result == XP_IO_OK && cpl->stream) {
+        mdg_conn *c = mdg_conn_create(srv, cpl->stream);
+
+        if (!c) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "cannot create connection for accepted stream");
+            (void)xp_io_close(srv->loop, cpl->stream, NULL);
+        } else {
+            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "accepted connection");
+            mdg_conn_drive(c, 0);
+        }
+    } else {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "accept failed: %s",
+                mdg_io_error_name(cpl->error));
+    }
+    if (!srv->stopping && srv->listener) {
+        xp_io_error e = xp_io_accept(srv->loop, srv->listener, srv);
+
+        if (e != XP_IO_ERR_NONE) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "cannot re-arm accept: %s", mdg_io_error_name(e));
+        }
+    }
+}
+
+static void mdg_server_on_completion(void *user,
+                                     const xp_io_completion *cpl)
+{
+    mdg_server *srv = (mdg_server *)user;
+
+    switch (cpl->op) {
+    case XP_IO_OP_ACCEPT:
+        mdg_server_on_accept(srv, cpl);
+        break;
+    case XP_IO_OP_RECV:
+        if (cpl->user) {
+            mdg_conn_on_recv((mdg_conn *)cpl->user, cpl);
+        }
+        break;
+    case XP_IO_OP_SEND:
+        if (cpl->user) {
+            mdg_conn_on_send((mdg_conn *)cpl->user, cpl);
+        }
+        break;
+    case XP_IO_OP_CLOSE:
+        if (cpl->user) {
+            mdg_conn_on_close((mdg_conn *)cpl->user, cpl);
+        }
+        break;
+    case XP_IO_OP_TIMER:
+        mdg_server_on_timer(srv, cpl);
+        break;
+    default:
+        break;
+    }
+    mdg_server_service_needs_drive(srv);
+}
+
+/* ---- public API -------------------------------------------------------- */
+
+mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db, char *err,
+                              size_t err_cap)
+{
+    mdg_server *srv;
+    unsigned char *ca = NULL;
+    unsigned char *cert = NULL;
+    unsigned char *key = NULL;
+    unsigned char *crl = NULL;
+    size_t ca_len = 0;
+    size_t cert_len = 0;
+    size_t key_len = 0;
+    size_t crl_len = 0;
+    xm_tls_config tls_cfg;
+    xp_io_error xperr = XP_IO_ERR_NONE;
+    size_t count;
+    size_t i;
+
+    if (err && err_cap > 0) {
+        err[0] = '\0';
+    }
+    if (!cfg || !db) {
+        mdg_srv_set_err(err, err_cap, "invalid argument");
+        return NULL;
+    }
+    srv = (mdg_server *)calloc(1, sizeof *srv);
+    if (!srv) {
+        mdg_srv_set_err(err, err_cap, "out of memory");
+        return NULL;
+    }
+    srv->cfg = *cfg;
+    srv->db = db;
+    srv->registry = mdg_registry_create();
+    if (!srv->registry) {
+        mdg_srv_set_err(err, err_cap, "out of memory");
+        goto fail;
+    }
+    mdg_router_init(&srv->router, srv->registry, srv->cfg.domain);
+
+    if (mdg_read_pem_file(cfg->ca, "ca", &ca, &ca_len, err, err_cap) != 0 ||
+        mdg_read_pem_file(cfg->cert, "cert", &cert, &cert_len, err,
+                          err_cap) != 0 ||
+        mdg_read_pem_file(cfg->key, "key", &key, &key_len, err, err_cap) !=
+            0) {
+        goto fail;
+    }
+    if (cfg->has_crl && cfg->crl[0] != '\0' &&
+        mdg_read_pem_file(cfg->crl, "crl", &crl, &crl_len, err, err_cap) !=
+            0) {
+        goto fail;
+    }
+    memset(&tls_cfg, 0, sizeof tls_cfg);
+    tls_cfg.ca_pem = ca;
+    tls_cfg.ca_pem_len = ca_len;
+    tls_cfg.cert_pem = cert;
+    tls_cfg.cert_pem_len = cert_len;
+    tls_cfg.key_pem = key;
+    tls_cfg.key_pem_len = key_len;
+    tls_cfg.crl_pem = crl;
+    tls_cfg.crl_pem_len = crl_len;
+    if (xm_tls_create(&tls_cfg, &srv->tls) != XM_OK) {
+        mdg_srv_set_err(err, err_cap,
+                        "cannot load TLS material (ca '%s', cert '%s', key "
+                        "'%s')",
+                        cfg->ca, cfg->cert, cfg->key);
+        goto fail;
+    }
+    free(ca);
+    free(cert);
+    free(key);
+    free(crl);
+    ca = cert = key = crl = NULL;
+
+    if (xm_rng_create(&srv->rng) != XM_OK) {
+        mdg_srv_set_err(err, err_cap, "cannot create random generator");
+        goto fail;
+    }
+    if (xp_io_global_init() != 0) {
+        mdg_srv_set_err(err, err_cap, "cannot initialize platform I/O");
+        goto fail;
+    }
+    srv->global_inited = 1;
+    srv->loop = xp_io_create();
+    if (!srv->loop) {
+        mdg_srv_set_err(err, err_cap, "cannot create I/O loop");
+        goto fail;
+    }
+    if (xp_io_install_stop_handler(srv->loop) != 0) {
+        mdg_srv_set_err(err, err_cap, "cannot install stop handler");
+        goto fail;
+    }
+    srv->listener = xp_io_listen(srv->loop, cfg->listen_host, cfg->listen_port,
+                                 128, &xperr);
+    if (!srv->listener) {
+        mdg_srv_set_err(err, err_cap, "cannot listen on %s:%u: %s",
+                        cfg->listen_host, cfg->listen_port,
+                        mdg_io_error_name(xperr));
+        goto fail;
+    }
+    mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "domain %s, auth db %s",
+            cfg->domain, cfg->auth_db);
+    count = xp_listener_address_count(srv->listener);
+    for (i = 0; i < count; i++) {
+        xp_io_address addr;
+
+        memset(&addr, 0, sizeof addr);
+        if (xp_listener_address(srv->listener, i, &addr) != 0) {
+            continue;
+        }
+        if (addr.family == AF_INET6) {
+            mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "listening on [%s]:%u",
+                    addr.host, addr.port);
+        } else {
+            mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "listening on %s:%u",
+                    addr.host, addr.port);
+        }
+    }
+    if (xp_io_accept(srv->loop, srv->listener, srv) != XP_IO_ERR_NONE) {
+        mdg_srv_set_err(err, err_cap, "cannot start accepting connections");
+        goto fail;
+    }
+    return srv;
+
+fail:
+    free(ca);
+    free(cert);
+    free(key);
+    free(crl);
+    mdg_server_destroy(srv);
+    return NULL;
+}
+
+int mdg_server_run(mdg_server *srv)
+{
+    int rc = 0;
+
+    if (!srv || !srv->loop) {
+        return 1;
+    }
+    while (!xp_io_stopped(srv->loop)) {
+        if (xp_io_run(srv->loop, -1, mdg_server_on_completion, srv) != 0) {
+            rc = 1;
+            break;
+        }
+    }
+    if (rc == 0) {
+        mdg_server_start_shutdown(srv);
+        while (srv->conns != NULL) {
+            if (xp_io_run(srv->loop, 100, mdg_server_on_completion, srv) !=
+                0) {
+                rc = 1;
+                break;
+            }
+        }
+        if (srv->drain_timer) {
+            xp_io_timer_cancel(srv->loop, srv->drain_timer);
+            srv->drain_timer = NULL;
+        }
+    }
+    mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "stopped");
+    return rc;
+}
+
+void mdg_server_destroy(mdg_server *srv)
+{
+    if (!srv) {
+        return;
+    }
+    if (srv->listener) {
+        xp_listener_free(srv->listener);
+        srv->listener = NULL;
+    }
+    if (srv->loop && srv->conns != NULL) {
+        uint64_t deadline;
+
+        mdg_server_force_close_all(srv);
+        deadline = xp_io_now_ms(srv->loop) + 1000u;
+        while (srv->conns != NULL && xp_io_now_ms(srv->loop) < deadline) {
+            if (xp_io_run(srv->loop, 10, mdg_server_on_completion, srv) != 0) {
+                break;
+            }
+        }
+    }
+    if (srv->drain_timer && srv->loop) {
+        xp_io_timer_cancel(srv->loop, srv->drain_timer);
+        srv->drain_timer = NULL;
+    }
+    if (srv->loop) {
+        xp_io_destroy(srv->loop);
+        srv->loop = NULL;
+    }
+    while (srv->conns != NULL) {
+        mdg_conn_free(srv->conns);
+    }
+    if (srv->registry) {
+        mdg_registry_destroy(srv->registry);
+        srv->registry = NULL;
+    }
+    if (srv->tls) {
+        xm_tls_destroy(srv->tls);
+        srv->tls = NULL;
+    }
+    if (srv->rng) {
+        xm_rng_destroy(srv->rng);
+        srv->rng = NULL;
+    }
+    if (srv->global_inited) {
+        xp_io_global_cleanup();
+        srv->global_inited = 0;
+    }
+    free(srv);
+}

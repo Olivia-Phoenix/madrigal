@@ -2,6 +2,7 @@
 #define MDG_TEST_SUPPORT_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #define MDG_TEST_PATH_MAX 1024
 
@@ -43,5 +44,52 @@ int mdg_test_run(const char *const *argv, const char *stdin_text,
 
 /* Frees the captured buffers and clears the result. Safe with NULL. */
 void mdg_test_process_result_free(mdg_test_process_result *result);
+
+/* ---- background child processes --------------------------------------- */
+
+typedef struct {
+    intptr_t pid; /* OS process id */
+    void *handle; /* platform process handle (Windows HANDLE), NULL on POSIX */
+    int running;  /* nonzero until the child has exited and been reaped */
+} mdg_test_child;
+
+/* Starts argv[0] with the NULL-terminated argument vector argv in the
+ * background. The child's stdin is empty and stdout and stderr are redirected
+ * (truncated first) to log_path. On Windows the child is placed in its own
+ * process group (and the test process attaches to a console if it has none)
+ * so mdg_test_child_stop can deliver CTRL_BREAK_EVENT to it alone. Returns 0
+ * on success, -1 on failure. */
+int mdg_test_spawn_bg(const char *const *argv, const char *log_path,
+                      mdg_test_child *child);
+
+/* Polls log_path until it contains needle. The file may not exist yet (the
+ * child creates it when it starts). Returns 1 when found, 0 on timeout, -1 on
+ * invalid arguments. */
+int mdg_test_wait_log(const char *log_path, const char *needle, int timeout_ms);
+
+/* Polls log_path until needle has occurred at least count times (count must be
+ * at least 1; the file may not exist yet). Returns 1 when found, 0 on timeout,
+ * -1 on invalid arguments. */
+int mdg_test_wait_log_count(const char *log_path, const char *needle,
+                            size_t count, int timeout_ms);
+
+/* Reads the whole log file into a NUL-terminated heap buffer. Returns 0 on
+ * success and stores the buffer in *out (caller frees); -1 on failure. */
+int mdg_test_read_log(const char *log_path, char **out);
+
+/* Sends the platform stop signal to the child (SIGTERM on POSIX;
+ * CTRL_BREAK_EVENT to the child's process group on Windows). Returns 0 on
+ * success, -1 on failure. */
+int mdg_test_child_stop(mdg_test_child *child);
+
+/* Waits up to timeout_ms for the child to exit. Returns 1 when it exited
+ * (*exit_code receives the exit status, or 128 + signal when killed by a
+ * signal), 0 on timeout, -1 on error. The child is reaped on success and
+ * child->running becomes 0. */
+int mdg_test_wait_exit(mdg_test_child *child, int timeout_ms, int *exit_code);
+
+/* Force-kills the child when it is still running, reaps it and releases its
+ * handle. Safe to call multiple times and after mdg_test_wait_exit. */
+void mdg_test_child_cleanup(mdg_test_child *child);
 
 #endif

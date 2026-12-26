@@ -26,9 +26,12 @@
 #define MDG_TEST_SEP "\\"
 #else
 #include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #define MDG_TEST_SEP "/"
 #endif
@@ -588,3 +591,447 @@ void mdg_test_process_result_free(mdg_test_process_result *result)
     free(result->err);
     memset(result, 0, sizeof *result);
 }
+
+/* ---- background child processes --------------------------------------- */
+
+static uint64_t mdg_test_now_ms(void)
+{
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
+}
+
+static void mdg_test_sleep_ms(int ms)
+{
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    (void)nanosleep(&ts, NULL);
+#endif
+}
+
+static int mdg_test_read_text(const char *path, char **out)
+{
+    *out = NULL;
+#ifdef _WIN32
+    {
+        HANDLE h;
+        LARGE_INTEGER size;
+        DWORD got = 0;
+        char *buf;
+
+        h = CreateFileA(path, GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE |
+                            FILE_SHARE_DELETE,
+                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            return -1;
+        }
+        if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 ||
+            size.QuadPart > 64 * 1024 * 1024) {
+            CloseHandle(h);
+            return -1;
+        }
+        buf = (char *)malloc((size_t)size.QuadPart + 1);
+        if (!buf) {
+            CloseHandle(h);
+            return -1;
+        }
+        if (size.QuadPart > 0 &&
+            (!ReadFile(h, buf, (DWORD)size.QuadPart, &got, NULL) ||
+             got != (DWORD)size.QuadPart)) {
+            free(buf);
+            CloseHandle(h);
+            return -1;
+        }
+        buf[got] = '\0';
+        CloseHandle(h);
+        *out = buf;
+        return 0;
+    }
+#else
+    {
+        FILE *f = fopen(path, "rb");
+        long size;
+        char *buf;
+        size_t got;
+
+        if (!f) {
+            return -1;
+        }
+        if (fseek(f, 0, SEEK_END) != 0) {
+            fclose(f);
+            return -1;
+        }
+        size = ftell(f);
+        if (size < 0 || size > 64 * 1024 * 1024 ||
+            fseek(f, 0, SEEK_SET) != 0) {
+            fclose(f);
+            return -1;
+        }
+        buf = (char *)malloc((size_t)size + 1);
+        if (!buf) {
+            fclose(f);
+            return -1;
+        }
+        got = size > 0 ? fread(buf, 1, (size_t)size, f) : 0;
+        fclose(f);
+        if (got != (size_t)size) {
+            free(buf);
+            return -1;
+        }
+        buf[got] = '\0';
+        *out = buf;
+        return 0;
+    }
+#endif
+}
+
+int mdg_test_read_log(const char *log_path, char **out)
+{
+    if (!log_path || !out) {
+        return -1;
+    }
+    return mdg_test_read_text(log_path, out);
+}
+
+static size_t mdg_test_count_occurrences(const char *text, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    size_t count = 0;
+    const char *p = text;
+
+    if (nlen == 0) {
+        return 0;
+    }
+    while ((p = strstr(p, needle)) != NULL) {
+        count++;
+        p += nlen;
+    }
+    return count;
+}
+
+static int mdg_test_wait_log_impl(const char *log_path, const char *needle,
+                                  size_t want, int timeout_ms)
+{
+    uint64_t deadline;
+
+    if (!log_path || !needle || needle[0] == '\0' || want == 0 ||
+        timeout_ms < 0) {
+        return -1;
+    }
+    deadline = mdg_test_now_ms() + (uint64_t)timeout_ms;
+    for (;;) {
+        char *text = NULL;
+
+        if (mdg_test_read_text(log_path, &text) == 0) {
+            size_t n = mdg_test_count_occurrences(text, needle);
+
+            free(text);
+            if (n >= want) {
+                return 1;
+            }
+        }
+        if (mdg_test_now_ms() >= deadline) {
+            return 0;
+        }
+        mdg_test_sleep_ms(10);
+    }
+}
+
+int mdg_test_wait_log(const char *log_path, const char *needle, int timeout_ms)
+{
+    return mdg_test_wait_log_impl(log_path, needle, 1, timeout_ms);
+}
+
+int mdg_test_wait_log_count(const char *log_path, const char *needle,
+                            size_t count, int timeout_ms)
+{
+    return mdg_test_wait_log_impl(log_path, needle, count, timeout_ms);
+}
+
+#ifdef _WIN32
+static int mdg_test_ensure_console(void)
+{
+    if (GetConsoleWindow() == NULL) {
+        /* A process may already be attached to a windowless console (for
+         * example when launched with CREATE_NO_WINDOW); AllocConsole then
+         * fails with ERROR_ACCESS_DENIED, and the existing console is shared
+         * with the child as usual. */
+        if (!AllocConsole() && GetLastError() != ERROR_ACCESS_DENIED) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int mdg_test_spawn_bg(const char *const *argv, const char *log_path,
+                      mdg_test_child *child)
+{
+    char *cmdline = NULL;
+    SECURITY_ATTRIBUTES sa;
+    HANDLE hin;
+    HANDLE hout;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    DWORD flags;
+
+    if (!argv || !argv[0] || !log_path || !child) {
+        return -1;
+    }
+    memset(child, 0, sizeof *child);
+    if (mdg_test_ensure_console() != 0) {
+        fprintf(stderr, "spawn_bg: AllocConsole failed (%lu)\n",
+                (unsigned long)GetLastError());
+        return -1;
+    }
+    if (mdg_build_cmdline(argv, &cmdline) != 0) {
+        return -1;
+    }
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = (DWORD)sizeof sa;
+    sa.bInheritHandle = TRUE;
+    hin = CreateFileA("NUL", GENERIC_READ,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING,
+                      FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hin == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "spawn_bg: open NUL failed (%lu)\n",
+                (unsigned long)GetLastError());
+        free(cmdline);
+        return -1;
+    }
+    hout = CreateFileA(log_path, GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hout == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "spawn_bg: open log failed (%lu)\n",
+                (unsigned long)GetLastError());
+        CloseHandle(hin);
+        free(cmdline);
+        return -1;
+    }
+    memset(&si, 0, sizeof si);
+    si.cb = (DWORD)sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = hin;
+    si.hStdOutput = hout;
+    si.hStdError = hout;
+    memset(&pi, 0, sizeof pi);
+    flags = CREATE_NEW_PROCESS_GROUP;
+    if (!CreateProcessA(argv[0], cmdline, NULL, NULL, TRUE, flags, NULL, NULL,
+                        &si, &pi)) {
+        fprintf(stderr, "spawn_bg: CreateProcess('%s') failed (%lu)\n",
+                cmdline, (unsigned long)GetLastError());
+        CloseHandle(hin);
+        CloseHandle(hout);
+        free(cmdline);
+        return -1;
+    }
+    CloseHandle(hin);
+    CloseHandle(hout);
+    free(cmdline);
+    CloseHandle(pi.hThread);
+    child->pid = (intptr_t)pi.dwProcessId;
+    child->handle = (void *)pi.hProcess;
+    child->running = 1;
+    return 0;
+}
+
+int mdg_test_child_stop(mdg_test_child *child)
+{
+    if (!child || !child->running) {
+        return -1;
+    }
+    if (mdg_test_ensure_console() != 0) {
+        return -1;
+    }
+    if (!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, (DWORD)child->pid)) {
+        return -1;
+    }
+    return 0;
+}
+
+int mdg_test_wait_exit(mdg_test_child *child, int timeout_ms, int *exit_code)
+{
+    uint64_t deadline;
+
+    if (!child || !child->running || !child->handle) {
+        return -1;
+    }
+    deadline = mdg_test_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
+    for (;;) {
+        DWORD wait = 0;
+        DWORD wr;
+        uint64_t now = mdg_test_now_ms();
+
+        if (now < deadline) {
+            uint64_t rem = deadline - now;
+            wait = rem > 100 ? 100 : (DWORD)rem;
+        }
+        wr = WaitForSingleObject((HANDLE)child->handle, wait);
+        if (wr == WAIT_OBJECT_0) {
+            DWORD code = 0;
+
+            if (!GetExitCodeProcess((HANDLE)child->handle, &code)) {
+                return -1;
+            }
+            if (exit_code) {
+                *exit_code = (int)code;
+            }
+            child->running = 0;
+            return 1;
+        }
+        if (wr != WAIT_TIMEOUT) {
+            return -1;
+        }
+        if (mdg_test_now_ms() >= deadline) {
+            return 0;
+        }
+    }
+}
+
+void mdg_test_child_cleanup(mdg_test_child *child)
+{
+    if (!child) {
+        return;
+    }
+    if (child->handle) {
+        if (child->running) {
+            if (WaitForSingleObject((HANDLE)child->handle, 0) ==
+                WAIT_TIMEOUT) {
+                (void)TerminateProcess((HANDLE)child->handle, 1);
+                (void)WaitForSingleObject((HANDLE)child->handle, 2000);
+            }
+            child->running = 0;
+        }
+        CloseHandle((HANDLE)child->handle);
+        child->handle = NULL;
+    }
+    child->pid = 0;
+}
+#else
+int mdg_test_spawn_bg(const char *const *argv, const char *log_path,
+                      mdg_test_child *child)
+{
+    pid_t pid;
+
+    if (!argv || !argv[0] || !log_path || !child) {
+        return -1;
+    }
+    memset(child, 0, sizeof *child);
+    pid = fork();
+    if (pid < 0) {
+        return -1;
+    }
+    if (pid == 0) {
+        int fd = open("/dev/null", O_RDONLY);
+
+        if (fd < 0) {
+            _exit(127);
+        }
+        if (dup2(fd, STDIN_FILENO) < 0) {
+            _exit(127);
+        }
+        if (fd > STDERR_FILENO) {
+            close(fd);
+        }
+        fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) {
+            _exit(127);
+        }
+        if (dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0) {
+            _exit(127);
+        }
+        if (fd > STDERR_FILENO) {
+            close(fd);
+        }
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    child->pid = (intptr_t)pid;
+    child->handle = NULL;
+    child->running = 1;
+    return 0;
+}
+
+int mdg_test_child_stop(mdg_test_child *child)
+{
+    if (!child || !child->running || child->pid <= 0) {
+        return -1;
+    }
+    if (kill((pid_t)child->pid, SIGTERM) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int mdg_test_wait_exit(mdg_test_child *child, int timeout_ms, int *exit_code)
+{
+    uint64_t deadline;
+
+    if (!child || !child->running || child->pid <= 0) {
+        return -1;
+    }
+    deadline = mdg_test_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
+    for (;;) {
+        int status = 0;
+        pid_t w = waitpid((pid_t)child->pid, &status, WNOHANG);
+
+        if (w == (pid_t)child->pid) {
+            if (exit_code) {
+                if (WIFEXITED(status)) {
+                    *exit_code = WEXITSTATUS(status);
+                } else if (WIFSIGNALED(status)) {
+                    *exit_code = 128 + WTERMSIG(status);
+                } else {
+                    *exit_code = -1;
+                }
+            }
+            child->running = 0;
+            return 1;
+        }
+        if (w < 0 && errno != EINTR) {
+            return -1;
+        }
+        if (mdg_test_now_ms() >= deadline) {
+            return 0;
+        }
+        mdg_test_sleep_ms(10);
+    }
+}
+
+void mdg_test_child_cleanup(mdg_test_child *child)
+{
+    if (!child) {
+        return;
+    }
+    if (child->running && child->pid > 0) {
+        (void)kill((pid_t)child->pid, SIGKILL);
+        for (;;) {
+            int status = 0;
+            pid_t w = waitpid((pid_t)child->pid, &status, 0);
+
+            if (w == (pid_t)child->pid) {
+                break;
+            }
+            if (w < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        child->running = 0;
+    }
+    child->pid = 0;
+}
+#endif

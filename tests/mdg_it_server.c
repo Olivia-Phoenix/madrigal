@@ -1,0 +1,745 @@
+#include "mdg_auth.h"
+#include "mdg_settings.h"
+#include "mdg_test_client.h"
+#include "mdg_test_support.h"
+#include "xmpp_auth_sqlite.h"
+#include "xmpp_i18n.h"
+#include "xmpp_platform.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                           \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
+            g_failures++;                                                     \
+        }                                                                     \
+    } while (0)
+
+static char g_dir[MDG_TEST_PATH_MAX];
+static char g_cfg[MDG_TEST_PATH_MAX];
+static char g_db[MDG_TEST_PATH_MAX];
+static char g_log[MDG_TEST_PATH_MAX];
+
+static void prepare_password(const char *in, char *out, size_t cap)
+{
+    if (xi_opaque_prepare(in, out, cap) != XI_OK) {
+        fprintf(stderr, "cannot prepare password\n");
+        exit(2);
+    }
+}
+
+static int setup_dir(const char *domain)
+{
+    char ca[MDG_TEST_PATH_MAX];
+    char cert[MDG_TEST_PATH_MAX];
+    char key[MDG_TEST_PATH_MAX];
+    char ca_path[MDG_TEST_PATH_MAX + 16];
+    char cert_path[MDG_TEST_PATH_MAX + 16];
+    char key_path[MDG_TEST_PATH_MAX + 16];
+    char text[8192];
+    int n;
+
+    if (mdg_test_make_temp_dir(g_dir, sizeof g_dir) != 0) {
+        fprintf(stderr, "FAIL: cannot create temporary directory\n");
+        g_failures++;
+        return -1;
+    }
+    if (mdg_test_path_join(g_cfg, sizeof g_cfg, g_dir, "madrigal.conf") != 0 ||
+        mdg_test_path_join(g_db, sizeof g_db, g_dir, "auth.sqlite") != 0 ||
+        mdg_test_path_join(g_log, sizeof g_log, g_dir, "server.log") != 0) {
+        fprintf(stderr, "FAIL: temporary path too long\n");
+        g_failures++;
+        return -1;
+    }
+    snprintf(ca_path, sizeof ca_path, "%s/ca.pem", MDG_TEST_CERT_DIR);
+    snprintf(cert_path, sizeof cert_path, "%s/server.pem", MDG_TEST_CERT_DIR);
+    snprintf(key_path, sizeof key_path, "%s/server.key", MDG_TEST_CERT_DIR);
+    snprintf(ca, sizeof ca, "%s", ca_path);
+    snprintf(cert, sizeof cert, "%s", cert_path);
+    snprintf(key, sizeof key, "%s", key_path);
+    n = snprintf(text, sizeof text,
+                 "domain = %s\n"
+                 "listen = *:0\n"
+                 "cert = %s\n"
+                 "key = %s\n"
+                 "ca = %s\n"
+                 "auth_db = %s\n"
+                 "log_level = debug\n",
+                 domain, cert, key, ca, g_db);
+    if (n < 0 || (size_t)n >= sizeof text ||
+        mdg_test_write_file(g_cfg, text) != 0) {
+        fprintf(stderr, "FAIL: cannot write config file\n");
+        g_failures++;
+        return -1;
+    }
+    return 0;
+}
+
+static xa_db *open_db(void)
+{
+    xa_db *db = NULL;
+    char err[512];
+
+    if (mdg_auth_open(g_db, &db, err, sizeof err) != 0) {
+        fprintf(stderr, "FAIL: cannot open auth db: %s\n", err);
+        g_failures++;
+        return NULL;
+    }
+    return db;
+}
+
+static void db_bootstrap(xa_db *db, const char *jid, const char *password)
+{
+    char pw[MDG_RESOURCE_MAX];
+    xa_error err;
+
+    prepare_password(password, pw, sizeof pw);
+    xa_error_clear(&err);
+    if (xa_bootstrap(db, jid, pw, (int64_t)xp_wall_ms(), &err) != XA_OK) {
+        fprintf(stderr, "FAIL: bootstrap %s: %s\n", jid, err.detail);
+        g_failures++;
+    }
+    memset(pw, 0, sizeof pw);
+}
+
+static void db_account_create(xa_db *db, const char *actor, const char *jid,
+                              const char *password)
+{
+    char pw[MDG_RESOURCE_MAX];
+    xa_error err;
+
+    prepare_password(password, pw, sizeof pw);
+    xa_error_clear(&err);
+    if (xa_account_create(db, actor, jid, NULL, pw, (int64_t)xp_wall_ms(),
+                          &err) != XA_OK) {
+        fprintf(stderr, "FAIL: account create %s: %s\n", jid, err.detail);
+        g_failures++;
+    }
+    memset(pw, 0, sizeof pw);
+}
+
+static void db_account_disable(xa_db *db, const char *actor, const char *jid)
+{
+    xa_error err;
+
+    xa_error_clear(&err);
+    if (xa_account_disable(db, actor, jid, (int64_t)xp_wall_ms(), &err) !=
+        XA_OK) {
+        fprintf(stderr, "FAIL: account disable %s: %s\n", jid, err.detail);
+        g_failures++;
+    }
+}
+
+static void dump_log_if_failed(const char *label, int before)
+{
+    char *log = NULL;
+
+    if (g_failures == before) {
+        return;
+    }
+    fprintf(stderr, "--- %s: server log ---\n", label);
+    if (mdg_test_read_log(g_log, &log) == 0 && log) {
+        fprintf(stderr, "%s\n", log);
+    }
+    free(log);
+    fprintf(stderr, "--- end server log ---\n");
+}
+
+static int parse_port_after(const char *text, const char *marker,
+                            unsigned *out)
+{
+    const char *p = strstr(text, marker);
+    char *end = NULL;
+    unsigned long v;
+
+    if (!p) {
+        return -1;
+    }
+    p += strlen(marker);
+    v = strtoul(p, &end, 10);
+    if (end == p || v == 0 || v > 65535) {
+        return -1;
+    }
+    *out = (unsigned)v;
+    return 0;
+}
+
+static int start_server(mdg_test_child *child, unsigned *v4, unsigned *v6)
+{
+    const char *argv[] = { MDG_BINARY, "run", "--config", g_cfg, NULL };
+    char *log = NULL;
+    int rc = -1;
+
+    if (mdg_test_spawn_bg(argv, g_log, child) != 0) {
+        fprintf(stderr, "FAIL: cannot spawn server\n");
+        g_failures++;
+        return -1;
+    }
+    if (mdg_test_wait_log(g_log, "listening on 0.0.0.0:", 5000) != 1 ||
+        mdg_test_wait_log(g_log, "listening on [::]:", 5000) != 1) {
+        fprintf(stderr, "FAIL: server did not report both listeners\n");
+        g_failures++;
+        return -1;
+    }
+    if (mdg_test_read_log(g_log, &log) == 0 && log != NULL &&
+        parse_port_after(log, "listening on 0.0.0.0:", v4) == 0 &&
+        parse_port_after(log, "listening on [::]:", v6) == 0) {
+        rc = 0;
+    } else {
+        fprintf(stderr, "FAIL: cannot parse listening ports\n");
+        g_failures++;
+    }
+    free(log);
+    return rc;
+}
+
+static void stop_server(mdg_test_child *child, const char *label)
+{
+    int code = -1;
+
+    if (child->running) {
+        if (mdg_test_child_stop(child) != 0) {
+            fprintf(stderr, "FAIL %s: cannot signal server\n", label);
+            g_failures++;
+        } else {
+            int r = mdg_test_wait_exit(child, 5000, &code);
+
+            if (r != 1 || code != 0) {
+                fprintf(stderr,
+                        "FAIL %s: server stop wait=%d exit=%d\n", label, r,
+                        code);
+                g_failures++;
+            }
+        }
+    }
+    mdg_test_child_cleanup(child);
+}
+
+static mdg_tc *new_client(xp_io *loop)
+{
+    char ca_path[MDG_TEST_PATH_MAX + 16];
+    char err[256];
+    mdg_tc *tc;
+
+    snprintf(ca_path, sizeof ca_path, "%s/ca.pem", MDG_TEST_CERT_DIR);
+    tc = mdg_tc_create(loop, ca_path, err, sizeof err);
+    if (!tc) {
+        fprintf(stderr, "FAIL: cannot create client: %s\n", err);
+        g_failures++;
+    }
+    return tc;
+}
+
+static int client_connect(mdg_tc *tc, const char *host, unsigned port,
+                          const char *user, const char *password,
+                          const char *resource, const char *label)
+{
+    char err[256];
+
+    if (mdg_tc_connect(tc, host, port, "example.test", user, password,
+                       resource, err, sizeof err) != 0) {
+        fprintf(stderr, "FAIL %s: connect failed: %s\n", label, err);
+        g_failures++;
+        return -1;
+    }
+    return 0;
+}
+
+static int is_scram_sha256_mech(xm_sasl_mech mech)
+{
+    return mech == XM_SASL_SCRAM_SHA_256 || mech == XM_SASL_SCRAM_SHA_256_PLUS;
+}
+
+static int expect_ready(mdg_tc *tc, const char *label, int timeout_ms)
+{
+    int r = mdg_tc_wait_ready(tc, timeout_ms);
+
+    if (r != 1) {
+        fprintf(stderr,
+                "FAIL %s: wait_ready=%d closed=%d error=%d text='%s'\n", label,
+                r, mdg_tc_is_closed(tc), mdg_tc_had_error(tc),
+                mdg_tc_error_text(tc));
+        g_failures++;
+        return -1;
+    }
+    return 0;
+}
+
+static void expect_login_failure(mdg_tc *tc, const char *label)
+{
+    int r = mdg_tc_wait_done(tc, 5000);
+
+    if (r != 1) {
+        fprintf(stderr, "FAIL %s: connection did not finish (r=%d)\n", label,
+                r);
+        g_failures++;
+        return;
+    }
+    if (mdg_tc_is_ready(tc)) {
+        fprintf(stderr, "FAIL %s: unexpectedly became READY\n", label);
+        g_failures++;
+        return;
+    }
+    if (!mdg_tc_is_closed(tc)) {
+        fprintf(stderr, "FAIL %s: connection did not close\n", label);
+        g_failures++;
+        return;
+    }
+    if (!mdg_tc_had_error(tc) && mdg_tc_auth_failed_count(tc) == 0) {
+        fprintf(stderr, "FAIL %s: no error or auth failure observed\n", label);
+        g_failures++;
+    }
+}
+
+/* ---- Scenario 1: startup refusals -------------------------------------- */
+
+static void test_startup_refusals(void)
+{
+    mdg_test_process_result res;
+    const char *argv_cfg[] = { MDG_BINARY, "--config", g_cfg, NULL };
+    const char *argv_run[] = { MDG_BINARY, "run", "--config", g_cfg, NULL };
+    xa_db *db;
+
+    /* Fresh database without bootstrap. */
+    if (setup_dir("example.test") == 0) {
+        if (mdg_test_run(argv_cfg, NULL, &res) != 0) {
+            fprintf(stderr, "FAIL fresh db: cannot run server\n");
+            g_failures++;
+        } else {
+            if (res.exit_code != 1) {
+                fprintf(stderr, "FAIL fresh db: exit %d, expected 1\n",
+                        res.exit_code);
+                g_failures++;
+            }
+            if (strncmp(res.err, "madrigald: ", 11) != 0 ||
+                strstr(res.err, "bootstrap") == NULL) {
+                fprintf(stderr,
+                        "FAIL fresh db: stderr lacks bootstrap message: '%s'\n",
+                        res.err);
+                g_failures++;
+            }
+            if (res.out_len != 0) {
+                fprintf(stderr, "FAIL fresh db: unexpected stdout: '%s'\n",
+                        res.out);
+                g_failures++;
+            }
+            mdg_test_process_result_free(&res);
+        }
+        mdg_test_remove_dir(g_dir);
+    }
+
+    /* Default domain mismatch. */
+    if (setup_dir("example.test") == 0) {
+        db = open_db();
+        if (db) {
+            db_bootstrap(db, "admin@other.test", "adminpw");
+            mdg_auth_close(db);
+        }
+        if (mdg_test_run(argv_run, NULL, &res) != 0) {
+            fprintf(stderr, "FAIL domain mismatch: cannot run server\n");
+            g_failures++;
+        } else {
+            if (res.exit_code != 1) {
+                fprintf(stderr, "FAIL domain mismatch: exit %d, expected 1\n",
+                        res.exit_code);
+                g_failures++;
+            }
+            if (strncmp(res.err, "madrigald: ", 11) != 0 ||
+                strstr(res.err, "example.test") == NULL ||
+                strstr(res.err, "other.test") == NULL) {
+                fprintf(stderr,
+                        "FAIL domain mismatch: stderr should name both "
+                        "domains: '%s'\n",
+                        res.err);
+                g_failures++;
+            }
+            if (res.out_len != 0) {
+                fprintf(stderr,
+                        "FAIL domain mismatch: unexpected stdout: '%s'\n",
+                        res.out);
+                g_failures++;
+            }
+            mdg_test_process_result_free(&res);
+        }
+        mdg_test_remove_dir(g_dir);
+    }
+}
+
+/* ---- Scenario 2: dual-stack listeners and authentication --------------- */
+
+static void test_dual_stack_and_auth(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *v4admin = NULL;
+    mdg_tc *v6admin = NULL;
+    mdg_tc *wrongpw = NULL;
+    mdg_tc *unknown = NULL;
+    mdg_tc *disabled = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    xa_db *db;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    db = open_db();
+    if (db) {
+        db_bootstrap(db, "admin@example.test", "adminpw");
+        db_account_create(db, "admin@example.test", "user@example.test",
+                          "userpw");
+        db_account_create(db, "admin@example.test", "disabled@example.test",
+                          "dispw");
+        db_account_disable(db, "admin@example.test", "disabled@example.test");
+        mdg_auth_close(db);
+    }
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            v4admin = new_client(loop);
+            if (v4admin &&
+                client_connect(v4admin, "127.0.0.1", v4, "admin", "adminpw",
+                               "r1", "ipv4 admin") == 0 &&
+                expect_ready(v4admin, "ipv4 admin", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(v4admin),
+                             "admin@example.test/r1") == 0);
+                CHECK(is_scram_sha256_mech(mdg_tc_mech(v4admin)));
+            }
+            v6admin = new_client(loop);
+            if (v6admin &&
+                client_connect(v6admin, "::1", v6, "admin", "adminpw", "r6",
+                               "ipv6 admin") == 0 &&
+                expect_ready(v6admin, "ipv6 admin", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(v6admin),
+                             "admin@example.test/r6") == 0);
+                CHECK(is_scram_sha256_mech(mdg_tc_mech(v6admin)));
+            }
+
+            wrongpw = new_client(loop);
+            if (wrongpw &&
+                client_connect(wrongpw, "127.0.0.1", v4, "admin", "wrongpw",
+                               "w1", "wrong password") == 0) {
+                expect_login_failure(wrongpw, "wrong password");
+            }
+            unknown = new_client(loop);
+            if (unknown &&
+                client_connect(unknown, "127.0.0.1", v4, "nobody", "whatever",
+                               "u1", "unknown user") == 0) {
+                expect_login_failure(unknown, "unknown user");
+            }
+            disabled = new_client(loop);
+            if (disabled &&
+                client_connect(disabled, "127.0.0.1", v4, "disabled",
+                               "dispw", "d1", "disabled account") == 0) {
+                expect_login_failure(disabled, "disabled account");
+            }
+        }
+    }
+    mdg_tc_destroy(v4admin);
+    mdg_tc_destroy(v6admin);
+    mdg_tc_destroy(wrongpw);
+    mdg_tc_destroy(unknown);
+    mdg_tc_destroy(disabled);
+    if (loop) {
+        xp_io_destroy(loop);
+    }
+    stop_server(&child, "dual-stack scenario");
+    dump_log_if_failed("dual-stack and auth", before);
+    mdg_test_remove_dir(g_dir);
+}
+
+/* ---- Scenario 3: resource binding and supersede ------------------------ */
+
+static void check_generated_jid(const char *jid)
+{
+    const char *prefix = "admin@example.test/";
+    const char *res;
+    size_t i;
+
+    CHECK(strncmp(jid, prefix, strlen(prefix)) == 0);
+    res = jid + strlen(prefix);
+    CHECK(strlen(res) == 8);
+    for (i = 0; i < 8 && res[i] != '\0'; i++) {
+        int ok = (res[i] >= 'a' && res[i] <= 'z') ||
+                 (res[i] >= '0' && res[i] <= '9');
+
+        if (!ok) {
+            fprintf(stderr, "FAIL generated resource char '%c' in '%s'\n",
+                    res[i], jid);
+            g_failures++;
+            break;
+        }
+    }
+}
+
+static void test_bind_rules(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *req = NULL;
+    mdg_tc *gen = NULL;
+    mdg_tc *overlong = NULL;
+    mdg_tc *m1 = NULL;
+    mdg_tc *m2 = NULL;
+    mdg_tc *old = NULL;
+    mdg_tc *repl = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    xa_db *db;
+    char long_res[1101];
+
+    memset(&child, 0, sizeof child);
+    memset(long_res, 'a', 1100);
+    long_res[1100] = '\0';
+
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    db = open_db();
+    if (db) {
+        db_bootstrap(db, "admin@example.test", "adminpw");
+        mdg_auth_close(db);
+    }
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            req = new_client(loop);
+            if (req && client_connect(req, "127.0.0.1", v4, "admin",
+                                      "adminpw", "r1", "requested resource") ==
+                           0 &&
+                expect_ready(req, "requested resource", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(req), "admin@example.test/r1") == 0);
+            }
+
+            gen = new_client(loop);
+            if (gen && client_connect(gen, "127.0.0.1", v4, "admin",
+                                      "adminpw", NULL, "generated resource") ==
+                           0 &&
+                expect_ready(gen, "generated resource", 5000) == 0) {
+                check_generated_jid(mdg_tc_jid(gen));
+            }
+
+            overlong = new_client(loop);
+            if (overlong &&
+                client_connect(overlong, "127.0.0.1", v4, "admin",
+                               "adminpw", long_res, "overlong resource") ==
+                    0) {
+                expect_login_failure(overlong, "overlong resource");
+            }
+
+            m1 = new_client(loop);
+            if (m1 && client_connect(m1, "127.0.0.1", v4, "admin", "adminpw",
+                                     "m1", "multi m1") == 0 &&
+                expect_ready(m1, "multi m1", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(m1), "admin@example.test/m1") == 0);
+            }
+            m2 = new_client(loop);
+            if (m2 && client_connect(m2, "127.0.0.1", v4, "admin", "adminpw",
+                                     "m2", "multi m2") == 0 &&
+                expect_ready(m2, "multi m2", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(m2), "admin@example.test/m2") == 0);
+            }
+            if (m1 && m2 && mdg_tc_is_ready(m1) && mdg_tc_is_ready(m2)) {
+                CHECK(strcmp(mdg_tc_jid(m1), mdg_tc_jid(m2)) != 0);
+            }
+
+            old = new_client(loop);
+            if (old && client_connect(old, "127.0.0.1", v4, "admin",
+                                      "adminpw", "same", "supersede old") ==
+                           0 &&
+                expect_ready(old, "supersede old", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(old), "admin@example.test/same") ==
+                      0);
+            }
+            repl = new_client(loop);
+            if (repl && client_connect(repl, "127.0.0.1", v4, "admin",
+                                       "adminpw", "same", "supersede new") ==
+                            0 &&
+                expect_ready(repl, "supersede new", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(repl), "admin@example.test/same") ==
+                      0);
+            }
+            if (old && mdg_tc_is_ready(old)) {
+                int r = mdg_tc_wait_closed(old, 5000);
+
+                if (r != 1) {
+                    fprintf(stderr, "FAIL supersede old: wait_closed=%d\n", r);
+                    g_failures++;
+                }
+                CHECK(!mdg_tc_had_error(old));
+                CHECK(mdg_tc_auth_failed_count(old) == 0);
+            }
+        }
+    }
+    mdg_tc_destroy(req);
+    mdg_tc_destroy(gen);
+    mdg_tc_destroy(overlong);
+    mdg_tc_destroy(m1);
+    mdg_tc_destroy(m2);
+    mdg_tc_destroy(old);
+    mdg_tc_destroy(repl);
+    if (loop) {
+        xp_io_destroy(loop);
+    }
+    stop_server(&child, "bind rules scenario");
+    dump_log_if_failed("bind rules", before);
+    mdg_test_remove_dir(g_dir);
+}
+
+/* ---- Scenario 4: disconnect cleanup ----------------------------------- */
+
+static void test_disconnect_cleanup(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    xa_db *db;
+    char *log = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    db = open_db();
+    if (db) {
+        db_bootstrap(db, "admin@example.test", "adminpw");
+        mdg_auth_close(db);
+    }
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            if (a && client_connect(a, "127.0.0.1", v4, "admin", "adminpw",
+                                    "r1", "cleanup a") == 0 &&
+                expect_ready(a, "cleanup a", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(a), "admin@example.test/r1") == 0);
+                CHECK(mdg_tc_close(a) == 0);
+                CHECK(mdg_tc_wait_closed(a, 5000) == 1);
+                CHECK(mdg_test_wait_log_count(g_log, "connection closed", 1,
+                                              5000) == 1);
+            }
+
+            b = new_client(loop);
+            if (b && client_connect(b, "127.0.0.1", v4, "admin", "adminpw",
+                                    "r1", "cleanup b") == 0 &&
+                expect_ready(b, "cleanup b", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(b), "admin@example.test/r1") == 0);
+                if (mdg_test_read_log(g_log, &log) == 0 && log) {
+                    CHECK(strstr(log, "supersed") == NULL);
+                }
+                free(log);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop) {
+        xp_io_destroy(loop);
+    }
+    stop_server(&child, "disconnect cleanup scenario");
+    dump_log_if_failed("disconnect cleanup", before);
+    mdg_test_remove_dir(g_dir);
+}
+
+/* ---- Scenario 5: graceful stop ---------------------------------------- */
+
+static void test_graceful_stop(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    xa_db *db;
+    int code = -1;
+    int wr = 0;
+    char *log = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    db = open_db();
+    if (db) {
+        db_bootstrap(db, "admin@example.test", "adminpw");
+        mdg_auth_close(db);
+    }
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            if (a && client_connect(a, "127.0.0.1", v4, "admin", "adminpw",
+                                    "stopres", "stop client") == 0 &&
+                expect_ready(a, "stop client", 5000) == 0) {
+                CHECK(mdg_tc_jid(a)[0] != '\0');
+                CHECK(mdg_test_child_stop(&child) == 0);
+                {
+                    int r = mdg_tc_wait_closed(a, 2000);
+
+                    if (r != 1) {
+                        fprintf(stderr,
+                                "FAIL graceful stop: client wait_closed=%d\n",
+                                r);
+                        g_failures++;
+                    }
+                }
+                wr = mdg_test_wait_exit(&child, 5000, &code);
+                CHECK(wr == 1);
+                CHECK(code == 0);
+                if (mdg_test_read_log(g_log, &log) != 0 || !log) {
+                    fprintf(stderr, "FAIL graceful stop: cannot read log\n");
+                    g_failures++;
+                } else {
+                    CHECK(strstr(log, "shutting down") != NULL);
+                    CHECK(strstr(log, "stopped") != NULL);
+                }
+                free(log);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    if (loop) {
+        xp_io_destroy(loop);
+    }
+    mdg_test_child_cleanup(&child);
+    dump_log_if_failed("graceful stop", before);
+    mdg_test_remove_dir(g_dir);
+}
+
+int main(void)
+{
+    if (xp_io_global_init() != 0) {
+        fprintf(stderr, "cannot initialize platform I/O\n");
+        return 2;
+    }
+    test_startup_refusals();
+    test_dual_stack_and_auth();
+    test_bind_rules();
+    test_disconnect_cleanup();
+    test_graceful_stop();
+    xp_io_global_cleanup();
+
+    if (g_failures != 0) {
+        fprintf(stderr, "%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    printf("mdg_it_server: all checks passed\n");
+    return 0;
+}
