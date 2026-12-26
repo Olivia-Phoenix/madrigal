@@ -119,7 +119,7 @@ int mdg_router_handle(const mdg_router *r, const mdg_session *sender,
                          strcmp(type, "error") == 0);
     if (!type || (strcmp(type, "get") != 0 && strcmp(type, "set") != 0 &&
                   !is_result)) {
-        return result_error(out, sender, root, local_domain, sender->full,
+        return result_error(out, sender, root, sender->bare, sender->full,
                             "modify", "bad-request", "bad_type");
     }
 
@@ -152,7 +152,7 @@ int mdg_router_handle(const mdg_router *r, const mdg_session *sender,
         if (is_result) {
             return result_drop(out, "missing_id_dropped");
         }
-        return result_error(out, sender, root, local_domain, sender->full,
+        return result_error(out, sender, root, sender->bare, sender->full,
                             "modify", "bad-request", "missing_id");
     }
 

@@ -786,7 +786,7 @@ static void test_id_shape(void)
                     "<q xmlns='urn:x'/></iq>",
                     &res) == 0);
     root = check_error_shape(&res, &f, "modify", "bad-request",
-                             "example.test", "alice@example.test/ResA",
+                             "alice@example.test", "alice@example.test/ResA",
                              NULL);
     if (root) {
         CHECK(root->child_count == 2);
@@ -804,7 +804,7 @@ static void test_id_shape(void)
                     "<q xmlns='urn:x'/></iq>",
                     &res) == 0);
     root = check_error_shape(&res, &f, "modify", "bad-request",
-                             "example.test", "alice@example.test/ResA",
+                             "alice@example.test", "alice@example.test/ResA",
                              NULL);
     if (root) {
         CHECK(root->child_count == 2);
@@ -817,7 +817,7 @@ static void test_id_shape(void)
                     " to='bob@example.test/ResB' id='' type='get'/>",
                     &res) == 0);
     root = check_error_shape(&res, &f, "modify", "bad-request",
-                             "example.test", "alice@example.test/ResA",
+                             "alice@example.test", "alice@example.test/ResA",
                              NULL);
     if (root) {
         CHECK(root->child_count == 1);
@@ -860,7 +860,7 @@ static void test_type_shape(void)
                     "<q xmlns='urn:x'/></iq>",
                     &res) == 0);
     root = check_error_shape(&res, &f, "modify", "bad-request",
-                             "example.test", "alice@example.test/ResA",
+                             "alice@example.test", "alice@example.test/ResA",
                              "ty1");
     if (root) {
         CHECK(root->child_count == 2);
@@ -877,8 +877,9 @@ static void test_type_shape(void)
                     " to='bob@example.test/ResB' id='ty2' type='foo'>"
                     "<q xmlns='urn:x'/></iq>",
                     &res) == 0);
-    check_error_shape(&res, &f, "modify", "bad-request", "example.test",
-                      "alice@example.test/ResA", "ty2");
+    check_error_shape(&res, &f, "modify", "bad-request",
+                      "alice@example.test", "alice@example.test/ResA",
+                      "ty2");
     mdg_router_result_free(&res);
 
     /* Type values are case-sensitive; empty id is not echoed. */
@@ -887,7 +888,7 @@ static void test_type_shape(void)
                     " to='bob@example.test/ResB' id='' type='RESULT'/>",
                     &res) == 0);
     root = check_error_shape(&res, &f, "modify", "bad-request",
-                             "example.test", "alice@example.test/ResA",
+                             "alice@example.test", "alice@example.test/ResA",
                              NULL);
     if (root) {
         CHECK(root->child_count == 1);
@@ -905,7 +906,7 @@ static void test_type_shape(void)
                     "</error></iq>",
                     &res) == 0);
     root = check_error_shape(&res, &f, "modify", "bad-request",
-                             "example.test", "alice@example.test/ResA",
+                             "alice@example.test", "alice@example.test/ResA",
                              "ty3");
     if (root) {
         CHECK(root->child_count == 2);
@@ -921,8 +922,9 @@ static void test_type_shape(void)
                     "<iq from='bob@example.test/ResB'"
                     " to='bob@example.test/ResB' id='ty4' type='bogus'/>",
                     &res) == 0);
-    check_error_shape(&res, &f, "modify", "bad-request", "example.test",
-                      "alice@example.test/ResA", "ty4");
+    check_error_shape(&res, &f, "modify", "bad-request",
+                      "alice@example.test", "alice@example.test/ResA",
+                      "ty4");
     mdg_router_result_free(&res);
 
     fixture_destroy(&f);
