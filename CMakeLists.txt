@@ -115,4 +115,12 @@ if(MDG_BUILD_TESTS)
         MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
     mdg_enable_warnings(test_mdg_server_it)
     add_test(NAME mdg_server_it COMMAND test_mdg_server_it)
+
+    add_executable(test_mdg_it_routing tests/mdg_it_routing.c tests/mdg_test_client.c tests/mdg_test_support.c)
+    target_link_libraries(test_mdg_it_routing PRIVATE madrigal_core xmppconnection xmpp_auth xmpp_platform xmpp_i18n op_hashtable)
+    target_compile_definitions(test_mdg_it_routing PRIVATE
+        MDG_BINARY="$<TARGET_FILE:madrigald>"
+        MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
+    mdg_enable_warnings(test_mdg_it_routing)
+    add_test(NAME mdg_routing_it COMMAND test_mdg_it_routing)
 endif()
