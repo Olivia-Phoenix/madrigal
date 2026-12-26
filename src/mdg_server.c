@@ -36,6 +36,7 @@
 #define MDG_SRV_XM_OUT_CAP 16384u
 #define MDG_SRV_MAX_FILE (1024u * 1024u)
 #define MDG_SRV_DRAIN_MS 2000u
+#define MDG_SRV_WRITE_STALL_MS 5000u
 #define MDG_SRV_COMPONENT "mdg_server"
 
 typedef struct mdg_conn mdg_conn;
@@ -70,6 +71,8 @@ struct mdg_conn {
     int draining;
     int close_submitted;
     int needs_drive;
+    int read_again; /* transport read returned would-block in this drive */
+    uint64_t write_blocked_ms; /* nonzero while the out queue is at cap */
     xp_timer *timer;
     mdg_timer_node timer_node;
     xa_scram_verifier scram;
@@ -193,7 +196,8 @@ static void mdg_conn_cancel_timer(mdg_conn *c)
 
 static void mdg_conn_arm_timer(mdg_conn *c)
 {
-    int ms;
+    uint64_t now;
+    int ms = -1;
 
     if (c->timer) {
         xp_io_timer_cancel(c->srv->loop, c->timer);
@@ -203,9 +207,24 @@ static void mdg_conn_arm_timer(mdg_conn *c)
         return;
     }
     ms = xm_next_timeout_ms(c->xm);
+    now = xp_io_now_ms(c->srv->loop);
+    if (c->write_blocked_ms != 0) {
+        uint64_t elapsed = now > c->write_blocked_ms
+                               ? now - c->write_blocked_ms
+                               : 0;
+        uint64_t rem = elapsed >= MDG_SRV_WRITE_STALL_MS
+                           ? 0
+                           : MDG_SRV_WRITE_STALL_MS - elapsed;
+
+        if (rem > 0x7fffffffu) {
+            rem = 0x7fffffffu;
+        }
+        if (ms < 0 || (int)rem < ms) {
+            ms = (int)rem;
+        }
+    }
     if (ms >= 0) {
-        uint64_t deadline =
-            xp_io_now_ms(c->srv->loop) + (uint64_t)(unsigned)ms;
+        uint64_t deadline = now + (uint64_t)(unsigned)ms;
 
         c->timer = xp_io_timer_add(c->srv->loop, deadline, &c->timer_node);
     }
@@ -260,6 +279,22 @@ static void mdg_conn_try_send(mdg_conn *c)
     }
 }
 
+static void mdg_conn_drain_step(mdg_conn *c)
+{
+    if (c->close_submitted || c->send_pending) {
+        return;
+    }
+    if (c->out_len > 0 && c->stream && !c->peer_error) {
+        mdg_conn_try_send(c);
+        if (c->send_pending || c->close_submitted) {
+            return;
+        }
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "cannot flush queued output; closing stream");
+    }
+    mdg_conn_submit_close(c);
+}
+
 static void mdg_conn_try_recv(mdg_conn *c)
 {
     size_t unread;
@@ -270,6 +305,9 @@ static void mdg_conn_try_recv(mdg_conn *c)
         c->peer_error) {
         return;
     }
+    /* Compaction is only safe while no recv is outstanding: a pending recv
+     * writes at in_buf + in_len, and in_len must stay fixed at that offset
+     * until the completion arrives. */
     unread = c->in_len - c->in_off;
     if (unread >= 1024) {
         return;
@@ -331,15 +369,13 @@ static void mdg_conn_finalize_closed(mdg_conn *c)
     mdg_conn_cancel_timer(c);
     mdg_conn_release_session(c);
     c->draining = 1;
-    if (c->out_len > 0) {
-        mdg_conn_try_send(c);
-    } else {
-        mdg_conn_submit_close(c);
-    }
+    mdg_conn_drain_step(c);
 }
 
 static void mdg_conn_schedule(mdg_conn *c)
 {
+    uint64_t now;
+
     if (!c->xm || c->xm_closed || c->draining || c->close_submitted) {
         return;
     }
@@ -351,6 +387,20 @@ static void mdg_conn_schedule(mdg_conn *c)
     }
     if (c->peer_error) {
         mdg_conn_force_close(c, "transport error");
+        return;
+    }
+    now = xp_io_now_ms(c->srv->loop);
+    if (c->out_len < c->out_cap) {
+        c->write_blocked_ms = 0;
+    } else if (c->write_blocked_ms == 0 && c->send_pending) {
+        c->write_blocked_ms = now != 0 ? now : 1;
+    }
+    if (c->write_blocked_ms != 0 && now >= c->write_blocked_ms &&
+        now - c->write_blocked_ms >= MDG_SRV_WRITE_STALL_MS) {
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                "outbound queue stalled at %u bytes; closing connection",
+                (unsigned)c->out_cap);
+        mdg_conn_force_close(c, "outbound queue stalled");
         return;
     }
     mdg_conn_arm_timer(c);
@@ -366,30 +416,38 @@ static void mdg_conn_drive(mdg_conn *c, unsigned ready)
     }
     if (!c->xm) {
         if (c->draining) {
-            if (c->out_len > 0) {
-                mdg_conn_try_send(c);
-            } else {
-                mdg_conn_submit_close(c);
-            }
+            mdg_conn_drain_step(c);
         }
         return;
     }
     while (c->xm && !c->xm_closed && guard < 256) {
-        size_t before = c->in_len - c->in_off;
         unsigned want = 0;
-        unsigned r = ready;
+        unsigned r = ready | XM_IO_READ;
+        xm_status st;
+        xm_state state;
 
-        if (before > 0 || c->peer_error) {
-            r |= XM_IO_READ;
-        }
+        c->read_again = 0;
         guard++;
-        (void)xm_drive(c->xm, r, &want);
+        st = xm_drive(c->xm, r, &want);
         ready = 0;
         if (c->xm_closed || !c->xm) {
             break;
         }
-        if (c->in_len > c->in_off && (want & XM_IO_READ) &&
-            c->in_len - c->in_off < before) {
+        if (st == XM_EBUSY || st == XM_ENOSPC ||
+            (c->out_len >= c->out_cap && (want & XM_IO_WRITE) != 0)) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "connection output exceeds %u-byte outbound queue; "
+                    "closing connection",
+                    (unsigned)c->out_cap);
+            mdg_conn_force_close(c, "outbound queue full");
+            return;
+        }
+        /* Keep driving while the transport or the TLS layer may still hold
+         * data: read_again is set only once a transport read would block. */
+        state = xm_conn_state(c->xm);
+        if (state != XM_STATE_CLOSING && state != XM_STATE_FAILED &&
+            state != XM_STATE_CLOSED && (want & XM_IO_READ) != 0 &&
+            !c->read_again) {
             continue;
         }
         break;
@@ -442,11 +500,10 @@ static xm_io_status mdg_conn_transport_read(void *ctx, unsigned char *buf,
         size_t take = avail < cap ? avail : cap;
 
         memcpy(buf, c->in_buf + c->in_off, take);
+        /* Advance only the read offset: in_len is the write offset of any
+         * outstanding recv and must not move until that completion arrives
+         * (in_off may equal in_len meanwhile). */
         c->in_off += take;
-        if (c->in_off == c->in_len) {
-            c->in_off = 0;
-            c->in_len = 0;
-        }
         *n = take;
         return XM_IO_OK;
     }
@@ -456,6 +513,7 @@ static xm_io_status mdg_conn_transport_read(void *ctx, unsigned char *buf,
     if (c->peer_closed) {
         return XM_IO_EOF;
     }
+    c->read_again = 1;
     return XM_IO_AGAIN;
 }
 
@@ -477,6 +535,12 @@ static xm_io_status mdg_conn_transport_write(void *ctx,
     mdg_conn_out_compact(c);
     avail = c->out_cap - c->out_off - c->out_len;
     if (avail == 0) {
+        if (c->write_blocked_ms == 0) {
+            c->write_blocked_ms = xp_io_now_ms(c->srv->loop);
+            if (c->write_blocked_ms == 0) {
+                c->write_blocked_ms = 1;
+            }
+        }
         return XM_IO_AGAIN;
     }
     take = len < avail ? len : avail;
@@ -750,24 +814,21 @@ static void mdg_conn_on_send(mdg_conn *c, const xp_io_completion *cpl)
     if (c->close_submitted) {
         return;
     }
+    if (c->out_len < c->out_cap) {
+        c->write_blocked_ms = 0;
+    }
     if (c->peer_error) {
         if (c->xm && !c->xm_closed) {
             mdg_conn_drive(c, XM_IO_READ);
         } else if (c->draining) {
-            c->out_off = 0;
-            c->out_len = 0;
-            mdg_conn_submit_close(c);
+            mdg_conn_drain_step(c);
         }
         return;
     }
     if (c->xm && !c->xm_closed) {
         mdg_conn_drive(c, XM_IO_WRITE);
     } else if (c->draining) {
-        if (c->out_len > 0) {
-            mdg_conn_try_send(c);
-        } else {
-            mdg_conn_submit_close(c);
-        }
+        mdg_conn_drain_step(c);
     }
 }
 

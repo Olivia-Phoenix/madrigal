@@ -60,6 +60,12 @@ int mdg_tc_close(mdg_tc *tc);
  * Returns 0 on success, -1 on error. */
 int mdg_tc_send_stanza(mdg_tc *tc, const sg_node *root);
 
+/* Disables XEP-0198 stream management for this client (call before
+ * mdg_tc_connect). Useful when a test intentionally stops reading a peer:
+ * with SM enabled its unacknowledged-byte limit would otherwise reject new
+ * output before the server's outbound queue cap is reached. */
+void mdg_tc_disable_stream_management(mdg_tc *tc);
+
 /* Waits up to timeout_ms for the next inbound top-level stanza and removes it
  * from the queue. Returns 1 and stores an owned deep copy in *out (free with
  * mdg_tc_stanza_free), 0 on timeout, -1 when the connection ended before

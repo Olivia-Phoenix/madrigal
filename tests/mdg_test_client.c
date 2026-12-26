@@ -44,11 +44,13 @@ struct mdg_tc {
     int draining;
     int close_submitted;
     int needs_drive;
+    int read_again;
 
     int ready;
     int closed;
     int error_seen;
     int auth_failed;
+    int disable_sm;
     xm_failure failure;
     xm_stream_condition condition;
     xm_sasl_condition last_sasl;
@@ -231,10 +233,26 @@ static void tc_submit_close(mdg_tc *tc)
     }
 }
 
+static void tc_try_send(mdg_tc *tc);
+
+static void tc_drain_step(mdg_tc *tc)
+{
+    if (tc->close_submitted || tc->send_pending) {
+        return;
+    }
+    if (tc->out_len > 0 && tc->stream && !tc->peer_error) {
+        tc_try_send(tc);
+        if (tc->send_pending || tc->close_submitted) {
+            return;
+        }
+    }
+    tc_submit_close(tc);
+}
+
 static void tc_try_send(mdg_tc *tc)
 {
     if (!tc->stream || tc->close_submitted || tc->send_pending ||
-        tc->out_len == 0) {
+        tc->out_len == 0 || tc->peer_error) {
         return;
     }
     if (tc->out_off > 0) {
@@ -264,6 +282,9 @@ static void tc_try_recv(mdg_tc *tc)
         tc->peer_error) {
         return;
     }
+    /* Compaction is only safe while no recv is outstanding: a pending recv
+     * writes at in_buf + in_len, and in_len stays fixed at that offset until
+     * the completion arrives. */
     unread = tc->in_len - tc->in_off;
     if (unread >= 1024) {
         return;
@@ -309,11 +330,7 @@ static void tc_finalize_closed(mdg_tc *tc)
     }
     tc->xm_closed = 1;
     tc->draining = 1;
-    if (tc->out_len > 0) {
-        tc_try_send(tc);
-    } else {
-        tc_submit_close(tc);
-    }
+    tc_drain_step(tc);
 }
 
 static void tc_schedule(mdg_tc *tc)
@@ -342,30 +359,26 @@ static void tc_drive(mdg_tc *tc, unsigned ready)
     }
     if (!tc->xm) {
         if (tc->draining) {
-            if (tc->out_len > 0) {
-                tc_try_send(tc);
-            } else {
-                tc_submit_close(tc);
-            }
+            tc_drain_step(tc);
         }
         return;
     }
     while (tc->xm && !tc->xm_closed && guard < 256) {
-        size_t before = tc->in_len - tc->in_off;
         unsigned want = 0;
-        unsigned r = ready;
+        unsigned r = ready | XM_IO_READ;
+        xm_state state;
 
-        if (before > 0 || tc->peer_error) {
-            r |= XM_IO_READ;
-        }
+        tc->read_again = 0;
         guard++;
         (void)xm_drive(tc->xm, r, &want);
         ready = 0;
         if (tc->xm_closed || !tc->xm) {
             break;
         }
-        if (tc->in_len > tc->in_off && (want & XM_IO_READ) &&
-            tc->in_len - tc->in_off < before) {
+        state = xm_conn_state(tc->xm);
+        if (state != XM_STATE_CLOSING && state != XM_STATE_FAILED &&
+            state != XM_STATE_CLOSED && (want & XM_IO_READ) != 0 &&
+            !tc->read_again) {
             continue;
         }
         break;
@@ -390,11 +403,9 @@ static xm_io_status tc_transport_read(void *ctx, unsigned char *buf,
         size_t take = avail < cap ? avail : cap;
 
         memcpy(buf, tc->in_buf + tc->in_off, take);
+        /* Advance only the read offset: in_len is the write offset of any
+         * outstanding recv and must not move until that completion arrives. */
         tc->in_off += take;
-        if (tc->in_off == tc->in_len) {
-            tc->in_off = 0;
-            tc->in_len = 0;
-        }
         *n = take;
         return XM_IO_OK;
     }
@@ -404,6 +415,7 @@ static xm_io_status tc_transport_read(void *ctx, unsigned char *buf,
     if (tc->peer_closed) {
         return XM_IO_EOF;
     }
+    tc->read_again = 1;
     return XM_IO_AGAIN;
 }
 
@@ -533,20 +545,14 @@ static void tc_on_send(mdg_tc *tc, const xp_io_completion *cpl)
         if (tc->xm && !tc->xm_closed) {
             tc_drive(tc, XM_IO_READ);
         } else if (tc->draining) {
-            tc->out_off = 0;
-            tc->out_len = 0;
-            tc_submit_close(tc);
+            tc_drain_step(tc);
         }
         return;
     }
     if (tc->xm && !tc->xm_closed) {
         tc_drive(tc, XM_IO_WRITE);
     } else if (tc->draining) {
-        if (tc->out_len > 0) {
-            tc_try_send(tc);
-        } else {
-            tc_submit_close(tc);
-        }
+        tc_drain_step(tc);
     }
 }
 
@@ -588,8 +594,8 @@ static void tc_on_connect(mdg_tc *tc, const xp_io_completion *cpl)
     cc.password = tc->password;
     cc.resource = tc->resource[0] != '\0' ? tc->resource : NULL;
     cc.precis = 0;
-    cc.stream_management = 0;
-    cc.sm_resume = 0;
+    cc.stream_management = tc->disable_sm ? -1 : 0;
+    cc.sm_resume = tc->disable_sm ? -1 : 0;
     if (xmc_create(&cc, &tc->xm) != XM_OK) {
         tc->connect_failed = 1;
         tc->close_submitted = 1;
@@ -923,6 +929,13 @@ int mdg_tc_collect_stanza(mdg_tc *tc, int timeout_ms, sp_node **out)
 int mdg_tc_is_ready(const mdg_tc *tc)
 {
     return tc ? tc->ready : 0;
+}
+
+void mdg_tc_disable_stream_management(mdg_tc *tc)
+{
+    if (tc) {
+        tc->disable_sm = 1;
+    }
 }
 
 int mdg_tc_is_closed(const mdg_tc *tc)

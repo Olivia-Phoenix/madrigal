@@ -135,6 +135,76 @@ static void db_account_disable(xa_db *db, const char *actor, const char *jid)
     }
 }
 
+static size_t log_count_needle(const char *needle)
+{
+    char *log = NULL;
+    size_t n = 0;
+    size_t nlen = strlen(needle);
+
+    if (mdg_test_read_log(g_log, &log) != 0 || !log) {
+        free(log);
+        return 0;
+    }
+    if (nlen > 0) {
+        const char *p = log;
+
+        while ((p = strstr(p, needle)) != NULL) {
+            n++;
+            p += nlen;
+        }
+    }
+    free(log);
+    return n;
+}
+
+static int log_contains_needle(const char *needle)
+{
+    return log_count_needle(needle) > 0;
+}
+
+static const char *sp_attr_local(const sp_node *n, const char *local)
+{
+    size_t i;
+
+    if (!n) {
+        return NULL;
+    }
+    for (i = 0; i < n->attr_count; i++) {
+        if (n->attrs[i].local && strcmp(n->attrs[i].local, local) == 0) {
+            return n->attrs[i].value;
+        }
+    }
+    return NULL;
+}
+
+static int send_forward_iq(mdg_tc *sender, const char *id, const char *to,
+                           const char *payload)
+{
+    sg_attr attrs[3];
+    sg_node child;
+    sg_node iq;
+
+    memset(attrs, 0, sizeof attrs);
+    attrs[0].local = "type";
+    attrs[0].value = "get";
+    attrs[1].local = "id";
+    attrs[1].value = id;
+    attrs[2].local = "to";
+    attrs[2].value = to;
+    memset(&child, 0, sizeof child);
+    child.ns = "urn:mdg:test";
+    child.local = "payload";
+    child.text = payload;
+    memset(&iq, 0, sizeof iq);
+    iq.ns = "jabber:client";
+    iq.local = "iq";
+    iq.attrs = attrs;
+    iq.attr_count = 3;
+    iq.children = &child;
+    iq.child_count = 1;
+    return mdg_tc_send_stanza(sender, &iq);
+}
+
 static void dump_log_if_failed(const char *label, int before)
 {
     char *log = NULL;
@@ -723,6 +793,155 @@ static void test_graceful_stop(void)
     mdg_test_remove_dir(g_dir);
 }
 
+/* ---- Scenario 6: outbound queue cap closes a non-reading peer --------- */
+
+static void test_queue_cap_close(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop1 = NULL;
+    xp_io *loop2 = NULL;
+    mdg_tc *target = NULL;
+    mdg_tc *sender = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    xa_db *db;
+    char payload[7001];
+    char id[32];
+    int i;
+    int closed_by_cap = 0;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    db = open_db();
+    if (db) {
+        db_bootstrap(db, "admin@example.test", "adminpw");
+        mdg_auth_close(db);
+    }
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop1 = xp_io_create();
+        loop2 = xp_io_create();
+        CHECK(loop1 != NULL);
+        CHECK(loop2 != NULL);
+        if (loop1) {
+            target = new_client(loop1);
+            if (target) {
+                mdg_tc_disable_stream_management(target);
+            }
+            if (target &&
+                client_connect(target, "127.0.0.1", v4, "admin", "adminpw",
+                               "t", "queue target") == 0 &&
+                expect_ready(target, "queue target", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(target),
+                             "admin@example.test/t") == 0);
+            }
+            /* loop1 is intentionally not pumped again until teardown, so the
+             * target stops reading while the server keeps sending to it. */
+        }
+        if (loop2) {
+            sender = new_client(loop2);
+            if (sender) {
+                mdg_tc_disable_stream_management(sender);
+            }
+            if (sender &&
+                client_connect(sender, "127.0.0.1", v4, "admin", "adminpw",
+                               "s", "queue sender") == 0 &&
+                expect_ready(sender, "queue sender", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(sender),
+                             "admin@example.test/s") == 0);
+            }
+        }
+        if (target && sender && mdg_tc_is_ready(target) &&
+            mdg_tc_is_ready(sender)) {
+            memset(payload, 'x', 7000);
+            payload[7000] = '\0';
+            for (i = 1; i <= 1200; i++) {
+                size_t fwd_before;
+                int tries;
+
+                snprintf(id, sizeof id, "q%d", i);
+                if (send_forward_iq(sender, id, "admin@example.test/t",
+                                    payload) != 0) {
+                    fprintf(stderr,
+                            "FAIL queue cap: sender send failed at %d\n", i);
+                    g_failures++;
+                    break;
+                }
+                fwd_before = log_count_needle("forwarding stanza");
+                for (tries = 0; tries < 400; tries++) {
+                    if (mdg_tc_pump(sender, 1) != 0) {
+                        fprintf(stderr, "FAIL queue cap: sender loop error\n");
+                        g_failures++;
+                        tries = 400;
+                        break;
+                    }
+                    if (log_contains_needle("outbound queue")) {
+                        closed_by_cap = 1;
+                        break;
+                    }
+                    if (log_count_needle("forwarding stanza") > fwd_before) {
+                        break;
+                    }
+                }
+                if (closed_by_cap) {
+                    break;
+                }
+                if (tries >= 400) {
+                    fprintf(stderr,
+                            "FAIL queue cap: request %d was not forwarded\n",
+                            i);
+                    g_failures++;
+                    break;
+                }
+            }
+            if (!closed_by_cap) {
+                fprintf(stderr,
+                        "FAIL queue cap: server did not close the stalled "
+                        "non-reading target\n");
+                g_failures++;
+            } else {
+                sp_node *reply = NULL;
+
+                CHECK(log_contains_needle("error mdg_server:"));
+                CHECK(mdg_tc_is_ready(sender));
+                /* The server is still healthy and the target session was
+                 * removed: a new IQ to it gets service-unavailable. */
+                snprintf(id, sizeof id, "after-cap");
+                if (send_forward_iq(sender, id, "admin@example.test/t",
+                                    "ping") != 0 ||
+                    mdg_tc_collect_stanza(sender, 3000, &reply) != 1) {
+                    fprintf(stderr,
+                            "FAIL queue cap: no error reply after target "
+                            "close\n");
+                    g_failures++;
+                } else {
+                    const char *type = sp_attr_local(reply, "type");
+                    const char *rid = sp_attr_local(reply, "id");
+
+                    CHECK(reply->local != NULL &&
+                          strcmp(reply->local, "iq") == 0);
+                    CHECK(type != NULL && strcmp(type, "error") == 0);
+                    CHECK(rid != NULL && strcmp(rid, "after-cap") == 0);
+                    mdg_tc_stanza_free(reply);
+                }
+            }
+        }
+    }
+    mdg_tc_destroy(sender);
+    mdg_tc_destroy(target);
+    if (loop2) {
+        xp_io_destroy(loop2);
+    }
+    if (loop1) {
+        xp_io_destroy(loop1);
+    }
+    stop_server(&child, "queue cap scenario");
+    dump_log_if_failed("queue cap close", before);
+    mdg_test_remove_dir(g_dir);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -734,6 +953,7 @@ int main(void)
     test_bind_rules();
     test_disconnect_cleanup();
     test_graceful_stop();
+    test_queue_cap_close();
     xp_io_global_cleanup();
 
     if (g_failures != 0) {
