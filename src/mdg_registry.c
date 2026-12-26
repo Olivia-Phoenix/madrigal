@@ -1,0 +1,254 @@
+#include "mdg_registry.h"
+
+#include "mdg_jid.h"
+#include "op_hashtable.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define MDG_GENERATED_RESOURCE_LEN 8u
+#define MDG_GENERATED_ATTEMPTS 8u
+#define MDG_GENERATED_CHARSET "abcdefghijklmnopqrstuvwxyz0123456789"
+#define MDG_GENERATED_CHARSET_LEN 36u
+
+struct mdg_registry {
+    void *table;
+};
+
+static mdg_session *find_session(const mdg_registry *r, const char *full)
+{
+    void *value;
+    size_t value_len = 0;
+    mdg_session *session = NULL;
+
+    if (!r || !r->table || !full) {
+        return NULL;
+    }
+    value = op_hashtable_get_key_s(r->table, full, &value_len);
+    if (!value || value_len != sizeof session) {
+        return NULL;
+    }
+    memcpy(&session, value, sizeof session);
+    return session;
+}
+
+static int table_put(mdg_registry *r, const char *full, mdg_session *session)
+{
+    return op_hashtable_add_s(r->table, full, &session, sizeof session);
+}
+
+mdg_registry *mdg_registry_create(void)
+{
+    mdg_registry *r = calloc(1, sizeof *r);
+
+    if (!r) {
+        return NULL;
+    }
+    r->table = op_hashtable_create();
+    if (!r->table) {
+        free(r);
+        return NULL;
+    }
+    return r;
+}
+
+void mdg_registry_destroy(mdg_registry *r)
+{
+    if (!r) {
+        return;
+    }
+    op_hashtable_destroy(r->table);
+    free(r);
+}
+
+static int copy_field(char *dst, size_t cap, const char *src)
+{
+    size_t n = strlen(src);
+
+    if (n + 1 > cap) {
+        return 0;
+    }
+    memcpy(dst, src, n + 1);
+    return 1;
+}
+
+static mdg_session *session_new(const char *localpart, const char *domain,
+                                const char *bare, const char *resource,
+                                const char *full, void *conn)
+{
+    mdg_session *s = calloc(1, sizeof *s);
+
+    if (!s) {
+        return NULL;
+    }
+    if (!copy_field(s->localpart, sizeof s->localpart, localpart) ||
+        !copy_field(s->domain, sizeof s->domain, domain) ||
+        !copy_field(s->resource, sizeof s->resource, resource) ||
+        !copy_field(s->bare, sizeof s->bare, bare) ||
+        !copy_field(s->full, sizeof s->full, full)) {
+        free(s);
+        return NULL;
+    }
+    s->conn = conn;
+    s->active = 0;
+    return s;
+}
+
+mdg_bind_status mdg_registry_bind(mdg_registry *r,
+    const char *prepared_localpart, const char *canonical_domain,
+    const char *requested_resource, void *conn,
+    mdg_random_fn rnd, void *rnd_ctx,
+    mdg_session **out_session, mdg_session **superseded)
+{
+    char bare[MDG_JID_MAX];
+    char full[MDG_JID_MAX];
+    char resource[MDG_RESOURCE_MAX];
+    size_t lp_len;
+    size_t dom_len;
+    size_t bare_len;
+
+    if (out_session) {
+        *out_session = NULL;
+    }
+    if (superseded) {
+        *superseded = NULL;
+    }
+    if (!r || !r->table || !out_session || !prepared_localpart ||
+        !canonical_domain) {
+        return MDG_BIND_NOT_ALLOWED;
+    }
+    lp_len = strlen(prepared_localpart);
+    dom_len = strlen(canonical_domain);
+    if (lp_len == 0 || dom_len == 0 || lp_len >= MDG_LOCALPART_MAX ||
+        dom_len >= MDG_DOMAIN_MAX || lp_len + 1 + dom_len >= sizeof bare) {
+        return MDG_BIND_NOT_ALLOWED;
+    }
+    memcpy(bare, prepared_localpart, lp_len);
+    bare[lp_len] = '@';
+    memcpy(bare + lp_len + 1, canonical_domain, dom_len + 1);
+    bare_len = lp_len + 1 + dom_len;
+
+    if (requested_resource && requested_resource[0] != '\0') {
+        mdg_session *old;
+        mdg_session *s;
+        size_t rlen;
+
+        if (mdg_resource_prepare(requested_resource, resource,
+                                 sizeof resource) != MDG_JID_OK) {
+            return MDG_BIND_NOT_ALLOWED;
+        }
+        rlen = strlen(resource);
+        if (bare_len + 1 + rlen >= sizeof full) {
+            return MDG_BIND_NOT_ALLOWED;
+        }
+        memcpy(full, bare, bare_len);
+        full[bare_len] = '/';
+        memcpy(full + bare_len + 1, resource, rlen + 1);
+
+        old = find_session(r, full);
+        if (old && !superseded) {
+            return MDG_BIND_NOT_ALLOWED;
+        }
+        s = session_new(prepared_localpart, canonical_domain, bare, resource,
+                        full, conn);
+        if (!s) {
+            return MDG_BIND_RESOURCE_CONSTRAINT;
+        }
+        if (table_put(r, full, s) != 0) {
+            mdg_session_free(s);
+            return MDG_BIND_RESOURCE_CONSTRAINT;
+        }
+        *out_session = s;
+        if (superseded) {
+            *superseded = old;
+        }
+        return MDG_BIND_OK;
+    }
+
+    {
+        unsigned int attempt;
+
+        if (!rnd) {
+            return MDG_BIND_RESOURCE_CONSTRAINT;
+        }
+        for (attempt = 0; attempt < MDG_GENERATED_ATTEMPTS; attempt++) {
+            unsigned char bytes[MDG_GENERATED_RESOURCE_LEN];
+            size_t i;
+            size_t rlen = MDG_GENERATED_RESOURCE_LEN;
+            mdg_session *s;
+
+            if (rnd(rnd_ctx, bytes, sizeof bytes) != 0) {
+                return MDG_BIND_RESOURCE_CONSTRAINT;
+            }
+            for (i = 0; i < MDG_GENERATED_RESOURCE_LEN; i++) {
+                resource[i] = MDG_GENERATED_CHARSET[bytes[i] %
+                                                   MDG_GENERATED_CHARSET_LEN];
+            }
+            resource[rlen] = '\0';
+
+            if (bare_len + 1 + rlen >= sizeof full) {
+                return MDG_BIND_RESOURCE_CONSTRAINT;
+            }
+            memcpy(full, bare, bare_len);
+            full[bare_len] = '/';
+            memcpy(full + bare_len + 1, resource, rlen + 1);
+
+            if (find_session(r, full) != NULL) {
+                continue;
+            }
+            s = session_new(prepared_localpart, canonical_domain, bare,
+                            resource, full, conn);
+            if (!s) {
+                return MDG_BIND_RESOURCE_CONSTRAINT;
+            }
+            if (table_put(r, full, s) != 0) {
+                mdg_session_free(s);
+                return MDG_BIND_RESOURCE_CONSTRAINT;
+            }
+            *out_session = s;
+            return MDG_BIND_OK;
+        }
+    }
+    return MDG_BIND_RESOURCE_CONSTRAINT;
+}
+
+void mdg_session_activate(mdg_session *s)
+{
+    if (s) {
+        s->active = 1;
+    }
+}
+
+mdg_session *mdg_registry_find_active(const mdg_registry *r,
+                                      const char *canonical_full_jid)
+{
+    mdg_session *s = find_session(r, canonical_full_jid);
+
+    if (!s || !s->active) {
+        return NULL;
+    }
+    return s;
+}
+
+size_t mdg_registry_count(const mdg_registry *r)
+{
+    if (!r || !r->table) {
+        return 0;
+    }
+    return op_hashtable_entry_count(r->table);
+}
+
+void mdg_registry_release(mdg_registry *r, mdg_session *session)
+{
+    if (!r || !r->table || !session) {
+        return;
+    }
+    if (find_session(r, session->full) == session) {
+        (void)op_hashtable_del_s(r->table, session->full);
+    }
+}
+
+void mdg_session_free(mdg_session *session)
+{
+    free(session);
+}

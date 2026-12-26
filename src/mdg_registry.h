@@ -1,0 +1,68 @@
+#ifndef MDG_REGISTRY_H
+#define MDG_REGISTRY_H
+
+#include "mdg_settings.h"
+
+#include <stddef.h>
+
+typedef struct {
+    void *conn; /* opaque owner */
+    char localpart[MDG_LOCALPART_MAX];
+    char domain[MDG_DOMAIN_MAX];
+    char resource[MDG_RESOURCE_MAX];
+    char bare[MDG_JID_MAX];
+    char full[MDG_JID_MAX];
+    int active; /* 0 reserved, 1 active */
+} mdg_session;
+
+typedef struct mdg_registry mdg_registry;
+
+/* Fills len random bytes into buf and returns 0 on success, nonzero on
+ * failure. */
+typedef int (*mdg_random_fn)(void *ctx, unsigned char *buf, size_t len);
+
+typedef enum {
+    MDG_BIND_OK = 0,
+    MDG_BIND_NOT_ALLOWED,
+    MDG_BIND_RESOURCE_CONSTRAINT
+} mdg_bind_status;
+
+mdg_registry *mdg_registry_create(void);
+/* Frees the table only; sessions stay caller-owned. Safe with NULL. */
+void mdg_registry_destroy(mdg_registry *r);
+
+/* Reserves a full JID and returns a newly allocated session in *out_session
+ * (inactive until mdg_session_activate). requested_resource NULL or ""
+ * generates 8 lowercase alphanumeric characters from rnd, retried up to 8
+ * total attempts if the resulting full JID is in use; a generated resource
+ * never supersedes. A non-empty requested resource is prepared with
+ * mdg_resource_prepare; invalid/oversize resource or invalid localpart/domain
+ * yields MDG_BIND_NOT_ALLOWED. A requested full JID already in the table is
+ * superseded: the old session is removed, the new one reserved, and the old
+ * pointer returned in *superseded (never freed here); superseded must be
+ * non-NULL in that case. On failure the output pointers are NULL and the
+ * table is unchanged; resource exhaustion maps to
+ * MDG_BIND_RESOURCE_CONSTRAINT. */
+mdg_bind_status mdg_registry_bind(mdg_registry *r,
+    const char *prepared_localpart, const char *canonical_domain,
+    const char *requested_resource, void *conn,
+    mdg_random_fn rnd, void *rnd_ctx,
+    mdg_session **out_session, mdg_session **superseded);
+
+void mdg_session_activate(mdg_session *s);
+
+/* Returns the active session registered under canonical_full_jid, or NULL. */
+mdg_session *mdg_registry_find_active(const mdg_registry *r,
+                                      const char *canonical_full_jid);
+
+/* Number of registered sessions (reserved + active). */
+size_t mdg_registry_count(const mdg_registry *r);
+
+/* Removes session from the table without freeing it. No-op when session is
+ * not the currently registered entry for its full JID. */
+void mdg_registry_release(mdg_registry *r, mdg_session *session);
+
+/* Frees a session allocated by mdg_registry_bind. Safe with NULL. */
+void mdg_session_free(mdg_session *session);
+
+#endif

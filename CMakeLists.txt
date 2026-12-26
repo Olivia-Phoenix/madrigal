@@ -55,7 +55,10 @@ add_library(madrigal_core STATIC
     src/mdg_settings.c
     src/mdg_log.c
     src/mdg_auth.c
-    src/mdg_cli.c)
+    src/mdg_cli.c
+    src/mdg_jid.c
+    src/mdg_stanza.c
+    src/mdg_registry.c)
 target_include_directories(madrigal_core PUBLIC src)
 target_link_libraries(madrigal_core PRIVATE xmppconnection xmpp_auth xmpp_platform
     xmpp_i18n op_hashtable)
@@ -82,4 +85,19 @@ if(MDG_BUILD_TESTS)
     target_compile_definitions(test_mdg_cli_it PRIVATE MDG_BINARY="$<TARGET_FILE:madrigald>")
     mdg_enable_warnings(test_mdg_cli_it)
     add_test(NAME mdg_cli_it COMMAND test_mdg_cli_it)
+
+    add_executable(test_mdg_jid tests/mdg_unit_jid.c)
+    target_link_libraries(test_mdg_jid PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable)
+    mdg_enable_warnings(test_mdg_jid)
+    add_test(NAME mdg_jid COMMAND test_mdg_jid)
+
+    add_executable(test_mdg_stanza tests/mdg_unit_stanza.c)
+    target_link_libraries(test_mdg_stanza PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable)
+    mdg_enable_warnings(test_mdg_stanza)
+    add_test(NAME mdg_stanza COMMAND test_mdg_stanza)
+
+    add_executable(test_mdg_registry tests/mdg_unit_registry.c)
+    target_link_libraries(test_mdg_registry PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable)
+    mdg_enable_warnings(test_mdg_registry)
+    add_test(NAME mdg_registry COMMAND test_mdg_registry)
 endif()

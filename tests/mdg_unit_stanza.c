@@ -1,0 +1,609 @@
+#include "mdg_stanza.h"
+#include "stanza_generator.h"
+#include "stanza_parser.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                           \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
+            g_failures++;                                                     \
+        }                                                                     \
+    } while (0)
+
+#define CHECK_STR(actual, expected)                                           \
+    do {                                                                      \
+        const char *a_ = (actual);                                            \
+        const char *e_ = (expected);                                          \
+        if (!a_ || strcmp(a_, e_) != 0) {                                     \
+            fprintf(stderr,                                                   \
+                    "FAIL %s:%d: %s == \"%s\", expected \"%s\"\n", __FILE__,  \
+                    __LINE__, #actual, a_ ? a_ : "(null)", e_);               \
+            g_failures++;                                                     \
+        }                                                                     \
+    } while (0)
+
+#define STREAM_HDR                                                            \
+    "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'"          \
+    " xmlns='jabber:client' version='1.0'>"
+#define XML_NS "http://www.w3.org/XML/1998/namespace"
+#define STANZAS_NS "urn:ietf:params:xml:ns:xmpp-stanzas"
+
+static int feed_parse(const char *stanza_xml, sp_event_fn cb, void *ud)
+{
+    sp_parser *p = sp_parser_create(cb, ud);
+    int ok = 0;
+
+    if (!p) {
+        return -1;
+    }
+    if (sp_parser_feed(p, (const unsigned char *)STREAM_HDR,
+                       strlen(STREAM_HDR)) == SP_FEED_OK &&
+        sp_parser_feed(p, (const unsigned char *)stanza_xml,
+                       strlen(stanza_xml)) == SP_FEED_OK) {
+        ok = 1;
+    }
+    sp_parser_destroy(p);
+    return ok ? 0 : -1;
+}
+
+typedef struct {
+    const char *override_from;
+    sg_node *tree;
+    mdg_sg_status status;
+    int saw_stanza;
+    int saw_error;
+} capture_ctx;
+
+static int capture_cb(void *ud, const sp_event *ev)
+{
+    capture_ctx *ctx = ud;
+
+    if (ev->kind == SP_EV_ERROR) {
+        ctx->saw_error++;
+        return 0;
+    }
+    if (ev->kind != SP_EV_STANZA) {
+        return 0;
+    }
+    ctx->saw_stanza++;
+    if (!ctx->tree) {
+        ctx->status = mdg_sg_from_sp(ev->root, ctx->override_from, &ctx->tree);
+    }
+    return 0;
+}
+
+static int capture_tree(const char *xml, const char *override_from,
+                        sg_node **out)
+{
+    capture_ctx ctx;
+
+    memset(&ctx, 0, sizeof ctx);
+    ctx.override_from = override_from;
+    if (feed_parse(xml, capture_cb, &ctx) != 0 || ctx.saw_error ||
+        ctx.saw_stanza != 1 || ctx.status != MDG_SG_OK || !ctx.tree) {
+        mdg_sg_free(ctx.tree);
+        return -1;
+    }
+    *out = ctx.tree;
+    return 0;
+}
+
+static int generate_tree(const sg_node *tree, char *buf, size_t cap,
+                         size_t *len)
+{
+    sg_buffer b;
+
+    b.data = buf;
+    b.len = 0;
+    b.cap = cap;
+    if (sg_other_top(&b, tree) != SG_OK || b.len + 1 > cap) {
+        return -1;
+    }
+    buf[b.len] = '\0';
+    *len = b.len;
+    return 0;
+}
+
+static const char *attr_value(const sg_node *n, const char *ns,
+                              const char *local)
+{
+    size_t i;
+
+    for (i = 0; i < n->attr_count; i++) {
+        const char *ans = n->attrs[i].ns ? n->attrs[i].ns : "";
+        const char *wanted = ns ? ns : "";
+
+        if (strcmp(ans, wanted) == 0 && strcmp(n->attrs[i].local, local) == 0) {
+            return n->attrs[i].value;
+        }
+    }
+    return NULL;
+}
+
+static int node_equal(const sg_node *a, const sg_node *b)
+{
+    size_t i;
+
+    if (!a || !b) {
+        return a == b;
+    }
+    if (strcmp(a->ns ? a->ns : "", b->ns ? b->ns : "") != 0 ||
+        strcmp(a->local, b->local) != 0 ||
+        strcmp(a->text ? a->text : "", b->text ? b->text : "") != 0) {
+        return 0;
+    }
+    if (a->attr_count != b->attr_count) {
+        return 0;
+    }
+    for (i = 0; i < a->attr_count; i++) {
+        const char *ans_a = a->attrs[i].ns ? a->attrs[i].ns : "";
+        const char *ans_b = b->attrs[i].ns ? b->attrs[i].ns : "";
+        if (strcmp(ans_a, ans_b) != 0 ||
+            strcmp(a->attrs[i].local, b->attrs[i].local) != 0 ||
+            strcmp(a->attrs[i].value, b->attrs[i].value) != 0) {
+            return 0;
+        }
+    }
+    if (a->child_count != b->child_count) {
+        return 0;
+    }
+    for (i = 0; i < a->child_count; i++) {
+        if (!node_equal(&a->children[i], &b->children[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static size_t count_substr(const char *haystack, const char *needle)
+{
+    size_t count = 0;
+    size_t n = strlen(needle);
+
+    while ((haystack = strstr(haystack, needle)) != NULL) {
+        count++;
+        haystack += n;
+    }
+    return count;
+}
+
+static const char *const IQ_FIXTURE =
+    "<iq from='romeo@example.test/orig' to='juliet@example.test/Res'"
+    " id='iq1' type='get' xml:lang='en' xmlns:ext='urn:example:ext'"
+    " ext:foo='bar' ext:num='7'>"
+    "<query xmlns='urn:example:query' id='q1'>"
+    "<item name='one'>hello &amp; bye</item>"
+    "<item name='two'/>"
+    "<plain xmlns=''>bare</plain>"
+    "</query>"
+    "<ext:meta xmlns:ext='urn:example:ext'>meta text</ext:meta>"
+    "</iq>";
+
+static int g_helper_seen = 0;
+
+static int helper_cb(void *ud, const sp_event *ev)
+{
+    const sp_node *iq = ev->root;
+    const sp_node *q;
+
+    (void)ud;
+    if (ev->kind == SP_EV_ERROR) {
+        CHECK(0);
+        return 0;
+    }
+    if (ev->kind != SP_EV_STANZA) {
+        return 0;
+    }
+    g_helper_seen++;
+    CHECK_STR(mdg_sp_attr(iq, "id"), "iq1");
+    CHECK_STR(mdg_sp_attr(iq, "type"), "get");
+    CHECK(mdg_sp_attr(iq, "missing") == NULL);
+    CHECK(mdg_sp_attr(iq, "lang") == NULL); /* xml:lang is namespaced */
+    CHECK(mdg_sp_attr(NULL, "id") == NULL);
+    CHECK(mdg_sp_attr(iq, NULL) == NULL);
+
+    q = mdg_sp_child(iq, "urn:example:query", "query");
+    CHECK(q != NULL);
+    if (q) {
+        CHECK_STR(mdg_sp_attr(q, "id"), "q1");
+    }
+    CHECK(mdg_sp_child(iq, NULL, "query") == NULL);
+    CHECK(mdg_sp_child(iq, "", "query") == NULL);
+    CHECK(mdg_sp_child(iq, "urn:example:query", "missing") == NULL);
+    CHECK(mdg_sp_child(iq, "urn:example:ext", "meta") != NULL);
+    CHECK(mdg_sp_child(iq, NULL, "plain") != NULL);
+    CHECK(mdg_sp_child(iq, "", "plain") != NULL);
+    CHECK(mdg_sp_child(NULL, "urn:example:query", "query") == NULL);
+    CHECK(mdg_sp_child(iq, "urn:example:query", NULL) == NULL);
+    return 0;
+}
+
+static void test_sp_helpers_run(void)
+{
+    static const char *const xml =
+        "<iq id='iq1' type='get' xml:lang='en' xmlns:ext='urn:example:ext'"
+        " ext:foo='bar'>"
+        "<query xmlns='urn:example:query' id='q1'/>"
+        "<ext:meta xmlns:ext='urn:example:ext'/>"
+        "<plain xmlns=''>bare</plain>"
+        "</iq>";
+
+    g_helper_seen = 0;
+    CHECK(feed_parse(xml, helper_cb, NULL) == 0);
+    CHECK(g_helper_seen == 1);
+}
+
+static void test_conversion_preserves_tree(void)
+{
+    sg_node *tree = NULL;
+    char out[4096];
+    size_t len = 0;
+
+    CHECK(capture_tree(IQ_FIXTURE, NULL, &tree) == 0);
+    if (!tree) {
+        return;
+    }
+    CHECK_STR(tree->ns, "jabber:client");
+    CHECK_STR(tree->local, "iq");
+    CHECK(tree->text == NULL);
+    CHECK(tree->attr_count == 7);
+    CHECK_STR(attr_value(tree, "", "from"), "romeo@example.test/orig");
+    CHECK_STR(attr_value(tree, "", "to"), "juliet@example.test/Res");
+    CHECK_STR(attr_value(tree, "", "id"), "iq1");
+    CHECK_STR(attr_value(tree, "", "type"), "get");
+    CHECK_STR(attr_value(tree, XML_NS, "lang"), "en");
+    CHECK_STR(attr_value(tree, "urn:example:ext", "foo"), "bar");
+    CHECK_STR(attr_value(tree, "urn:example:ext", "num"), "7");
+    CHECK(attr_value(tree, "", "lang") == NULL);
+
+    CHECK(tree->child_count == 2);
+    if (tree->child_count == 2) {
+        const sg_node *q = &tree->children[0];
+        const sg_node *meta = &tree->children[1];
+
+        CHECK_STR(q->ns, "urn:example:query");
+        CHECK_STR(q->local, "query");
+        CHECK_STR(attr_value(q, "", "id"), "q1");
+        CHECK(q->child_count == 3);
+        if (q->child_count == 3) {
+            CHECK_STR(q->children[0].ns, "urn:example:query");
+            CHECK_STR(q->children[0].local, "item");
+            CHECK_STR(q->children[0].text, "hello & bye");
+            CHECK_STR(attr_value(&q->children[0], "", "name"), "one");
+
+            CHECK_STR(q->children[1].local, "item");
+            CHECK_STR(attr_value(&q->children[1], "", "name"), "two");
+            CHECK(q->children[1].text == NULL);
+            CHECK(q->children[1].child_count == 0);
+
+            CHECK_STR(q->children[2].ns, "");
+            CHECK_STR(q->children[2].local, "plain");
+            CHECK_STR(q->children[2].text, "bare");
+        }
+
+        CHECK_STR(meta->ns, "urn:example:ext");
+        CHECK_STR(meta->local, "meta");
+        CHECK_STR(meta->text, "meta text");
+        CHECK(meta->child_count == 0);
+    }
+
+    CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+    CHECK(strstr(out, "<iq xmlns=\"jabber:client\"") != NULL);
+    CHECK(strstr(out, "from=\"romeo@example.test/orig\"") != NULL);
+    CHECK(strstr(out, "to=\"juliet@example.test/Res\"") != NULL);
+    CHECK(strstr(out, "id=\"iq1\"") != NULL);
+    CHECK(strstr(out, "type=\"get\"") != NULL);
+    CHECK(strstr(out, "xml:lang=\"en\"") != NULL);
+    CHECK(strstr(out, "xmlns:a0=\"urn:example:ext\"") != NULL);
+    CHECK(strstr(out, "a0:foo=\"bar\"") != NULL);
+    CHECK(strstr(out, "a0:num=\"7\"") != NULL);
+    CHECK(strstr(out, "<query xmlns=\"urn:example:query\" id=\"q1\">") != NULL);
+    CHECK(strstr(out, "<item name=\"one\">hello &amp; bye</item>") != NULL);
+    CHECK(strstr(out, "<item name=\"two\"/>") != NULL);
+    CHECK(strstr(out, "<plain xmlns=\"\">bare</plain>") != NULL);
+    CHECK(strstr(out, "<meta xmlns=\"urn:example:ext\">meta text</meta>") !=
+          NULL);
+
+    {
+        sg_node *round = NULL;
+        CHECK(capture_tree(out, NULL, &round) == 0);
+        if (round) {
+            CHECK(node_equal(tree, round));
+            mdg_sg_free(round);
+        }
+    }
+    mdg_sg_free(tree);
+
+    mdg_sg_free(NULL);
+}
+
+static void test_override_from(void)
+{
+    static const char *const no_from =
+        "<iq id='s1' type='set'><ping xmlns='urn:xmpp:ping'/></iq>";
+    sg_node *tree = NULL;
+    char out[2048];
+    size_t len = 0;
+
+    /* Replace an existing from attribute in place. */
+    CHECK(capture_tree(IQ_FIXTURE, "new@example.test/new", &tree) == 0);
+    if (tree) {
+        CHECK(tree->attr_count == 7);
+        CHECK_STR(attr_value(tree, "", "from"), "new@example.test/new");
+        CHECK_STR(tree->attrs[0].local, "from");
+        CHECK_STR(attr_value(tree, "", "to"), "juliet@example.test/Res");
+        CHECK_STR(attr_value(tree, "", "id"), "iq1");
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK(strstr(out, "from=\"new@example.test/new\"") != NULL);
+        CHECK(strstr(out, "romeo@example.test/orig") == NULL);
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* Append from when absent. */
+    CHECK(capture_tree(no_from, "alice@example.test/Res", &tree) == 0);
+    if (tree) {
+        CHECK(tree->attr_count == 3);
+        CHECK_STR(attr_value(tree, "", "id"), "s1");
+        CHECK_STR(attr_value(tree, "", "type"), "set");
+        CHECK_STR(attr_value(tree, "", "from"), "alice@example.test/Res");
+        CHECK_STR(tree->attrs[2].local, "from");
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK(strstr(out, "from=\"alice@example.test/Res\"") != NULL);
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* NULL override preserves a missing from attribute. */
+    CHECK(capture_tree(no_from, NULL, &tree) == 0);
+    if (tree) {
+        CHECK(tree->attr_count == 2);
+        CHECK(attr_value(tree, "", "from") == NULL);
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    CHECK(mdg_sg_from_sp(NULL, NULL, &tree) == MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    {
+        sp_node dummy;
+        memset(&dummy, 0, sizeof dummy);
+        dummy.local = "iq";
+        dummy.ns = "jabber:client";
+        dummy.text = "";
+        CHECK(mdg_sg_from_sp(&dummy, NULL, NULL) == MDG_SG_ERR_INVALID);
+    }
+}
+
+typedef struct {
+    const char *id;
+    const char *from;
+    const char *to;
+    const char *err_type;
+    const char *condition;
+    sg_node *tree;
+    mdg_sg_status status;
+    int saw;
+} error_ctx;
+
+static int error_cb(void *ud, const sp_event *ev)
+{
+    error_ctx *ctx = ud;
+
+    if (ev->kind == SP_EV_ERROR) {
+        return 0;
+    }
+    if (ev->kind != SP_EV_STANZA) {
+        return 0;
+    }
+    ctx->saw++;
+    ctx->status = mdg_sg_iq_error(ctx->id, ctx->from, ctx->to, ctx->err_type,
+                                  ctx->condition, ev->root, &ctx->tree);
+    return 0;
+}
+
+static int build_error(const char *xml, const char *id, const char *from,
+                       const char *to, const char *err_type,
+                       const char *condition, sg_node **out,
+                       mdg_sg_status *status)
+{
+    error_ctx ctx;
+
+    memset(&ctx, 0, sizeof ctx);
+    ctx.id = id;
+    ctx.from = from;
+    ctx.to = to;
+    ctx.err_type = err_type;
+    ctx.condition = condition;
+    if (feed_parse(xml, error_cb, &ctx) != 0 || ctx.saw != 1) {
+        mdg_sg_free(ctx.tree);
+        return -1;
+    }
+    *status = ctx.status;
+    if (ctx.status != MDG_SG_OK || !ctx.tree) {
+        mdg_sg_free(ctx.tree);
+        return -1;
+    }
+    *out = ctx.tree;
+    return 0;
+}
+
+static void test_iq_error(void)
+{
+    static const char *const orig =
+        "<iq from='alice@example.test/a' to='bob@example.test/b' id='p1'"
+        " type='get'>"
+        "<query xmlns='urn:example:q'><x>1</x></query>"
+        "<ping xmlns='urn:xmpp:ping'/>"
+        "</iq>";
+    static const char *const orig_with_error =
+        "<iq from='a@b' to='c@d' id='p2' type='error'>"
+        "<query xmlns='urn:example:q'/>"
+        "<error type='cancel'>"
+        "<condition xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/>"
+        "<text>old</text>"
+        "</error>"
+        "</iq>";
+    sg_node *tree = NULL;
+    mdg_sg_status status;
+    char out[4096];
+    size_t len = 0;
+
+    CHECK(build_error(orig, "e1", "example.test", "alice@example.test/a",
+                      "cancel", "service-unavailable", &tree,
+                      &status) == 0);
+    if (tree) {
+        CHECK_STR(tree->ns, "jabber:client");
+        CHECK_STR(tree->local, "iq");
+        CHECK(tree->attr_count == 4);
+        CHECK_STR(attr_value(tree, "", "type"), "error");
+        CHECK_STR(attr_value(tree, "", "id"), "e1");
+        CHECK_STR(attr_value(tree, "", "from"), "example.test");
+        CHECK_STR(attr_value(tree, "", "to"), "alice@example.test/a");
+
+        CHECK(tree->child_count == 3);
+        if (tree->child_count == 3) {
+            const sg_node *q = &tree->children[0];
+            const sg_node *ping = &tree->children[1];
+            const sg_node *err = &tree->children[2];
+            const sg_node *cond;
+
+            CHECK_STR(q->ns, "urn:example:q");
+            CHECK_STR(q->local, "query");
+            CHECK(q->child_count == 1);
+            if (q->child_count == 1) {
+                CHECK_STR(q->children[0].local, "x");
+                CHECK_STR(q->children[0].text, "1");
+            }
+            CHECK_STR(ping->ns, "urn:xmpp:ping");
+            CHECK_STR(ping->local, "ping");
+
+            CHECK_STR(err->ns, "jabber:client");
+            CHECK_STR(err->local, "error");
+            CHECK(err->attr_count == 1);
+            CHECK_STR(attr_value(err, "", "type"), "cancel");
+            CHECK(err->child_count == 1);
+            cond = err->child_count == 1 ? &err->children[0] : NULL;
+            if (cond) {
+                CHECK_STR(cond->ns, STANZAS_NS);
+                CHECK_STR(cond->local, "service-unavailable");
+                CHECK(cond->attr_count == 0);
+                CHECK(cond->child_count == 0);
+                CHECK(cond->text == NULL);
+            }
+        }
+
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK(strstr(out,
+                     "<iq xmlns=\"jabber:client\" type=\"error\" id=\"e1\""
+                     " from=\"example.test\" to=\"alice@example.test/a\">") !=
+              NULL);
+        CHECK(strstr(out,
+                     "<query xmlns=\"urn:example:q\"><x>1</x></query>") !=
+              NULL);
+        CHECK(strstr(out, "<ping xmlns=\"urn:xmpp:ping\"/>") != NULL);
+        CHECK(strstr(out,
+                     "<error type=\"cancel\">"
+                     "<service-unavailable"
+                     " xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/>"
+                     "</error></iq>") != NULL);
+
+        {
+            sg_node *round = NULL;
+            CHECK(capture_tree(out, NULL, &round) == 0);
+            if (round) {
+                CHECK(node_equal(tree, round));
+                mdg_sg_free(round);
+            }
+        }
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* Existing error child is dropped, not duplicated; NULL attrs omitted. */
+    CHECK(build_error(orig_with_error, NULL, NULL, NULL, "modify",
+                      "bad-request", &tree, &status) == 0);
+    if (tree) {
+        CHECK(tree->attr_count == 1);
+        CHECK_STR(attr_value(tree, "", "type"), "error");
+        CHECK(attr_value(tree, "", "id") == NULL);
+        CHECK(attr_value(tree, "", "from") == NULL);
+        CHECK(attr_value(tree, "", "to") == NULL);
+        CHECK(tree->child_count == 2);
+        if (tree->child_count == 2) {
+            CHECK_STR(tree->children[0].local, "query");
+            CHECK_STR(tree->children[1].local, "error");
+            CHECK_STR(attr_value(&tree->children[1], "", "type"), "modify");
+            CHECK(tree->children[1].child_count == 1);
+            if (tree->children[1].child_count == 1) {
+                CHECK_STR(tree->children[1].children[0].ns, STANZAS_NS);
+                CHECK_STR(tree->children[1].children[0].local, "bad-request");
+            }
+        }
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK(strstr(out, "old") == NULL);
+        CHECK(count_substr(out, "<error") == 1);
+        CHECK(strstr(out, " id=") == NULL);
+        CHECK(strstr(out, " from=") == NULL);
+        CHECK(strstr(out, " to=") == NULL);
+        CHECK(strstr(out, "<error type=\"modify\">") != NULL);
+        CHECK(strstr(out,
+                     "<bad-request"
+                     " xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/>") !=
+              NULL);
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* NULL original produces only the generated error child. */
+    CHECK(mdg_sg_iq_error("only", "f", "t", "auth", "not-authorized",
+                          NULL, &tree) == MDG_SG_OK);
+    if (tree) {
+        CHECK(tree->child_count == 1);
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK(strstr(out,
+                     "<iq xmlns=\"jabber:client\" type=\"error\""
+                     " id=\"only\" from=\"f\" to=\"t\">"
+                     "<error type=\"auth\">"
+                     "<not-authorized"
+                     " xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/>"
+                     "</error></iq>") != NULL);
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* Invalid arguments. */
+    tree = NULL;
+    CHECK(mdg_sg_iq_error("i", "f", "t", NULL, "bad-request", NULL,
+                          &tree) == MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    CHECK(mdg_sg_iq_error("i", "f", "t", "modify", NULL, NULL,
+                          &tree) == MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    CHECK(mdg_sg_iq_error("i", "f", "t", "modify", "", NULL,
+                          &tree) == MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    CHECK(mdg_sg_iq_error("i", "f", "t", "modify", "bad-request", NULL,
+                          NULL) == MDG_SG_ERR_INVALID);
+}
+
+int main(void)
+{
+    test_sp_helpers_run();
+    test_conversion_preserves_tree();
+    test_override_from();
+    test_iq_error();
+
+    if (g_failures != 0) {
+        fprintf(stderr, "%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    printf("mdg_unit_stanza: all checks passed\n");
+    return 0;
+}
