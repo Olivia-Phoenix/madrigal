@@ -274,30 +274,32 @@ madrigald --config madrigal.conf
   must equal the bound full JID (`jid-malformed` when malformed,
   `auth`/`not-authorized` when different). Presence errors go to the sender's
   full JID, echo `id` when present and never echo the payload; `from` is the
-  sender's bare JID except for remote-target, nonexistent-subscribe, budget
-  and store-failure errors, which use the raw `to` when present. Malformed
-  `to` → `jid-malformed`, remote `to` →
+  sender's bare JID except for remote-target, missing-account `subscribe`,
+  budget and store-failure errors, which use the raw `to` when present.
+  Malformed `to` → `jid-malformed`, remote `to` →
   `cancel`/`remote-server-not-found`, a local domain-only `to` is dropped
-  silently, and a nonexistent local target is dropped silently except
-  `subscribe`, which answers `cancel`/`service-unavailable`. Each accepted
-  stanza must serialize to at most `MDG_PRESENCE_XML_MAX` (32768) bytes with
-  `from`/`to` normalized, else `cancel`/`resource-constraint` with no state
-  change. Live presence state is RAM-only, keyed per bound session.
+  silently, and a local `to` whose bare JID is not an active account (absent
+  or disabled) is dropped silently except `subscribe`, which answers
+  `cancel`/`service-unavailable`. Each accepted stanza must serialize to at
+  most `MDG_PRESENCE_XML_MAX` (32768) bytes with `from`/`to` normalized, else
+  `cancel`/`resource-constraint` with no state change. Live presence state is
+  RAM-only, keyed per bound session.
   - **Available broadcast** (no `to`): updates the resource's live state and
-    stored last presence (payload preserved on relay, parsed priority stored).
-    The first available presence on a resource first receives the stored
-    presence of the account's other available resources, the current presence
-    of local contacts whose owner-roster item has `subscription` `to` or
-    `both`, and a minimal generated
+    in-memory last available presence (payload preserved on relay, parsed
+    priority stored). The first available presence on a resource first receives
+    the in-memory last available presence of the account's other available
+    resources, the current presence of local contacts whose owner-roster item
+    has `subscription` `to` or `both`, and a minimal generated
     `<presence type='subscribe' from='<contact>' to='<resource full>'
     id='mdg-presence-<n>'/>` for each pending inbound request. It is then
     echoed to every available resource of the account (including the sender)
     and broadcast to available resources of local contacts whose roster item
     has `subscription` `from` or `both`; remote roster contacts are skipped
-    with a debug log. Later broadcasts replace the stored presence and
-    re-broadcast without the initial extras. Priority is parsed from the first
-    direct `<priority>` child (optional sign plus decimal digits, saturating
-    to -128..127; missing or malformed → 0) and reset to 0 on unavailable.
+    with a debug log. Later broadcasts replace the in-memory last available
+    presence and re-broadcast without the initial extras. Priority is parsed
+    from the first direct `<priority>` child (optional sign plus decimal
+    digits, saturating to -128..127; missing or malformed → 0) and reset to 0
+    on unavailable.
   - **Unavailable** (client `unavailable` or session end on close, error or
     supersede): delivered once per recipient session to the account's own
     available resources, subscribed contacts and still-recorded directed
@@ -329,23 +331,45 @@ madrigald --config madrigal.conf
   state machine (`to`, `from`, `ask`, pending inbound). One write transaction
   loads both accounts' states, applies the outbound rule to the sender and the
   inbound rule to the recipient (or the auto-approval path below), checks
-  roster budgets, commits, and only then emits in the documented order:
-  notification copies to available resources, roster pushes
-  (`id='mdg-roster-push-<n>'`) to every active resource of each changed
-  account, and stored-presence or generated unavailable notifications.
-  Reserved but not yet available sessions receive roster pushes but no
-  presence notifications. Full-JID local targets are treated as their bare
-  JID. A `subscribe` to a nonexistent active local account answers
-  `service-unavailable`; `subscribed`/`unsubscribe`/`unsubscribed` to a
-  nonexistent target are dropped silently; remote targets answer
+  roster budgets, commits, and only then emits in the per-kind order (each
+  step applies only when triggered: request delivered, item visibly changed,
+  pre-step `from` bit set): a `subscribe` sends the request copy to the
+  contact's available resources then pushes the sender's item; `subscribed`
+  sends the copy to the contact, pushes the sender's item, pushes the
+  contact's item, then sends the sender's available-resource presence to the
+  contact's available resources; `unsubscribe` sends the copy to the contact,
+  pushes the contact's item, sends generated unavailable from the contact's
+  available resources to the sender's available resources (when the contact's
+  pre-step `from` bit was 1), then pushes the sender's item; `unsubscribed`
+  sends generated unavailable from the sender's available resources to the
+  contact's available resources (when the sender's pre-step `from` bit was 1),
+  sends the copy to the contact, pushes the sender's item, then pushes the
+  contact's item. Roster pushes (`id='mdg-roster-push-<n>'`) go to every
+  active resource of each changed account, including active sessions that
+  have not yet sent available presence; presence notifications and presence
+  copies go only to available resources. Active sessions that have not yet
+  sent available presence therefore receive roster pushes but no presence
+  notifications. Full-JID local targets are treated as their bare JID. A
+  `subscribe` to a local bare JID that is not an active account (absent or
+  disabled) answers `service-unavailable`; `subscribed`/`unsubscribe`/
+  `unsubscribed` to such a target are dropped silently; remote targets answer
   `remote-server-not-found` with no state change; missing or empty `to`
   answers `bad-request`.
-  - **Auto-approval:** a `subscribe` to a local contact that already has the
-    `from` bit does not create a pending request; the sender's state is
-    updated to `to`, pushed when changed, and answered with a generated
-    `subscribed` from the target plus the target's stored presence. A
+  - **Auto-approval:** a `subscribe` whose target's roster item for the sender
+    already has the `from` bit (consistently the sender's item for the target
+    has `to`) does not create a pending request or touch the target's item.
+    When the sender is not already `to`, its item becomes `to` (pushed) and it
+    receives a generated `subscribed` from the target plus the target's
+    current available-resource presence. When the sender already has `to`
+    (e.g. mutual `both`), the outbound rule leaves the sender's item unchanged
+    and the auto-approved `subscribed` yields `deliver = 0`, so the stanza
+    produces no output at all: nothing is delivered to the contact's resources
+    and no `subscribed`/presence reply is sent. Only an out-of-sync state
+    where the target has `from` but the sender lacks `to` follows the
+    generated `subscribed`/push/presence path. A normal (non-auto-approved)
     `subscribe` when the sender already has `to` leaves the sender's item
-    unchanged (no sender push) while still being delivered to the recipient.
+    unchanged (no sender push) while the request is still delivered to the
+    contact.
   - **Pending inbound:** a delivered `subscribe` request is stored in
     `roster_pending_in` and re-delivered only when the account next sends
     initial presence, once per pending row per newly available resource, as a
@@ -358,13 +382,23 @@ madrigald --config madrigal.conf
     `unsubscribe`/`unsubscribed` clear `to`/`from`/`ask` and any self pending
     row; no presence stanzas are emitted, only roster pushes when changed.
   - **Roster removal side effects:** removing an item runs the subscription
-    effects in the same write transaction: `to`/`ask` send generated
-    `unsubscribe` to the contact and clear its pending row/state, `from` emits
-    generated unavailable from the sender's available resources followed by
-    `unsubscribed`, and a pending inbound request is denied with `unsubscribed`
-    and its row cleared; each step pushes any visibly changed contact item.
-    Remote contacts, nonexistent accounts and the self item get only the
-    roster result IQ and remove pushes.
+    effects in the same write transaction. A sender `to` bit applies the
+    inbound `unsubscribe` rule to the contact (clearing the contact's `from`
+    bit and the contact-side pending-in row for the sender); a sender `ask`
+    bit applies the same inbound `unsubscribe` rule (clearing the contact-side
+    pending-in row, and the `from` bit too if an out-of-sync contact had it
+    set). Each of those steps, when delivered, emits generated `unsubscribe`
+    to the contact's available resources, pushes the contact's item if
+    visibly changed, and, when the contact's pre-step `from` bit was 1, emits
+    generated unavailable from each contact available resource to the
+    sender's available resources. A sender `from` bit emits generated
+    unavailable from each sender available resource to the contact's available
+    resources, then generated `unsubscribed` to the contact when delivered,
+    then pushes the visibly changed contact item. A pending inbound request
+    clears its row and denies the request with generated `unsubscribed` when
+    delivered, then pushes the visibly changed contact item. Remote contacts,
+    local bare JIDs that are not active accounts (absent or disabled), and
+    the self item get only the roster result IQ and remove pushes.
   - **Atomicity and budgets:** presence and subscription handling changes no
     live or store state until all reads and `xa_account_exists` lookups
     succeed and the transaction commits. Roster writes on the presence path
