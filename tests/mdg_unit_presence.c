@@ -943,6 +943,473 @@ static void check_item_state(fixture *f, const char *owner, const char *contact,
     xmp_roster_item_free(&item);
 }
 
+typedef struct {
+    mdg_roster *roster;
+    const mdg_session *sender;
+    mdg_out result;
+    int status;
+    int calls;
+} rost_ctx;
+
+static int rost_cb(void *ud, const sp_event *ev)
+{
+    rost_ctx *ctx = ud;
+
+    if (ev->kind == SP_EV_ERROR) {
+        return 0;
+    }
+    if ((ev->kind == SP_EV_STANZA || ev->kind == SP_EV_OTHER_TOP) &&
+        ev->root) {
+        if (ctx->calls == 0) {
+            ctx->status = mdg_roster_handle(ctx->roster, ctx->sender,
+                                            ev->root, &ctx->result);
+        }
+        ctx->calls++;
+    }
+    return 0;
+}
+
+static int roster_handle_xml(fixture *f, const mdg_session *sender,
+                             const char *xml, mdg_out *out)
+{
+    sp_parser *p;
+    rost_ctx ctx;
+    int ok = 0;
+
+    memset(out, 0, sizeof *out);
+    memset(&ctx, 0, sizeof ctx);
+    ctx.roster = &f->roster;
+    ctx.sender = sender;
+    ctx.status = -1;
+    p = sp_parser_create(rost_cb, &ctx);
+    if (!p) {
+        return -1;
+    }
+    if (sp_parser_feed(p, (const unsigned char *)STREAM_HDR,
+                       strlen(STREAM_HDR)) == SP_FEED_OK &&
+        sp_parser_feed(p, (const unsigned char *)xml, strlen(xml)) ==
+            SP_FEED_OK &&
+        ctx.calls == 1 && ctx.status == 0) {
+        ok = 1;
+    }
+    sp_parser_destroy(p);
+    if (!ok) {
+        mdg_out_free(&ctx.result);
+        return -1;
+    }
+    *out = ctx.result;
+    return 0;
+}
+
+static long roster_item_count(fixture *f, const char *owner)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_roster_items items;
+    long count = -1;
+
+    memset(&items, 0, sizeof items);
+    xmp_error_clear(&err);
+    if (xmp_read_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        return -1;
+    }
+    if (xmp_roster_list(tx, owner, &items, &err) == XMP_OK) {
+        count = (long)items.count;
+    }
+    xmp_rollback(tx);
+    xmp_roster_items_free(&items);
+    return count;
+}
+
+static long roster_item_len(fixture *f, const char *owner,
+                            const char *contact)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_roster_item item;
+    xmp_roster_items list;
+    bool found = false;
+    sg_node *iq;
+    long len = -1;
+
+    memset(&item, 0, sizeof item);
+    memset(&list, 0, sizeof list);
+    xmp_error_clear(&err);
+    if (xmp_read_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        return -1;
+    }
+    if (xmp_roster_get(tx, owner, contact, &item, &found, &err) == XMP_OK &&
+        found) {
+        list.items = &item;
+        list.count = 1;
+        iq = mdg_roster_build_result(NULL, NULL, NULL, &list);
+        if (iq && iq->child_count == 1) {
+            sg_node *q = &((sg_node *)iq->children)[0];
+
+            if (q->child_count == 1) {
+                sg_node *inode = &((sg_node *)q->children)[0];
+                char *s = serialize_tree(inode);
+
+                if (s) {
+                    len = (long)strlen(s);
+                    free(s);
+                }
+            }
+        }
+        mdg_sg_free(iq);
+    }
+    xmp_rollback(tx);
+    xmp_roster_item_free(&item);
+    return len;
+}
+
+static long roster_query_len(fixture *f, const char *owner)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_roster_items items;
+    sg_node *iq;
+    long len = -1;
+
+    memset(&items, 0, sizeof items);
+    xmp_error_clear(&err);
+    if (xmp_read_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        return -1;
+    }
+    if (xmp_roster_list(tx, owner, &items, &err) != XMP_OK) {
+        xmp_rollback(tx);
+        return -1;
+    }
+    xmp_rollback(tx);
+    iq = mdg_roster_build_result(NULL, NULL, NULL, &items);
+    xmp_roster_items_free(&items);
+    if (iq && iq->child_count == 1) {
+        sg_node *q = &((sg_node *)iq->children)[0];
+        char *s = serialize_tree(q);
+
+        if (s) {
+            len = (long)strlen(s);
+            free(s);
+        }
+    }
+    mdg_sg_free(iq);
+    return len;
+}
+
+static long pending_count(fixture *f, const char *owner)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_string_list list;
+    long count = -1;
+
+    memset(&list, 0, sizeof list);
+    xmp_error_clear(&err);
+    if (xmp_read_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        return -1;
+    }
+    if (xmp_roster_pending_list(tx, owner, &list, &err) == XMP_OK) {
+        count = (long)list.count;
+    }
+    xmp_rollback(tx);
+    xmp_string_list_free(&list);
+    return count;
+}
+
+static void check_pending(fixture *f, const char *owner, const char *contact,
+                          int expect)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_string_list list;
+    size_t i;
+    int found = 0;
+
+    memset(&list, 0, sizeof list);
+    xmp_error_clear(&err);
+    CHECK(xmp_read_begin(f->store, &tx, &err) == XMP_OK);
+    if (!tx) {
+        return;
+    }
+    CHECK(xmp_roster_pending_list(tx, owner, &list, &err) == XMP_OK);
+    xmp_rollback(tx);
+    for (i = 0; i < list.count; i++) {
+        if (list.items[i] && strcmp(list.items[i], contact) == 0) {
+            found = 1;
+        }
+    }
+    CHECK(found == expect);
+    xmp_string_list_free(&list);
+}
+
+static void set_item_raw(fixture *f, const char *owner, const char *contact,
+                         const char *name, const char *const *groups,
+                         size_t group_count)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_roster_item stored;
+
+    memset(&stored, 0, sizeof stored);
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f->store, &tx, &err) == XMP_OK);
+    if (!tx) {
+        return;
+    }
+    CHECK(xmp_roster_set(tx, owner, contact, name, groups, group_count,
+                         &stored, &err) == XMP_OK);
+    xmp_roster_item_free(&stored);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+}
+
+static char *make_fill_text(size_t len, char ch)
+{
+    char *s = malloc(len + 1);
+
+    if (!s) {
+        return NULL;
+    }
+    memset(s, ch, len);
+    s[len] = '\0';
+    return s;
+}
+
+static char *make_group_text(size_t index, size_t len)
+{
+    char *s = make_fill_text(len, 'a');
+    char prefix[4];
+    size_t plen;
+
+    if (!s) {
+        return NULL;
+    }
+    if (len >= 4) {
+        plen = (size_t)snprintf(prefix, sizeof prefix, "g%02u",
+                                (unsigned)(index % 100));
+        memcpy(s, prefix, plen);
+    } else {
+        s[0] = (char)('A' + (int)(index % 26));
+    }
+    return s;
+}
+
+static void check_simple_presence(const mdg_out_item *it, const void *conn,
+                                  const char *type, const char *from,
+                                  const char *to, const char *id)
+{
+    sp_node *t;
+
+    CHECK(it != NULL);
+    if (!it) {
+        return;
+    }
+    CHECK(it->conn == conn);
+    t = out_tree(it);
+    CHECK(t != NULL);
+    if (!t) {
+        return;
+    }
+    check_presence_attrs(t, type, from, to, id);
+    CHECK(t->child_count == 0);
+    mdg_sp_free(t);
+}
+
+static void check_roster_push_auto(const mdg_out_item *it, const void *conn,
+                                   const char *from, const char *to,
+                                   const char *jid, const char *sub,
+                                   int expect_ask, char *id_out,
+                                   size_t id_cap)
+{
+    sp_node *t;
+    const char *id;
+
+    CHECK(it != NULL);
+    if (!it) {
+        return;
+    }
+    CHECK(it->conn == conn);
+    t = out_tree(it);
+    CHECK(t != NULL);
+    if (!t) {
+        return;
+    }
+    CHECK_STR(t->ns, "jabber:client");
+    CHECK_STR(t->local, "iq");
+    CHECK_STR(mdg_sp_attr(t, "type"), "set");
+    id = mdg_sp_attr(t, "id");
+    CHECK(id != NULL && strncmp(id, "mdg-roster-push-", 16) == 0);
+    if (id_out && id_cap > 0) {
+        (void)snprintf(id_out, id_cap, "%s", id ? id : "");
+    }
+    CHECK_STR(mdg_sp_attr(t, "from"), from);
+    CHECK_STR(mdg_sp_attr(t, "to"), to);
+    CHECK(t->child_count == 1);
+    if (t->child_count == 1) {
+        const sp_node *q = &t->children[0];
+
+        CHECK_STR(q->ns, "jabber:iq:roster");
+        CHECK_STR(q->local, "query");
+        CHECK(q->child_count == 1);
+        if (q->child_count == 1) {
+            const sp_node *item = &q->children[0];
+
+            CHECK_STR(item->ns, "jabber:iq:roster");
+            CHECK_STR(item->local, "item");
+            CHECK_STR(mdg_sp_attr(item, "jid"), jid);
+            CHECK_STR(mdg_sp_attr(item, "subscription"), sub);
+            if (expect_ask) {
+                CHECK_STR(mdg_sp_attr(item, "ask"), "subscribe");
+            } else {
+                CHECK(mdg_sp_attr(item, "ask") == NULL);
+            }
+        }
+    }
+    mdg_sp_free(t);
+}
+
+/* Sets owner's item contact to `target_len` serialized bytes. Uses a
+ * 1024-byte name and 7 groups (six full, one tuned). */
+static void seed_item_with_len(fixture *f, const char *owner,
+                               const char *contact, xmp_roster_subscription sub,
+                               int ask, long target_len)
+{
+    char *groups[7];
+    char *name;
+    char *last;
+    long base_len;
+    long new_last;
+    size_t i;
+
+    seed_item(f, owner, contact, sub, ask);
+    memset(groups, 0, sizeof groups);
+    name = make_fill_text(1024, 'n');
+    CHECK(name != NULL);
+    groups[0] = make_fill_text(1024, 'a');
+    groups[1] = make_fill_text(1024, 'b');
+    groups[2] = make_fill_text(1024, 'c');
+    groups[3] = make_fill_text(1024, 'd');
+    groups[4] = make_fill_text(1024, 'e');
+    groups[5] = make_fill_text(1024, 'f');
+    last = make_fill_text(1, 'z');
+    CHECK(last != NULL);
+    groups[6] = last;
+    set_item_raw(f, owner, contact, name,
+                 (const char *const *)groups, 7);
+    base_len = roster_item_len(f, owner, contact);
+    CHECK(base_len > 0);
+    new_last = 1 + (target_len - base_len);
+    CHECK(new_last >= 1 && new_last <= 1024);
+    if (new_last >= 1 && new_last <= 1024) {
+        free(groups[6]);
+        groups[6] = make_fill_text((size_t)new_last, 'z');
+        CHECK(groups[6] != NULL);
+        set_item_raw(f, owner, contact, name,
+                     (const char *const *)groups, 7);
+        CHECK(roster_item_len(f, owner, contact) == target_len);
+    }
+    for (i = 0; i < 7; i++) {
+        free(groups[i]);
+    }
+    free(name);
+}
+
+/* Grow owner's roster query to fit within the query budget while leaving a
+ * gap of 40 bytes, using items inside the item budget. */
+static void fill_roster_near_query_budget(fixture *f, const char *owner)
+{
+    char *name;
+    char *base_groups[4];
+    char **groups = NULL;
+    size_t i;
+    long q;
+    long target = (long)MDG_ROSTER_QUERY_XML_MAX - 40;
+    size_t lo = 0;
+    size_t hi = 7000;
+    size_t best = 0;
+
+    name = make_fill_text(1024, 'n');
+    CHECK(name != NULL);
+    for (i = 0; i < 4; i++) {
+        base_groups[i] = make_group_text(i, 1024);
+        CHECK(base_groups[i] != NULL);
+    }
+    for (i = 0; i < 5; i++) {
+        char jid[48];
+
+        (void)snprintf(jid, sizeof jid, "big%02u@example.test",
+                       (unsigned)i);
+        set_item_raw(f, owner, jid, name,
+                     (const char *const *)base_groups, 4);
+    }
+    for (i = 0; i < 4; i++) {
+        free(base_groups[i]);
+    }
+    set_item_raw(f, owner, "zfill@example.test", NULL, NULL, 0);
+    q = roster_query_len(f, owner);
+    CHECK(q > 0 && q < target);
+
+    groups = calloc(64, sizeof *groups);
+    CHECK(groups != NULL);
+    if (groups) {
+        while (lo <= hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            size_t remaining = mid;
+            size_t count = 0;
+            long got;
+
+            while (remaining > 0 && count < 64) {
+                size_t len = remaining > 1024 ? 1024 : remaining;
+
+                groups[count] = make_group_text(count, len);
+                CHECK(groups[count] != NULL);
+                remaining -= len;
+                count++;
+            }
+            set_item_raw(f, owner, "zfill@example.test", NULL,
+                         (const char *const *)groups, count);
+            got = roster_query_len(f, owner);
+            for (i = 0; i < count; i++) {
+                free(groups[i]);
+                groups[i] = NULL;
+            }
+            if (got >= 0 && got <= target) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        /* Apply the chosen best size and verify. */
+        {
+            size_t remaining = best;
+            size_t count = 0;
+
+            while (remaining > 0 && count < 64) {
+                size_t len = remaining > 1024 ? 1024 : remaining;
+
+                groups[count] = make_group_text(count, len);
+                CHECK(groups[count] != NULL);
+                remaining -= len;
+                count++;
+            }
+            set_item_raw(f, owner, "zfill@example.test", NULL,
+                         (const char *const *)groups, count);
+            for (i = 0; i < count; i++) {
+                free(groups[i]);
+            }
+        }
+        free(groups);
+    }
+    free(name);
+    q = roster_query_len(f, owner);
+    CHECK(q <= (long)MDG_ROSTER_QUERY_XML_MAX);
+    CHECK(q >= (long)MDG_ROSTER_QUERY_XML_MAX - 60);
+    CHECK(roster_item_len(f, owner, "zfill@example.test") <=
+          (long)MDG_ROSTER_ITEM_XML_MAX);
+    CHECK(roster_item_len(f, owner, "big00@example.test") <=
+          (long)MDG_ROSTER_ITEM_XML_MAX);
+}
+
 /* Parse + normalize + serialize XML to its normalized byte length. */
 typedef struct {
     const char *from;
@@ -3012,6 +3479,1274 @@ static void test_probe_errors(void)
     fixture_destroy(&f);
 }
 
+/* ---- subscription tests ------------------------------------------------ */
+
+static void test_subscribe_delivery_and_pending(void)
+{
+    fixture f;
+    mdg_out res;
+    char ida[48];
+    char idb[48];
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.bob_r1);
+
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='s1' to='bob@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 3);
+    if (res.count == 3) {
+        int saw_push_r1 = 0;
+        int saw_push_r2 = 0;
+
+        check_simple_presence(&res.items[0], &f.conn_bob_r1, "subscribe",
+                              "alice@example.test", "bob@example.test",
+                              "s1");
+        CHECK(res.items[1].conn == &f.conn_alice_r1 ||
+              res.items[1].conn == &f.conn_alice_r2);
+        CHECK(res.items[2].conn == &f.conn_alice_r1 ||
+              res.items[2].conn == &f.conn_alice_r2);
+        CHECK(res.items[1].conn != res.items[2].conn);
+        if (res.items[1].conn == &f.conn_alice_r1) {
+            saw_push_r1++;
+            check_roster_push_auto(&res.items[1], &f.conn_alice_r1,
+                                   "alice@example.test",
+                                   "alice@example.test/r1",
+                                   "bob@example.test", "none", 1, ida,
+                                   sizeof ida);
+        } else {
+            check_roster_push_auto(&res.items[1], &f.conn_alice_r2,
+                                   "alice@example.test",
+                                   "alice@example.test/r2",
+                                   "bob@example.test", "none", 1, ida,
+                                   sizeof ida);
+            saw_push_r2++;
+        }
+        if (res.items[2].conn == &f.conn_alice_r1) {
+            saw_push_r1++;
+            check_roster_push_auto(&res.items[2], &f.conn_alice_r1,
+                                   "alice@example.test",
+                                   "alice@example.test/r1",
+                                   "bob@example.test", "none", 1, idb,
+                                   sizeof idb);
+        } else {
+            saw_push_r2++;
+            check_roster_push_auto(&res.items[2], &f.conn_alice_r2,
+                                   "alice@example.test",
+                                   "alice@example.test/r2",
+                                   "bob@example.test", "none", 1, idb,
+                                   sizeof idb);
+        }
+        CHECK(saw_push_r1 == 1 && saw_push_r2 == 1);
+        CHECK((strcmp(ida, "mdg-roster-push-1") == 0 &&
+               strcmp(idb, "mdg-roster-push-2") == 0) ||
+              (strcmp(ida, "mdg-roster-push-2") == 0 &&
+               strcmp(idb, "mdg-roster-push-1") == 0));
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 3);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_NONE, 1);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "bob@example.test", "alice@example.test", 1);
+    CHECK(pending_count(&f, "bob@example.test") == 1);
+
+    /* Duplicate subscribe: sender unchanged and recipient already pending. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='s1' to='bob@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_NONE, 1);
+    check_pending(&f, "bob@example.test", "alice@example.test", 1);
+    CHECK(pending_count(&f, "bob@example.test") == 1);
+    CHECK(f.roster.push_id == 3);
+
+    fixture_destroy(&f);
+}
+
+static void test_subscribe_offline_then_initial(void)
+{
+    fixture f;
+    mdg_out res;
+    sp_node *t;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.alice_r1);
+
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='s1' to='bob@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 2);
+    if (res.count == 2) {
+        size_t i;
+
+        for (i = 0; i < 2; i++) {
+            const void *conn = res.items[i].conn;
+            const char *to = conn == &f.conn_alice_r1
+                                 ? "alice@example.test/r1"
+                                 : "alice@example.test/r2";
+
+            CHECK(conn == &f.conn_alice_r1 || conn == &f.conn_alice_r2);
+            CHECK(res.items[i].conn != res.items[1 - i].conn);
+            check_roster_push_auto(&res.items[i], conn,
+                                   "alice@example.test", to,
+                                   "bob@example.test", "none", 1, NULL, 0);
+        }
+    }
+    mdg_out_free(&res);
+    check_pending(&f, "bob@example.test", "alice@example.test", 1);
+    CHECK(pending_count(&f, "bob@example.test") == 1);
+
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><status>bobhere</status></presence>",
+                              &res) == 0);
+    CHECK(res.count == 2);
+    if (res.count == 2) {
+        check_simple_presence(&res.items[0], &f.conn_bob_r1, "subscribe",
+                              "alice@example.test", "bob@example.test/r1",
+                              "mdg-presence-1");
+        CHECK(res.items[1].conn == &f.conn_bob_r1);
+        t = out_tree(&res.items[1]);
+        CHECK(t != NULL);
+        if (t) {
+            check_presence_attrs(t, NULL, "bob@example.test/r1",
+                                 "bob@example.test/r1", NULL);
+            CHECK_STR(child_text(t, "status"), "bobhere");
+            CHECK(t->child_count == 1);
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&res);
+
+    /* Again while bob is available: bob's pending row already exists, and
+     * alice's state is unchanged, so nothing is emitted. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='s2' to='bob@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_NONE, 1);
+    check_pending(&f, "bob@example.test", "alice@example.test", 1);
+    CHECK(pending_count(&f, "bob@example.test") == 1);
+
+    fixture_destroy(&f);
+}
+
+static void test_approve_flow(void)
+{
+    fixture f;
+    mdg_out res;
+    sp_node *t;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.alice_r2);
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><status>bobpres</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='s1' to='bob@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 3);
+    mdg_out_free(&res);
+
+    CHECK(presence_handle_xml(
+              &f, f.bob_r1,
+              "<presence type='subscribed' id='a1' to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 7);
+    if (res.count == 7) {
+        char ids[2][48];
+        size_t i;
+
+        /* 1: copy of subscribed to both alice resources. */
+        for (i = 0; i < 2; i++) {
+            const void *conn = res.items[i].conn;
+
+            CHECK(conn == &f.conn_alice_r1 || conn == &f.conn_alice_r2);
+            check_simple_presence(&res.items[i], conn, "subscribed",
+                                  "bob@example.test", "alice@example.test",
+                                  "a1");
+        }
+        CHECK(res.items[0].conn != res.items[1].conn);
+        /* 2: bob item push to bob/r1. */
+        check_roster_push_auto(&res.items[2], &f.conn_bob_r1,
+                               "bob@example.test", "bob@example.test/r1",
+                               "alice@example.test", "from", 0, ids[0],
+                               sizeof ids[0]);
+        CHECK_STR(ids[0], "mdg-roster-push-3");
+        /* 3: alice item push to both alice resources. */
+        CHECK(res.items[3].conn == &f.conn_alice_r1 ||
+              res.items[3].conn == &f.conn_alice_r2);
+        CHECK(res.items[4].conn == &f.conn_alice_r1 ||
+              res.items[4].conn == &f.conn_alice_r2);
+        CHECK(res.items[3].conn != res.items[4].conn);
+        for (i = 3; i < 5; i++) {
+            const char *to = res.items[i].conn == &f.conn_alice_r1
+                                 ? "alice@example.test/r1"
+                                 : "alice@example.test/r2";
+
+            check_roster_push_auto(&res.items[i], res.items[i].conn,
+                                   "alice@example.test", to,
+                                   "bob@example.test", "to", 0, ids[i - 3],
+                                   sizeof ids[0]);
+        }
+        CHECK((strcmp(ids[0], "mdg-roster-push-4") == 0 &&
+               strcmp(ids[1], "mdg-roster-push-5") == 0) ||
+              (strcmp(ids[0], "mdg-roster-push-5") == 0 &&
+               strcmp(ids[1], "mdg-roster-push-4") == 0));
+        /* 4: bob's stored presence to both alice resources. */
+        CHECK(res.items[5].conn == &f.conn_alice_r1 ||
+              res.items[5].conn == &f.conn_alice_r2);
+        CHECK(res.items[6].conn == &f.conn_alice_r1 ||
+              res.items[6].conn == &f.conn_alice_r2);
+        CHECK(res.items[5].conn != res.items[6].conn);
+        for (i = 5; i < 7; i++) {
+            t = out_tree(&res.items[i]);
+            CHECK(t != NULL);
+            if (t) {
+                check_presence_attrs(t, NULL, "bob@example.test/r1",
+                                     "alice@example.test", NULL);
+                CHECK_STR(child_text(t, "status"), "bobpres");
+                CHECK(t->child_count == 1);
+            }
+            mdg_sp_free(t);
+        }
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 6);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_FROM, 0);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_TO, 0);
+    check_pending(&f, "bob@example.test", "alice@example.test", 0);
+    CHECK(pending_count(&f, "bob@example.test") == 0);
+
+    /* Second subscribed from bob is ignored (route == 0). */
+    CHECK(presence_handle_xml(
+              &f, f.bob_r1,
+              "<presence type='subscribed' id='a2' to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+
+    /* Alice has no pending inbound from bob: subscribed is ignored. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribed' id='a3' to='bob@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_FROM, 0);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_TO, 0);
+
+    fixture_destroy(&f);
+}
+
+static void test_pending_only_then_approve(void)
+{
+    fixture f;
+    mdg_out res;
+    sp_node *t;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.alice_r2);
+    make_available(&f, f.bob_r1);
+    mdg_session_activate(f.carol_r1);
+    make_available(&f, f.carol_r1);
+    seed_pending(&f, "bob@example.test", "alice@example.test", 1);
+    seed_pending(&f, "bob@example.test", "carol@example.test", 1);
+
+    CHECK(presence_handle_xml(
+              &f, f.bob_r1,
+              "<presence type='subscribed' id='p1' to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_roster_push(&res.items[0], &f.conn_bob_r1,
+                          "mdg-roster-push-1", "bob@example.test",
+                          "bob@example.test/r1", "alice@example.test", "from",
+                          0);
+        t = out_tree(&res.items[0]);
+        if (t && t->child_count == 1) {
+            const sp_node *q = &t->children[0];
+
+            if (q->child_count == 1) {
+                const sp_node *item = &q->children[0];
+
+                CHECK(mdg_sp_attr(item, "name") == NULL);
+                CHECK(item->child_count == 0);
+            }
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&res);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_FROM, 0);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "bob@example.test", "alice@example.test", 0);
+    check_pending(&f, "bob@example.test", "carol@example.test", 1);
+
+    CHECK(presence_handle_xml(
+              &f, f.bob_r1,
+              "<presence type='subscribed' id='p2' to='carol@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_roster_push(&res.items[0], &f.conn_bob_r1,
+                          "mdg-roster-push-2", "bob@example.test",
+                          "bob@example.test/r1", "carol@example.test", "from",
+                          0);
+        t = out_tree(&res.items[0]);
+        if (t && t->child_count == 1) {
+            const sp_node *q = &t->children[0];
+
+            if (q->child_count == 1) {
+                const sp_node *item = &q->children[0];
+
+                CHECK(mdg_sp_attr(item, "name") == NULL);
+                CHECK(item->child_count == 0);
+            }
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&res);
+    check_item_state(&f, "bob@example.test", "carol@example.test", 1,
+                     XMP_ROSTER_FROM, 0);
+    check_item_state(&f, "carol@example.test", "bob@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "bob@example.test", "carol@example.test", 0);
+    CHECK(pending_count(&f, "bob@example.test") == 0);
+
+    fixture_destroy(&f);
+}
+
+static void test_auto_approve_already_subscribed(void)
+{
+    fixture f;
+    mdg_out res;
+    sp_node *t;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "bob@example.test", "alice@example.test",
+              XMP_ROSTER_FROM, 0);
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.alice_r2);
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><status>bobpres</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='auto1' to='bob@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 6);
+    if (res.count == 6) {
+        char ids[2][48];
+        size_t i;
+
+        /* 1: generated subscribed from bob bare to both alice resources. */
+        for (i = 0; i < 2; i++) {
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_simple_presence(&res.items[i], res.items[i].conn,
+                                  "subscribed", "bob@example.test",
+                                  "alice@example.test", NULL);
+        }
+        CHECK(res.items[0].conn != res.items[1].conn);
+        /* 2: push alice item bob to both active alice resources. */
+        for (i = 2; i < 4; i++) {
+            const char *to = res.items[i].conn == &f.conn_alice_r1
+                                 ? "alice@example.test/r1"
+                                 : "alice@example.test/r2";
+
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_roster_push_auto(&res.items[i], res.items[i].conn,
+                                   "alice@example.test", to,
+                                   "bob@example.test", "to", 0, ids[i - 2],
+                                   sizeof ids[0]);
+        }
+        CHECK(res.items[2].conn != res.items[3].conn);
+        CHECK((strcmp(ids[0], "mdg-roster-push-1") == 0 &&
+               strcmp(ids[1], "mdg-roster-push-2") == 0) ||
+              (strcmp(ids[0], "mdg-roster-push-2") == 0 &&
+               strcmp(ids[1], "mdg-roster-push-1") == 0));
+        /* 3: bob's stored presence to both alice resources. */
+        for (i = 4; i < 6; i++) {
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            t = out_tree(&res.items[i]);
+            CHECK(t != NULL);
+            if (t) {
+                check_presence_attrs(t, NULL, "bob@example.test/r1",
+                                     "alice@example.test", NULL);
+                CHECK_STR(child_text(t, "status"), "bobpres");
+                CHECK(t->child_count == 1);
+            }
+            mdg_sp_free(t);
+        }
+        CHECK(res.items[4].conn != res.items[5].conn);
+    }
+    {
+        size_t i;
+        int bob_out = 0;
+
+        for (i = 0; i < res.count; i++) {
+            if (res.items[i].conn == &f.conn_bob_r1) {
+                bob_out++;
+            }
+        }
+        CHECK(bob_out == 0);
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 3);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_TO, 0);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_FROM, 0);
+    check_pending(&f, "bob@example.test", "alice@example.test", 0);
+    CHECK(pending_count(&f, "bob@example.test") == 0);
+
+    /* Already both: subscribe yields zero outputs. */
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_BOTH, 0);
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='auto2' to='bob@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 3);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_BOTH, 0);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_FROM, 0);
+
+    fixture_destroy(&f);
+}
+
+static void test_deny_flow(void)
+{
+    fixture f;
+    mdg_out res;
+    char ids[2][48];
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.alice_r2);
+    make_available(&f, f.bob_r1);
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='s1' to='bob@example.test'/>",
+              &res) == 0);
+    mdg_out_free(&res);
+
+    CHECK(presence_handle_xml(
+              &f, f.bob_r1,
+              "<presence type='unsubscribed' id='d1' to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 4);
+    if (res.count == 4) {
+        size_t i;
+
+        for (i = 0; i < 2; i++) {
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_simple_presence(&res.items[i], res.items[i].conn,
+                                  "unsubscribed", "bob@example.test",
+                                  "alice@example.test", "d1");
+        }
+        CHECK(res.items[0].conn != res.items[1].conn);
+        for (i = 2; i < 4; i++) {
+            const char *to = res.items[i].conn == &f.conn_alice_r1
+                                 ? "alice@example.test/r1"
+                                 : "alice@example.test/r2";
+
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_roster_push_auto(&res.items[i], res.items[i].conn,
+                                   "alice@example.test", to,
+                                   "bob@example.test", "none", 0, ids[i - 2],
+                                   sizeof ids[0]);
+        }
+        CHECK(res.items[2].conn != res.items[3].conn);
+        CHECK((strcmp(ids[0], "mdg-roster-push-3") == 0 &&
+               strcmp(ids[1], "mdg-roster-push-4") == 0) ||
+              (strcmp(ids[0], "mdg-roster-push-4") == 0 &&
+               strcmp(ids[1], "mdg-roster-push-3") == 0));
+        for (i = 0; i < 4; i++) {
+            CHECK(res.items[i].conn != &f.conn_bob_r1);
+        }
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 5);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "bob@example.test", "alice@example.test", 0);
+    CHECK(pending_count(&f, "bob@example.test") == 0);
+
+    CHECK(presence_handle_xml(
+              &f, f.bob_r1,
+              "<presence type='unsubscribed' id='d2' to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 5);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+
+    fixture_destroy(&f);
+}
+
+static void test_unsubscribe_flow(void)
+{
+    fixture f;
+    mdg_out res;
+    char ids[2][48];
+    sp_node *t;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_BOTH, 0);
+    seed_item(&f, "bob@example.test", "alice@example.test",
+              XMP_ROSTER_BOTH, 0);
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.alice_r2);
+    make_available(&f, f.bob_r1);
+
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='unsubscribe' id='u1' to='bob@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 6);
+    if (res.count == 6) {
+        size_t i;
+
+        /* 1: copy unsubscribe to bob/r1. */
+        check_simple_presence(&res.items[0], &f.conn_bob_r1, "unsubscribe",
+                              "alice@example.test", "bob@example.test",
+                              "u1");
+        /* 2: push bob item alice = to. */
+        check_roster_push_auto(&res.items[1], &f.conn_bob_r1,
+                               "bob@example.test", "bob@example.test/r1",
+                               "alice@example.test", "to", 0, ids[0],
+                               sizeof ids[0]);
+        CHECK_STR(ids[0], "mdg-roster-push-1");
+        /* 3: generated unavailable from bob/r1 to alice resources. */
+        for (i = 2; i < 4; i++) {
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_generated_unavailable(&res.items[i], res.items[i].conn,
+                                        "bob@example.test/r1",
+                                        "alice@example.test");
+        }
+        CHECK(res.items[2].conn != res.items[3].conn);
+        /* 4: push alice item bob = from. */
+        for (i = 4; i < 6; i++) {
+            const char *to = res.items[i].conn == &f.conn_alice_r1
+                                 ? "alice@example.test/r1"
+                                 : "alice@example.test/r2";
+
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_roster_push_auto(&res.items[i], res.items[i].conn,
+                                   "alice@example.test", to,
+                                   "bob@example.test", "from", 0, ids[i - 4],
+                                   sizeof ids[0]);
+        }
+        CHECK(res.items[4].conn != res.items[5].conn);
+        CHECK((strcmp(ids[0], "mdg-roster-push-2") == 0 &&
+               strcmp(ids[1], "mdg-roster-push-3") == 0) ||
+              (strcmp(ids[0], "mdg-roster-push-3") == 0 &&
+               strcmp(ids[1], "mdg-roster-push-2") == 0));
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 4);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_FROM, 0);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_TO, 0);
+
+    /* Reverse-direction unsubscribe (bob -> alice). */
+    CHECK(presence_handle_xml(
+              &f, f.bob_r1,
+              "<presence type='unsubscribe' id='u2' to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 7);
+    if (res.count == 7) {
+        size_t i;
+        int saw_ar1 = 0;
+        int saw_ar2 = 0;
+
+        /* 1: copy unsubscribe to both alice resources. */
+        for (i = 0; i < 2; i++) {
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_simple_presence(&res.items[i], res.items[i].conn,
+                                  "unsubscribe", "bob@example.test",
+                                  "alice@example.test", "u2");
+        }
+        CHECK(res.items[0].conn != res.items[1].conn);
+        /* 2: push alice item bob = none (ids 4,5). */
+        for (i = 2; i < 4; i++) {
+            const char *to = res.items[i].conn == &f.conn_alice_r1
+                                 ? "alice@example.test/r1"
+                                 : "alice@example.test/r2";
+
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_roster_push_auto(&res.items[i], res.items[i].conn,
+                                   "alice@example.test", to,
+                                   "bob@example.test", "none", 0, ids[i - 2],
+                                   sizeof ids[0]);
+        }
+        CHECK(res.items[2].conn != res.items[3].conn);
+        CHECK((strcmp(ids[0], "mdg-roster-push-4") == 0 &&
+               strcmp(ids[1], "mdg-roster-push-5") == 0) ||
+              (strcmp(ids[0], "mdg-roster-push-5") == 0 &&
+               strcmp(ids[1], "mdg-roster-push-4") == 0));
+        /* 3: unavailable from each alice resource to bob. */
+        for (i = 4; i < 6; i++) {
+            CHECK(res.items[i].conn == &f.conn_bob_r1);
+            t = out_tree(&res.items[i]);
+            CHECK(t != NULL);
+            if (t) {
+                const char *from = mdg_sp_attr(t, "from");
+
+                CHECK(from != NULL);
+                check_presence_attrs(t, "unavailable", from,
+                                     "bob@example.test", NULL);
+                CHECK(t->child_count == 0);
+                if (from && strcmp(from, "alice@example.test/r1") == 0) {
+                    saw_ar1++;
+                } else if (from && strcmp(from, "alice@example.test/r2") ==
+                                       0) {
+                    saw_ar2++;
+                } else {
+                    CHECK(0);
+                }
+            }
+            mdg_sp_free(t);
+        }
+        CHECK(saw_ar1 == 1 && saw_ar2 == 1);
+        /* 4: push bob item alice = none (id 6). */
+        check_roster_push_auto(&res.items[6], &f.conn_bob_r1,
+                               "bob@example.test", "bob@example.test/r1",
+                               "alice@example.test", "none", 0, ids[0],
+                               sizeof ids[0]);
+        CHECK_STR(ids[0], "mdg-roster-push-6");
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 7);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+
+    /* No from/to/pending state anywhere: route only, no visible change, and
+     * inbound unsubscribe has nothing to deliver. */
+    CHECK(presence_handle_xml(
+              &f, f.bob_r1,
+              "<presence type='unsubscribe' id='u3' to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 7);
+
+    fixture_destroy(&f);
+}
+
+static void test_unsubscribed_revocation(void)
+{
+    fixture f;
+    mdg_out res;
+    char ids[2][48];
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_BOTH, 0);
+    seed_item(&f, "bob@example.test", "alice@example.test",
+              XMP_ROSTER_BOTH, 0);
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.alice_r2);
+    make_available(&f, f.bob_r1);
+
+    CHECK(presence_handle_xml(
+              &f, f.bob_r1,
+              "<presence type='unsubscribed' id='r1' to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 7);
+    if (res.count == 7) {
+        size_t i;
+
+        /* 1: unavailable from bob/r1 to both alice resources. */
+        for (i = 0; i < 2; i++) {
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_generated_unavailable(&res.items[i], res.items[i].conn,
+                                        "bob@example.test/r1",
+                                        "alice@example.test");
+        }
+        CHECK(res.items[0].conn != res.items[1].conn);
+        /* 2: copy unsubscribed to both alice resources. */
+        for (i = 2; i < 4; i++) {
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_simple_presence(&res.items[i], res.items[i].conn,
+                                  "unsubscribed", "bob@example.test",
+                                  "alice@example.test", "r1");
+        }
+        CHECK(res.items[2].conn != res.items[3].conn);
+        /* 3: push bob item alice = to (id 1). */
+        check_roster_push_auto(&res.items[4], &f.conn_bob_r1,
+                               "bob@example.test", "bob@example.test/r1",
+                               "alice@example.test", "to", 0, ids[0],
+                               sizeof ids[0]);
+        CHECK_STR(ids[0], "mdg-roster-push-1");
+        /* 4: push alice item bob = from (ids 2,3). */
+        for (i = 5; i < 7; i++) {
+            const char *to = res.items[i].conn == &f.conn_alice_r1
+                                 ? "alice@example.test/r1"
+                                 : "alice@example.test/r2";
+
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_roster_push_auto(&res.items[i], res.items[i].conn,
+                                   "alice@example.test", to,
+                                   "bob@example.test", "from", 0, ids[i - 5],
+                                   sizeof ids[0]);
+        }
+        CHECK(res.items[5].conn != res.items[6].conn);
+        CHECK((strcmp(ids[0], "mdg-roster-push-2") == 0 &&
+               strcmp(ids[1], "mdg-roster-push-3") == 0) ||
+              (strcmp(ids[0], "mdg-roster-push-3") == 0 &&
+               strcmp(ids[1], "mdg-roster-push-2") == 0));
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 4);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_TO, 0);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_FROM, 0);
+
+    CHECK(presence_handle_xml(
+              &f, f.bob_r1,
+              "<presence type='unsubscribed' id='r2' to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 4);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_TO, 0);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_FROM, 0);
+
+    fixture_destroy(&f);
+}
+
+static void test_self_subscription(void)
+{
+    fixture f;
+    mdg_out res;
+    char ids[2][48];
+    size_t i;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+
+    /* subscribe to own bare: creates both, pushes to r1 and r2. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='self1' "
+              "to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 2);
+    if (res.count == 2) {
+        for (i = 0; i < 2; i++) {
+            const char *to = res.items[i].conn == &f.conn_alice_r1
+                                 ? "alice@example.test/r1"
+                                 : "alice@example.test/r2";
+
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_roster_push_auto(&res.items[i], res.items[i].conn,
+                                   "alice@example.test", to,
+                                   "alice@example.test", "both", 0,
+                                   ids[i], sizeof ids[0]);
+        }
+        CHECK(res.items[0].conn != res.items[1].conn);
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 3);
+    check_item_state(&f, "alice@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_BOTH, 0);
+    check_pending(&f, "alice@example.test", "alice@example.test", 0);
+    CHECK(pending_count(&f, "alice@example.test") == 0);
+
+    /* Resend to own full JID: already both, zero outputs. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='self1b' "
+              "to='alice@example.test/r1'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 3);
+
+    /* Self subscribed: item none + ask -> to, ask cleared. */
+    seed_item(&f, "alice@example.test", "alice@example.test",
+              XMP_ROSTER_NONE, 1);
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribed' id='self2' "
+              "to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 2);
+    for (i = 0; res.count == 2 && i < 2; i++) {
+        const char *to = res.items[i].conn == &f.conn_alice_r1
+                             ? "alice@example.test/r1"
+                             : "alice@example.test/r2";
+
+        CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+              res.items[i].conn == &f.conn_alice_r2);
+        check_roster_push_auto(&res.items[i], res.items[i].conn,
+                               "alice@example.test", to,
+                               "alice@example.test", "to", 0, ids[i],
+                               sizeof ids[0]);
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 5);
+    check_item_state(&f, "alice@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_TO, 0);
+
+    /* Self unsubscribe clears to/from/ask and pending self, pushes. */
+    seed_item(&f, "alice@example.test", "alice@example.test",
+              XMP_ROSTER_BOTH, 0);
+    seed_pending(&f, "alice@example.test", "alice@example.test", 1);
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='unsubscribe' id='self3' "
+              "to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 2);
+    for (i = 0; res.count == 2 && i < 2; i++) {
+        const char *to = res.items[i].conn == &f.conn_alice_r1
+                             ? "alice@example.test/r1"
+                             : "alice@example.test/r2";
+
+        CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+              res.items[i].conn == &f.conn_alice_r2);
+        check_roster_push_auto(&res.items[i], res.items[i].conn,
+                               "alice@example.test", to,
+                               "alice@example.test", "none", 0, ids[i],
+                               sizeof ids[0]);
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 7);
+    check_item_state(&f, "alice@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "alice@example.test", "alice@example.test", 0);
+    CHECK(pending_count(&f, "alice@example.test") == 0);
+
+    /* Self unsubscribed clears bits and pending self, pushes. */
+    seed_item(&f, "alice@example.test", "alice@example.test",
+              XMP_ROSTER_FROM, 0);
+    seed_pending(&f, "alice@example.test", "alice@example.test", 1);
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='unsubscribed' id='self4' "
+              "to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 2);
+    for (i = 0; res.count == 2 && i < 2; i++) {
+        const char *to = res.items[i].conn == &f.conn_alice_r1
+                             ? "alice@example.test/r1"
+                             : "alice@example.test/r2";
+
+        CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+              res.items[i].conn == &f.conn_alice_r2);
+        check_roster_push_auto(&res.items[i], res.items[i].conn,
+                               "alice@example.test", to,
+                               "alice@example.test", "none", 0, ids[i],
+                               sizeof ids[0]);
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 9);
+    check_item_state(&f, "alice@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "alice@example.test", "alice@example.test", 0);
+
+    /* Absent self item + self unsubscribe: zero outputs, no item created. */
+    remove_item(&f, "alice@example.test", "alice@example.test");
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='unsubscribe' id='self5' "
+              "to='alice@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 9);
+    check_item_state(&f, "alice@example.test", "alice@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+
+    fixture_destroy(&f);
+}
+
+static void test_subscription_targets(void)
+{
+    fixture f;
+    mdg_out res;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1);
+
+    /* Unknown local account: subscribe errors, others silent. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='g1' to='ghost@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "cancel",
+                         "service-unavailable", "ghost@example.test",
+                         "alice@example.test/r1", "g1");
+    }
+    mdg_out_free(&res);
+    CHECK(roster_item_count(&f, "alice@example.test") == 0);
+    CHECK(pending_count(&f, "ghost@example.test") == 0);
+
+    /* Disabled account is not active. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='g2' to='dave@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "cancel",
+                         "service-unavailable", "dave@example.test",
+                         "alice@example.test/r1", "g2");
+    }
+    mdg_out_free(&res);
+    CHECK(roster_item_count(&f, "alice@example.test") == 0);
+
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribed' id='g3' to='ghost@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='unsubscribe' id='g4' to='ghost@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='unsubscribed' id='g5' "
+              "to='ghost@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    CHECK(roster_item_count(&f, "alice@example.test") == 0);
+    CHECK(pending_count(&f, "ghost@example.test") == 0);
+
+    /* Remote target. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='r1' to='bob@other.test'/>",
+              &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "cancel",
+                         "remote-server-not-found", "bob@other.test",
+                         "alice@example.test/r1", "r1");
+    }
+    mdg_out_free(&res);
+    CHECK(roster_item_count(&f, "alice@example.test") == 0);
+    CHECK(pending_count(&f, "bob@example.test") == 0);
+
+    /* Missing / empty to. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='nt1'/>", &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "modify",
+                         "bad-request", "alice@example.test",
+                         "alice@example.test/r1", "nt1");
+    }
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='nt2' to=''/>", &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "modify",
+                         "bad-request", "alice@example.test",
+                         "alice@example.test/r1", "nt2");
+    }
+    mdg_out_free(&res);
+    CHECK(roster_item_count(&f, "alice@example.test") == 0);
+
+    /* Full local target behaves as bare, copy to = bare target. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='full1' "
+              "to='bob@example.test/r1'/>",
+              &res) == 0);
+    CHECK(res.count == 3);
+    if (res.count == 3) {
+        size_t i;
+
+        check_simple_presence(&res.items[0], &f.conn_bob_r1, "subscribe",
+                              "alice@example.test", "bob@example.test",
+                              "full1");
+        for (i = 1; i < 3; i++) {
+            const char *to = res.items[i].conn == &f.conn_alice_r1
+                                 ? "alice@example.test/r1"
+                                 : "alice@example.test/r2";
+
+            CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                  res.items[i].conn == &f.conn_alice_r2);
+            check_roster_push_auto(&res.items[i], res.items[i].conn,
+                                   "alice@example.test", to,
+                                   "bob@example.test", "none", 1, NULL, 0);
+        }
+        CHECK(res.items[1].conn != res.items[2].conn);
+    }
+    mdg_out_free(&res);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_NONE, 1);
+    check_item_state(&f, "alice@example.test", "bob@example.test/r1", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "bob@example.test", "alice@example.test", 1);
+    CHECK(pending_count(&f, "bob@example.test") == 1);
+
+    fixture_destroy(&f);
+}
+
+static void test_budget_rejection(void)
+{
+    fixture f;
+    mdg_out res;
+
+    /* Query budget overflow. */
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1);
+    fill_roster_near_query_budget(&f, "alice@example.test");
+    {
+        long before_count = roster_item_count(&f, "alice@example.test");
+
+        CHECK(presence_handle_xml(
+                  &f, f.alice_r1,
+                  "<presence type='subscribe' id='bq1' "
+                  "to='carol@example.test'/>",
+                  &res) == 0);
+        CHECK(res.count == 1);
+        if (res.count == 1) {
+            check_error_item(&res.items[0], &f.conn_alice_r1, "cancel",
+                             "resource-constraint", "carol@example.test",
+                             "alice@example.test/r1", "bq1");
+        }
+        mdg_out_free(&res);
+        CHECK(roster_item_count(&f, "alice@example.test") == before_count);
+        check_item_state(&f, "alice@example.test", "carol@example.test", 0,
+                         XMP_ROSTER_NONE, 0);
+        check_pending(&f, "carol@example.test", "alice@example.test", 0);
+        CHECK(pending_count(&f, "carol@example.test") == 0);
+    }
+    /* A normal roster get still succeeds (stored roster fits the budget). */
+    CHECK(roster_handle_xml(
+              &f, f.alice_r1,
+              "<iq type='get' id='rg1'><query xmlns='jabber:iq:roster'/></iq>",
+              &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        sp_node *t = out_tree(&res.items[0]);
+
+        CHECK(t != NULL);
+        if (t) {
+            CHECK_STR(t->local, "iq");
+            CHECK_STR(mdg_sp_attr(t, "type"), "result");
+            CHECK_STR(mdg_sp_attr(t, "id"), "rg1");
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&res);
+    fixture_destroy(&f);
+
+    /* Item budget overflow when subscribe adds ask='subscribe'. */
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item_with_len(&f, "alice@example.test", "bob@example.test",
+                       XMP_ROSTER_NONE, 0,
+                       (long)MDG_ROSTER_ITEM_XML_MAX - 8);
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='bi1' to='bob@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "cancel",
+                         "resource-constraint", "bob@example.test",
+                         "alice@example.test/r1", "bi1");
+    }
+    mdg_out_free(&res);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+    CHECK(roster_item_len(&f, "alice@example.test", "bob@example.test") ==
+          (long)MDG_ROSTER_ITEM_XML_MAX - 8);
+    check_pending(&f, "bob@example.test", "alice@example.test", 0);
+    CHECK(pending_count(&f, "bob@example.test") == 0);
+    fixture_destroy(&f);
+}
+
+static void test_store_failure_atomicity(void)
+{
+    fixture f;
+    mdg_presence bad;
+    mdg_out res;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    mdg_presence_init(&bad, NULL, f.auth, f.reg, &f.roster, "example.test");
+
+    /* Available broadcast through a NULL-store presence: one error. */
+    CHECK(presence_handle_with(&bad, f.alice_r1,
+                               "<presence id='sf1'/>", &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "wait",
+                         "internal-server-error", "alice@example.test",
+                         "alice@example.test/r1", "sf1");
+    }
+    mdg_out_free(&res);
+    CHECK(roster_item_count(&f, "alice@example.test") == 0);
+    CHECK(pending_count(&f, "bob@example.test") == 0);
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&bad, f.alice_r1, &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+
+    /* Subscribe through the same NULL-store presence: one error, no writes. */
+    CHECK(presence_handle_with(
+              &bad, f.alice_r1,
+              "<presence type='subscribe' id='sf2' to='bob@example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "wait",
+                         "internal-server-error", "bob@example.test",
+                         "alice@example.test/r1", "sf2");
+    }
+    mdg_out_free(&res);
+    CHECK(roster_item_count(&f, "alice@example.test") == 0);
+    CHECK(pending_count(&f, "bob@example.test") == 0);
+    mdg_presence_destroy(&bad);
+
+    /* Session-end fallback with a NULL store: own-resource only. */
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_BOTH, 0);
+    CHECK(presence_handle_xml(&f, f.alice_r2,
+                              "<presence><status>r2</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><status>bp</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence><status>r1</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    f.presence.store = NULL;
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, f.alice_r1, &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_generated_unavailable(&res.items[0], &f.conn_alice_r2,
+                                    "alice@example.test/r1",
+                                    "alice@example.test/r2");
+    }
+    mdg_out_free(&res);
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, f.alice_r1, &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    f.presence.store = f.store;
+
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_outbound_table();
@@ -3033,6 +4768,18 @@ int main(void)
     test_probe_bare_and_full();
     test_probe_self();
     test_probe_errors();
+    test_subscribe_delivery_and_pending();
+    test_subscribe_offline_then_initial();
+    test_approve_flow();
+    test_pending_only_then_approve();
+    test_auto_approve_already_subscribed();
+    test_deny_flow();
+    test_unsubscribe_flow();
+    test_unsubscribed_revocation();
+    test_self_subscription();
+    test_subscription_targets();
+    test_budget_rejection();
+    test_store_failure_atomicity();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
