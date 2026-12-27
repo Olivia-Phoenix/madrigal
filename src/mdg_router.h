@@ -7,14 +7,16 @@
 typedef enum {
     MDG_ROUTE_DROP = 0,
     MDG_ROUTE_FORWARD,
-    MDG_ROUTE_ERROR_TO_SENDER
+    MDG_ROUTE_ERROR_TO_SENDER,
+    MDG_ROUTE_SERVER
 } mdg_route_kind;
 
 typedef struct {
     mdg_route_kind kind;
     void *target_conn;  /* FORWARD: target session's conn; ERROR_TO_SENDER:
-                           sender's conn; DROP: NULL */
-    sg_node *stanza;    /* FORWARD/ERROR_TO_SENDER: owned tree; DROP: NULL */
+                           sender's conn; DROP/SERVER: NULL */
+    sg_node *stanza;    /* FORWARD/ERROR_TO_SENDER: owned tree;
+                           DROP/SERVER: NULL */
     const char *reason; /* static debug string, never freed */
 } mdg_route_result;
 

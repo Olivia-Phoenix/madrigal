@@ -131,7 +131,8 @@ static int route_xml(const mdg_router *router, const mdg_session *sender,
         sp_parser_feed(p, (const unsigned char *)xml, strlen(xml)) ==
             SP_FEED_OK &&
         ctx.calls == 1 && ctx.status == 0 &&
-        (ctx.result.kind == MDG_ROUTE_DROP || ctx.result.stanza != NULL)) {
+        (ctx.result.kind == MDG_ROUTE_DROP ||
+         ctx.result.kind == MDG_ROUTE_SERVER || ctx.result.stanza != NULL)) {
         ok = 1;
     }
     sp_parser_destroy(p);
@@ -231,6 +232,14 @@ static void check_dropped(const mdg_route_result *res, const char *reason)
     } else {
         CHECK(res->reason != NULL);
     }
+}
+
+static void check_server(const mdg_route_result *res, const char *reason)
+{
+    CHECK(res->kind == MDG_ROUTE_SERVER);
+    CHECK(res->target_conn == NULL);
+    CHECK(res->stanza == NULL);
+    CHECK_STR(res->reason, reason);
 }
 
 /* Verifies the iq error envelope and trailing generated error child. Returns
@@ -934,41 +943,26 @@ static void test_to_absent(void)
 {
     fixture f;
     mdg_route_result res;
-    const sg_node *root;
 
     fixture_init(&f);
     if (!f.reg) {
         return;
     }
 
-    /* No to attribute: from = sender bare JID. */
+    /* No to attribute on get: server-handled. */
     CHECK(route_xml(&f.router, f.alice,
                     "<iq from='alice@example.test/ResA' id='ta1'"
                     " type='get'><ping xmlns='urn:xmpp:ping'/></iq>",
                     &res) == 0);
-    root = check_error_shape(&res, &f, "cancel", "service-unavailable",
-                             "alice@example.test", "alice@example.test/ResA",
-                             "ta1");
-    if (root) {
-        CHECK(root->child_count == 2);
-        if (root->child_count == 2) {
-            CHECK_STR(root->children[0].ns, "urn:xmpp:ping");
-            CHECK_STR(root->children[0].local, "ping");
-        }
-    }
+    check_server(&res, "server_no_to");
     mdg_router_result_free(&res);
 
-    /* Empty to attribute behaves like absent. */
+    /* Empty to attribute behaves like absent on set. */
     CHECK(route_xml(&f.router, f.alice,
                     "<iq from='alice@example.test/ResA' to='' id='ta2'"
                     " type='set'><q xmlns='urn:x'/></iq>",
                     &res) == 0);
-    root = check_error_shape(&res, &f, "cancel", "service-unavailable",
-                             "alice@example.test", "alice@example.test/ResA",
-                             "ta2");
-    if (root) {
-        CHECK(root->child_count == 2);
-    }
+    check_server(&res, "server_no_to");
     mdg_router_result_free(&res);
 
     /* result/error with absent or empty to are dropped. */
@@ -976,14 +970,14 @@ static void test_to_absent(void)
                     "<iq from='alice@example.test/ResA' id='ta3'"
                     " type='result'/>",
                     &res) == 0);
-    check_dropped(&res, NULL);
+    check_dropped(&res, "missing_to_dropped");
     mdg_router_result_free(&res);
 
     CHECK(route_xml(&f.router, f.alice,
                     "<iq from='alice@example.test/ResA' to='' id='ta4'"
                     " type='error'/>",
                     &res) == 0);
-    check_dropped(&res, NULL);
+    check_dropped(&res, "missing_to_dropped");
     mdg_router_result_free(&res);
 
     fixture_destroy(&f);
@@ -1018,26 +1012,57 @@ static void test_bare_and_domain_only_to(void)
     }
     mdg_router_result_free(&res);
 
+    /* Own bare JID (canonical and non-canonical forms): server-handled. */
+    CHECK(route_xml(&f.router, f.alice,
+                    "<iq from='alice@example.test/ResA'"
+                    " to='alice@example.test' id='bj2' type='get'>"
+                    "<query xmlns='jabber:iq:roster'/></iq>",
+                    &res) == 0);
+    check_server(&res, "server_own_bare");
+    mdg_router_result_free(&res);
+
+    CHECK(route_xml(&f.router, f.alice,
+                    "<iq from='alice@example.test/ResA'"
+                    " to='ALICE@Example.Test' id='bj3' type='set'>"
+                    "<query xmlns='jabber:iq:roster'/></iq>",
+                    &res) == 0);
+    check_server(&res, "server_own_bare");
+    mdg_router_result_free(&res);
+
     /* Local domain-only: original raw to bytes are echoed as from. */
     CHECK(route_xml(&f.router, f.alice,
                     "<iq from='alice@example.test/ResA' to='Example.TEST'"
-                    " id='bj2' type='set'/>",
+                    " id='bj4' type='set'/>",
                     &res) == 0);
     check_error_shape(&res, &f, "cancel", "service-unavailable",
-                      "Example.TEST", "alice@example.test/ResA", "bj2");
+                      "Example.TEST", "alice@example.test/ResA", "bj4");
     mdg_router_result_free(&res);
 
     /* result/error to local bare or domain-only are dropped. */
     CHECK(route_xml(&f.router, f.alice,
                     "<iq from='alice@example.test/ResA'"
-                    " to='bob@example.test' id='bj3' type='result'/>",
+                    " to='bob@example.test' id='bj5' type='result'/>",
                     &res) == 0);
     check_dropped(&res, NULL);
     mdg_router_result_free(&res);
 
     CHECK(route_xml(&f.router, f.alice,
                     "<iq from='alice@example.test/ResA' to='example.test'"
-                    " id='bj4' type='error'/>",
+                    " id='bj6' type='error'/>",
+                    &res) == 0);
+    check_dropped(&res, NULL);
+    mdg_router_result_free(&res);
+
+    CHECK(route_xml(&f.router, f.alice,
+                    "<iq from='alice@example.test/ResA'"
+                    " to='alice@example.test' id='bj7' type='result'/>",
+                    &res) == 0);
+    check_dropped(&res, NULL);
+    mdg_router_result_free(&res);
+
+    CHECK(route_xml(&f.router, f.alice,
+                    "<iq from='alice@example.test/ResA'"
+                    " to='ALICE@Example.Test' id='bj8' type='error'/>",
                     &res) == 0);
     check_dropped(&res, NULL);
     mdg_router_result_free(&res);

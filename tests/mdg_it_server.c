@@ -209,6 +209,49 @@ static int send_forward_iq(mdg_tc *sender, const char *id, const char *to,
     return mdg_tc_send_stanza(sender, &iq);
 }
 
+/* Serialized size of send_forward_iq's stanza as the client encodes it
+ * (without the server-inserted from attribute). Returns 0 on failure. */
+static size_t measure_forward_iq(const char *id, const char *to,
+                                 const char *payload)
+{
+    sg_attr attrs[3];
+    sg_node child;
+    sg_node iq;
+    sg_buffer b;
+    char *buf = malloc(128u * 1024u);
+
+    if (!buf) {
+        return 0;
+    }
+    memset(attrs, 0, sizeof attrs);
+    attrs[0].local = "type";
+    attrs[0].value = "get";
+    attrs[1].local = "id";
+    attrs[1].value = id;
+    attrs[2].local = "to";
+    attrs[2].value = to;
+    memset(&child, 0, sizeof child);
+    child.ns = "urn:mdg:test";
+    child.local = "payload";
+    child.text = payload;
+    memset(&iq, 0, sizeof iq);
+    iq.ns = "jabber:client";
+    iq.local = "iq";
+    iq.attrs = attrs;
+    iq.attr_count = 3;
+    iq.children = &child;
+    iq.child_count = 1;
+    b.data = buf;
+    b.len = 0;
+    b.cap = 128u * 1024u;
+    if (sg_other_top(&b, &iq) != SG_OK) {
+        free(buf);
+        return 0;
+    }
+    free(buf);
+    return b.len;
+}
+
 static void dump_log_if_failed(const char *label, int before)
 {
     char *log = NULL;
@@ -1104,7 +1147,7 @@ static void test_oversize_stanza_drop(void)
     unsigned v4 = 0;
     unsigned v6 = 0;
     xa_db *db;
-    char payload[20001];
+    char *payload = NULL;
     sp_node *s = NULL;
     int tries;
     int logged = 0;
@@ -1130,6 +1173,13 @@ static void test_oversize_stanza_drop(void)
                 CHECK(strcmp(mdg_tc_jid(target), "admin@example.test/t") == 0);
             }
             sender = new_client(loop);
+            /* The near-64 KiB stanza consumes the client's whole XEP-0198
+             * unacknowledged-byte budget when the server drops it, which
+             * would block the follow-up small send; keep SM off on the
+             * sender so this scenario targets the server staging buffer. */
+            if (sender) {
+                mdg_tc_disable_stream_management(sender);
+            }
             if (sender &&
                 client_connect(sender, "127.0.0.1", v4, "admin", "adminpw",
                                "s", "oversize sender") == 0 &&
@@ -1138,16 +1188,41 @@ static void test_oversize_stanza_drop(void)
             }
             if (target && sender && mdg_tc_is_ready(target) &&
                 mdg_tc_is_ready(sender)) {
-                /* Larger than the server's 16 KiB XmppConnection staging
-                 * buffer, but valid and within parser/generator limits. */
-                memset(payload, 'x', 20000);
-                payload[20000] = '\0';
-                if (send_forward_iq(sender, "big-1", "admin@example.test/t",
+                /* Client staging is 64 KiB too, so size the stanza just
+                 * under that cap; the server inserts a from attribute and
+                 * the forwarded stanza then exceeds the server's 64 KiB
+                 * XmppConnection staging buffer. Valid and within
+                 * parser/generator limits. */
+                size_t base =
+                    measure_forward_iq("big-1", "admin@example.test/t", "x");
+                size_t overhead = base > 1 ? base - 1 : 0;
+                size_t plen = 0;
+
+                if (overhead == 0 || overhead >= 65536u - 8u ||
+                    (65536u - 8u) - overhead >= 65536u) {
+                    fprintf(stderr,
+                            "FAIL oversize: cannot size payload (overhead "
+                            "%lu)\n",
+                            (unsigned long)overhead);
+                    g_failures++;
+                } else {
+                    plen = (65536u - 8u) - overhead;
+                    payload = malloc(plen + 1);
+                    if (!payload) {
+                        fprintf(stderr, "FAIL oversize: out of memory\n");
+                        g_failures++;
+                    } else {
+                        memset(payload, 'x', plen);
+                        payload[plen] = '\0';
+                    }
+                }
+                if (payload &&
+                    send_forward_iq(sender, "big-1", "admin@example.test/t",
                                     payload) != 0) {
                     fprintf(stderr, "FAIL oversize: sender send failed\n");
                     g_failures++;
                 }
-                for (tries = 0; tries < 2000; tries++) {
+                for (tries = 0; tries < 2000 && payload; tries++) {
                     if (log_contains_needle("cannot send stanza")) {
                         logged = 1;
                         break;
@@ -1196,6 +1271,7 @@ static void test_oversize_stanza_drop(void)
         }
     }
     mdg_tc_stanza_free(s);
+    free(payload);
     mdg_tc_destroy(sender);
     mdg_tc_destroy(target);
     if (loop) {

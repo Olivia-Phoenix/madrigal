@@ -15,6 +15,15 @@ static int result_drop(mdg_route_result *out, const char *reason)
     return 0;
 }
 
+static int result_server(mdg_route_result *out, const char *reason)
+{
+    out->kind = MDG_ROUTE_SERVER;
+    out->target_conn = NULL;
+    out->stanza = NULL;
+    out->reason = reason;
+    return 0;
+}
+
 static int result_alloc_failed(mdg_route_result *out)
 {
     (void)result_drop(out, "alloc_failed");
@@ -156,14 +165,13 @@ int mdg_router_handle(const mdg_router *r, const mdg_session *sender,
                             "modify", "bad-request", "missing_id");
     }
 
-    /* Addressing: absent/empty to is server-handled. */
+    /* Addressing: absent/empty to on get/set is server-handled. */
     to = mdg_sp_attr(root, "to");
     if (!to || to[0] == '\0') {
         if (is_result) {
             return result_drop(out, "missing_to_dropped");
         }
-        return result_error(out, sender, root, sender->bare, sender->full,
-                            "cancel", "service-unavailable", "missing_to");
+        return result_server(out, "server_no_to");
     }
 
     {
@@ -187,6 +195,10 @@ int mdg_router_handle(const mdg_router *r, const mdg_session *sender,
         if (!parsed_to.has_localpart || !parsed_to.has_resource) {
             if (is_result) {
                 return result_drop(out, "bare_jid_dropped");
+            }
+            if (parsed_to.has_localpart && !parsed_to.has_resource &&
+                strcmp(parsed_to.bare, sender->bare) == 0) {
+                return result_server(out, "server_own_bare");
             }
             return result_error(out, sender, root, to, sender->full, "cancel",
                                 "service-unavailable", "bare_jid");

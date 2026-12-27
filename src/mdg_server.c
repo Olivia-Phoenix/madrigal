@@ -14,6 +14,7 @@
 #include "mdg_jid.h"
 #include "mdg_log.h"
 #include "mdg_registry.h"
+#include "mdg_roster.h"
 #include "mdg_router.h"
 #include "mdg_stanza.h"
 #include "xmpp_conn.h"
@@ -33,7 +34,7 @@
 
 #define MDG_SRV_IN_CAP 16384u
 #define MDG_SRV_OUT_CAP (256u * 1024u)
-#define MDG_SRV_XM_OUT_CAP 16384u
+#define MDG_SRV_XM_OUT_CAP (64u * 1024u)
 #define MDG_SRV_MAX_FILE (1024u * 1024u)
 #define MDG_SRV_DRAIN_MS 2000u
 #define MDG_SRV_WRITE_STALL_MS 5000u
@@ -86,6 +87,7 @@ struct mdg_server {
     xmp_persistence *store;
     mdg_registry *registry;
     mdg_router router;
+    mdg_roster roster;
     xm_tls *tls;
     xm_rng *rng;
     xp_io *loop;
@@ -766,6 +768,21 @@ static void mdg_conn_event(void *user, const xm_event *ev)
                     "sending error to sender: %s",
                     res.reason ? res.reason : "");
             mdg_conn_deliver((mdg_conn *)res.target_conn, res.stanza);
+        } else if (res.kind == MDG_ROUTE_SERVER) {
+            mdg_roster_result rr;
+            size_t i;
+
+            if (mdg_roster_handle(&srv->roster, c->session, ev->root,
+                                  &rr) != 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "roster handling failed");
+            } else {
+                for (i = 0; i < rr.count; i++) {
+                    mdg_conn_deliver((mdg_conn *)rr.items[i].conn,
+                                     rr.items[i].stanza);
+                }
+                mdg_roster_result_free(&rr);
+            }
         } else {
             mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "dropping stanza: %s",
                     res.reason ? res.reason : "dropped");
@@ -1180,6 +1197,7 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
         goto fail;
     }
     mdg_router_init(&srv->router, srv->registry, srv->cfg.domain);
+    mdg_roster_init(&srv->roster, store, srv->registry, srv->cfg.domain);
 
     if (mdg_read_pem_file(cfg->ca, "ca", &ca, &ca_len, err, err_cap) != 0 ||
         mdg_read_pem_file(cfg->cert, "cert", &cert, &cert_len, err,
