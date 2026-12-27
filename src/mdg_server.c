@@ -83,6 +83,7 @@ struct mdg_conn {
 struct mdg_server {
     mdg_config cfg;
     xa_db *db;
+    xmp_persistence *store;
     mdg_registry *registry;
     mdg_router router;
     xm_tls *tls;
@@ -1140,7 +1141,8 @@ static void mdg_server_on_completion(void *user,
 
 /* ---- public API -------------------------------------------------------- */
 
-mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db, char *err,
+mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
+                              xmp_persistence *store, char *err,
                               size_t err_cap)
 {
     mdg_server *srv;
@@ -1160,7 +1162,7 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db, char *err,
     if (err && err_cap > 0) {
         err[0] = '\0';
     }
-    if (!cfg || !db) {
+    if (!cfg || !db || !store) {
         mdg_srv_set_err(err, err_cap, "invalid argument");
         return NULL;
     }
@@ -1171,6 +1173,7 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db, char *err,
     }
     srv->cfg = *cfg;
     srv->db = db;
+    srv->store = store;
     srv->registry = mdg_registry_create();
     if (!srv->registry) {
         mdg_srv_set_err(err, err_cap, "out of memory");
@@ -1238,8 +1241,9 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db, char *err,
                         mdg_io_error_name(xperr));
         goto fail;
     }
-    mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "domain %s, auth db %s",
-            cfg->domain, cfg->auth_db);
+    mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
+            "domain %s, auth db %s, madrigal db %s", cfg->domain, cfg->auth_db,
+            cfg->madrigal_db);
     count = xp_listener_address_count(srv->listener);
     for (i = 0; i < count; i++) {
         xp_io_address addr;

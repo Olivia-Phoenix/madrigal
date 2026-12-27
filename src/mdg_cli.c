@@ -4,6 +4,8 @@
 #include "mdg_server.h"
 #include "mdg_settings.h"
 #include "xmpp_i18n.h"
+#include "xmpp_persistence.h"
+#include "xmpp_persistence_sqlite.h"
 #include "xmpp_platform.h"
 
 #include <stdarg.h>
@@ -349,6 +351,8 @@ static int mdg_run_server(const mdg_cli_opts *opts)
     mdg_config cfg;
     char err[1024];
     xa_db *db = NULL;
+    xmp_persistence *store = NULL;
+    xmp_error xerr;
     mdg_server *srv = NULL;
     int code = 1;
 
@@ -375,7 +379,13 @@ static int mdg_run_server(const mdg_cli_opts *opts)
         mdg_cli_err("%s", err);
         goto done;
     }
-    srv = mdg_server_create(&cfg, db, err, sizeof err);
+    xmp_error_clear(&xerr);
+    if (xmp_sqlite_open(cfg.madrigal_db, &store, &xerr) != XMP_OK) {
+        mdg_cli_err("cannot open madrigal db '%s' (status %d)",
+                    cfg.madrigal_db, (int)xerr.code);
+        goto done;
+    }
+    srv = mdg_server_create(&cfg, db, store, err, sizeof err);
     if (!srv) {
         mdg_cli_err("%s", err);
         goto done;
@@ -387,6 +397,9 @@ static int mdg_run_server(const mdg_cli_opts *opts)
 done:
     if (srv) {
         mdg_server_destroy(srv);
+    }
+    if (store) {
+        xmp_close(store);
     }
     if (db) {
         mdg_auth_close(db);

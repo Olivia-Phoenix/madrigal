@@ -37,14 +37,16 @@ typedef struct {
     char crl[MDG_PATH_MAX];                /* "" when absent */
     int has_crl;
     char auth_db[MDG_PATH_MAX];
+    char madrigal_db[MDG_PATH_MAX];       /* "" when absent */
     mdg_log_level log_level;
 } mdg_config;
 
 /* Validates and resolves the settings into a typed, immutable config.
- * for_server != 0 requires domain, cert, key, ca and auth_db; for_server == 0
- * (CLI) requires domain and auth_db only, but present keys are still
- * validated. Relative paths resolve against the settings file's directory.
- * Returns 0 on success, -1 on error with a NUL-terminated message in err. */
+ * for_server != 0 requires domain, cert, key, ca, auth_db and madrigal_db;
+ * for_server == 0 (CLI) requires domain and auth_db only, but present keys
+ * are still validated. Relative paths resolve against the settings file's
+ * directory. Returns 0 on success, -1 on error with a NUL-terminated message
+ * in err. */
 int mdg_config_resolve(const mdg_settings *s, int for_server, mdg_config *out,
                        char *err, size_t err_cap);
 

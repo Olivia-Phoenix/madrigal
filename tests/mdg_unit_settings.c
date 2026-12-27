@@ -192,6 +192,7 @@ static void test_full_config(void)
         "ca = certs/ca.pem\r\n"
         "crl = certs/crl.pem\r\n"
         "auth_db = data/auth.db\r\n"
+        "madrigal_db = data/madrigal.db\r\n"
         "log_level = debug\r\n";
     mdg_settings *s;
     mdg_config cfg;
@@ -221,6 +222,7 @@ static void test_full_config(void)
     CHECK_STR(cfg.crl, TMP_DIR "/certs/crl.pem");
     CHECK(cfg.has_crl == 1);
     CHECK_STR(cfg.auth_db, TMP_DIR "/data/auth.db");
+    CHECK_STR(cfg.madrigal_db, TMP_DIR "/data/madrigal.db");
     CHECK(cfg.log_level == MDG_LOG_DEBUG);
     mdg_settings_free(s);
 }
@@ -232,7 +234,8 @@ static void test_defaults_and_absolute_paths(void)
         "cert = /etc/mdg/server.pem\n"
         "key = C:\\mdg\\server.key\n"
         "ca = C:/mdg/ca.pem\n"
-        "auth_db = \\\\srv\\share\\auth.db\n";
+        "auth_db = \\\\srv\\share\\auth.db\n"
+        "madrigal_db = /var/lib/mdg/madrigal.db\n";
     mdg_settings *s;
     mdg_config cfg;
     char err[256];
@@ -253,6 +256,7 @@ static void test_defaults_and_absolute_paths(void)
     CHECK(cfg.has_crl == 0);
     CHECK_STR(cfg.crl, "");
     CHECK_STR(cfg.auth_db, "\\\\srv\\share\\auth.db");
+    CHECK_STR(cfg.madrigal_db, "/var/lib/mdg/madrigal.db");
     CHECK(cfg.log_level == MDG_LOG_INFO);
     mdg_settings_free(s);
 }
@@ -264,7 +268,8 @@ static void test_config_without_directory(void)
         "cert = rel/cert.pem\n"
         "key = rel/key.pem\n"
         "ca = rel/ca.pem\n"
-        "auth_db = rel/auth.db\n";
+        "auth_db = rel/auth.db\n"
+        "madrigal_db = rel/madrigal.db\n";
     mdg_settings *s;
     mdg_config cfg;
     char err[256];
@@ -280,6 +285,7 @@ static void test_config_without_directory(void)
     CHECK_STR(cfg.key, "rel/key.pem");
     CHECK_STR(cfg.ca, "rel/ca.pem");
     CHECK_STR(cfg.auth_db, "rel/auth.db");
+    CHECK_STR(cfg.madrigal_db, "rel/madrigal.db");
     mdg_settings_free(s);
     remove("mdg_bare.conf");
 }
@@ -376,6 +382,7 @@ static void test_cli_mode(void)
     static const char *const with_optional =
         "domain = example.test\n"
         "auth_db = data/auth.db\n"
+        "madrigal_db = data/madrigal.db\n"
         "cert = certs/server.pem\n"
         "listen = [::1]:0\n"
         "log_level = warn\n";
@@ -398,6 +405,7 @@ static void test_cli_mode(void)
         CHECK_STR(cfg.cert, "");
         CHECK_STR(cfg.key, "");
         CHECK_STR(cfg.ca, "");
+        CHECK_STR(cfg.madrigal_db, "");
 
         err[0] = '\0';
         rc = mdg_config_resolve(s, 1, &cfg, err, sizeof err);
@@ -412,6 +420,7 @@ static void test_cli_mode(void)
         err[0] = '\0';
         CHECK(mdg_config_resolve(s, 0, &cfg, err, sizeof err) == 0);
         CHECK_STR(cfg.cert, TMP_DIR "/certs/server.pem");
+        CHECK_STR(cfg.madrigal_db, TMP_DIR "/data/madrigal.db");
         CHECK_STR(cfg.listen_host, "::1");
         CHECK(cfg.listen_port == 0u);
         CHECK(cfg.log_level == MDG_LOG_WARN);
@@ -419,6 +428,27 @@ static void test_cli_mode(void)
         CHECK(mdg_config_resolve(s, 1, &cfg, err, sizeof err) == -1);
         CHECK(err[0] != '\0');
         mdg_settings_free(s);
+    }
+
+    /* Server mode requires madrigal_db. */
+    {
+        static const char *const no_madrigal =
+            "domain = example.test\n"
+            "auth_db = /var/db/a.db\n"
+            "cert = /c\n"
+            "key = /k\n"
+            "ca = /a\n";
+        mdg_config cfg2;
+
+        write_cfg(TMP_DIR "/no_madrigal.conf", no_madrigal);
+        s = load_ok(TMP_DIR "/no_madrigal.conf");
+        if (s) {
+            err[0] = '\0';
+            rc = mdg_config_resolve(s, 1, &cfg2, err, sizeof err);
+            CHECK(rc == -1);
+            CHECK(strstr(err, "madrigal_db") != NULL);
+            mdg_settings_free(s);
+        }
     }
 
     /* CLI mode still validates present keys. */

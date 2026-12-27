@@ -3,6 +3,7 @@
 
 #include "mdg_settings.h"
 #include "xmpp_auth.h"
+#include "xmpp_persistence.h"
 
 #include <stddef.h>
 
@@ -11,9 +12,10 @@ typedef struct mdg_server mdg_server;
 /* Loads TLS material, creates the proactor, installs the stop handler, binds
  * the configured listener and starts accepting: one "listening on <host>:<port>"
  * log line per bound address. Returns NULL on failure and writes a
- * NUL-terminated message into err (when err && err_cap > 0). db must stay open
- * until mdg_server_destroy returns. */
-mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db, char *err,
+ * NUL-terminated message into err (when err && err_cap > 0). db and store are
+ * borrowed and must stay open until mdg_server_destroy returns. */
+mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
+                              xmp_persistence *store, char *err,
                               size_t err_cap);
 
 /* Runs the single-threaded loop until stopped, closes the listener and every

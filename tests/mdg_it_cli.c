@@ -135,6 +135,7 @@ int main(void)
     char config_text[MDG_TEST_PATH_MAX * 2];
     char bad_cfg[MDG_TEST_PATH_MAX];
     char missing_cfg[MDG_TEST_PATH_MAX];
+    char run_cfg[MDG_TEST_PATH_MAX];
     xa_scram_verifier v;
     xa_scram_verifier old_v;
     xa_scram_verifier new_v;
@@ -287,6 +288,28 @@ int main(void)
                                    missing_cfg, "--jid",
                                    "admin@example.test", NULL };
             expect_cli("missing config", argv, "pw\n", 1, "missing.conf");
+        }
+
+        /* Server mode requires madrigal_db. */
+        if (mdg_test_path_join(run_cfg, sizeof run_cfg, g_dir,
+                               "no_madrigal.conf") != 0) {
+            fprintf(stderr, "FAIL: temporary path too long\n");
+            g_failures++;
+        } else {
+            snprintf(config_text, sizeof config_text,
+                     "domain = example.test\nauth_db = %s\n"
+                     "cert = /nope/cert.pem\nkey = /nope/key.pem\n"
+                     "ca = /nope/ca.pem\n",
+                     g_db_path);
+            if (mdg_test_write_file(run_cfg, config_text) != 0) {
+                fprintf(stderr, "FAIL: cannot write run config\n");
+                g_failures++;
+            } else {
+                const char *argv[] = { MDG_BINARY, "run", "--config", run_cfg,
+                                       NULL };
+                expect_cli("run without madrigal_db", argv, NULL, 1,
+                           "madrigal_db");
+            }
         }
     }
 

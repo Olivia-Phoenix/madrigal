@@ -23,6 +23,7 @@ static int g_failures = 0;
 static char g_dir[MDG_TEST_PATH_MAX];
 static char g_cfg[MDG_TEST_PATH_MAX];
 static char g_db[MDG_TEST_PATH_MAX];
+static char g_madrigal_db[MDG_TEST_PATH_MAX];
 static char g_log[MDG_TEST_PATH_MAX];
 
 static void prepare_password(const char *in, char *out, size_t cap)
@@ -51,6 +52,8 @@ static int setup_dir(const char *domain)
     }
     if (mdg_test_path_join(g_cfg, sizeof g_cfg, g_dir, "madrigal.conf") != 0 ||
         mdg_test_path_join(g_db, sizeof g_db, g_dir, "auth.sqlite") != 0 ||
+        mdg_test_path_join(g_madrigal_db, sizeof g_madrigal_db, g_dir,
+                           "madrigal.sqlite") != 0 ||
         mdg_test_path_join(g_log, sizeof g_log, g_dir, "server.log") != 0) {
         fprintf(stderr, "FAIL: temporary path too long\n");
         g_failures++;
@@ -69,8 +72,9 @@ static int setup_dir(const char *domain)
                  "key = %s\n"
                  "ca = %s\n"
                  "auth_db = %s\n"
+                 "madrigal_db = %s\n"
                  "log_level = debug\n",
-                 domain, cert, key, ca, g_db);
+                 domain, cert, key, ca, g_db, g_madrigal_db);
     if (n < 0 || (size_t)n >= sizeof text ||
         mdg_test_write_file(g_cfg, text) != 0) {
         fprintf(stderr, "FAIL: cannot write config file\n");

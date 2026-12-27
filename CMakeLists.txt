@@ -19,6 +19,8 @@ set(XMPP_AUTH_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xmpp-auth"
     CACHE PATH "Path to the xmpp-auth source tree")
 set(XMPP_PLATFORM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xmpp-platform"
     CACHE PATH "Path to the xmpp-platform source tree")
+set(XMPP_PERSISTENCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xmpp-persistence"
+    CACHE PATH "Path to the xmpp-persistence source tree")
 set(XMPP_I18N_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xmpp-i18n"
     CACHE PATH "Path to the xmpp-i18n source tree")
 set(XMPP_CRYPTO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xmpp-crypto"
@@ -31,8 +33,10 @@ set(XM_BUILD_TESTS OFF)
 set(XM_BUILD_FUZZERS OFF)
 set(XA_BUILD_TESTS OFF)
 set(XP_BUILD_TESTS OFF)
+set(XMP_BUILD_TESTS OFF)
 add_subdirectory("${XMPP_CONNECTION_DIR}" "${CMAKE_BINARY_DIR}/XmppConnection")
 add_subdirectory("${XMPP_AUTH_DIR}" "${CMAKE_BINARY_DIR}/xmpp-auth")
+add_subdirectory("${XMPP_PERSISTENCE_DIR}" "${CMAKE_BINARY_DIR}/xmpp-persistence")
 
 # Extensions off applies to Madrigal's own targets only: the sibling
 # XmppConnection build relies on GNU extensions (e.g. clock_gettime in
@@ -71,7 +75,7 @@ add_library(madrigal_core STATIC
     src/mdg_server.c)
 target_include_directories(madrigal_core PUBLIC src)
 target_link_libraries(madrigal_core PRIVATE xmppconnection xmpp_auth xmpp_platform
-    xmpp_i18n op_hashtable)
+    xmpp_i18n op_hashtable xmpp_persistence)
 mdg_enable_warnings(madrigal_core)
 
 add_executable(madrigald src/main.c)

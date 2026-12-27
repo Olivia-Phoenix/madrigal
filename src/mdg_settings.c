@@ -216,8 +216,8 @@ static int mdg_key_identifier_ok(const char *key)
 static int mdg_key_known(const char *key)
 {
     static const char *const known[] = {
-        "domain", "listen", "cert", "key", "ca",
-        "crl",    "auth_db", "log_level"
+        "domain", "listen", "cert", "key", "ca", "crl",
+        "auth_db", "madrigal_db", "log_level"
     };
     size_t i;
 
@@ -604,7 +604,9 @@ int mdg_config_resolve(const mdg_settings *s, int for_server, mdg_config *out,
     const char *v;
     const char *domain;
     const char *auth_db;
-    static const char *const server_only[] = { "cert", "key", "ca" };
+    const char *madrigal_db;
+    static const char *const server_only[] = { "cert", "key", "ca",
+                                               "madrigal_db" };
     size_t i;
 
     mdg_clear_err(err, err_cap);
@@ -619,6 +621,7 @@ int mdg_config_resolve(const mdg_settings *s, int for_server, mdg_config *out,
 
     domain = mdg_settings_get(s, "domain");
     auth_db = mdg_settings_get(s, "auth_db");
+    madrigal_db = mdg_settings_get(s, "madrigal_db");
 
     if (domain) {
         if (xi_domain_prepare(domain, cfg.domain, sizeof cfg.domain) !=
@@ -663,6 +666,12 @@ int mdg_config_resolve(const mdg_settings *s, int for_server, mdg_config *out,
     if (auth_db &&
         mdg_resolve_path(s, auth_db, cfg.auth_db, sizeof cfg.auth_db,
                          "auth_db", err, err_cap) != 0) {
+        return -1;
+    }
+    if (madrigal_db &&
+        mdg_resolve_path(s, madrigal_db, cfg.madrigal_db,
+                         sizeof cfg.madrigal_db, "madrigal_db", err,
+                         err_cap) != 0) {
         return -1;
     }
 
