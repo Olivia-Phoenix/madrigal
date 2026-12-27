@@ -1,0 +1,55 @@
+#ifndef MDG_PRESENCE_H
+#define MDG_PRESENCE_H
+
+#include "mdg_registry.h"
+#include "mdg_out.h"
+#include "mdg_roster.h"
+#include "xmpp_persistence.h"
+#include "xmpp_auth.h"
+
+#define MDG_PRESENCE_XML_MAX 32768u
+#define MDG_PRESENCE_DIRECTED_MAX 1024u
+
+typedef struct mdg_presence mdg_presence;
+struct mdg_presence {
+    xmp_persistence *store;
+    xa_db *auth_db;
+    mdg_registry *registry;
+    mdg_roster *roster;
+    const char *local_domain;
+    void *states;              /* op_hashtable: mdg_session * -> entry */
+    unsigned long long gen_id; /* next mdg-presence-<n> number, starts at 1 */
+};
+
+void mdg_presence_init(mdg_presence *p, xmp_persistence *store, xa_db *auth_db,
+                       mdg_registry *registry, mdg_roster *roster,
+                       const char *canonical_local_domain);
+void mdg_presence_destroy(mdg_presence *p);
+int mdg_presence_parse_priority(const sp_node *root);
+
+typedef struct {
+    unsigned char to, from, ask, pending_in;
+} mdg_sub_bits;
+
+typedef enum {
+    MDG_SUB_SUBSCRIBE = 0,
+    MDG_SUB_SUBSCRIBED,
+    MDG_SUB_UNSUBSCRIBE,
+    MDG_SUB_UNSUBSCRIBED
+} mdg_sub_kind;
+
+typedef struct {
+    int route;
+    mdg_sub_bits state;
+} mdg_sub_out_result;
+
+typedef struct {
+    int deliver;
+    int auto_subscribed;
+    mdg_sub_bits state;
+} mdg_sub_in_result;
+
+mdg_sub_out_result mdg_sub_outbound(mdg_sub_kind kind, mdg_sub_bits in);
+mdg_sub_in_result mdg_sub_inbound(mdg_sub_kind kind, mdg_sub_bits in);
+
+#endif

@@ -15,6 +15,8 @@
 #define MDG_ROSTER_ITEM_XML_MAX 8192u
 #define MDG_ROSTER_QUERY_XML_MAX 32768u
 
+typedef struct mdg_presence mdg_presence;
+
 typedef struct {
     xmp_persistence *store;
     mdg_registry *registry;
