@@ -671,10 +671,12 @@ static void mdg_conn_deliver(mdg_conn *target, const sg_node *stanza)
     if (st == XM_OK) {
         target->needs_drive = 1;
     } else {
+        /* XM_ENOSPC/XM_EBUSY mean the stanza did not fit the library's
+         * staging buffer (or the output queue is backed up); drop just this
+         * stanza. The queue-cap and stall watchdogs handle real overload, so
+         * a sender cannot disconnect a recipient with one large stanza. */
         mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                "cannot send stanza (%d); closing connection", (int)st);
-        (void)xm_close(target->xm);
-        target->needs_drive = 1;
+                "cannot send stanza (%d); dropping stanza", (int)st);
     }
 }
 
@@ -710,7 +712,7 @@ static void mdg_conn_event(void *user, const xm_event *ev)
             mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "forwarding stanza");
             mdg_conn_deliver((mdg_conn *)res.target_conn, res.stanza);
         } else if (res.kind == MDG_ROUTE_ERROR_TO_SENDER) {
-            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+            mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
                     "sending error to sender: %s",
                     res.reason ? res.reason : "");
             mdg_conn_deliver((mdg_conn *)res.target_conn, res.stanza);

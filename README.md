@@ -11,7 +11,9 @@ License: GPL-2.0-or-later.
 
 - c2s only, single configured domain, one event-loop thread.
 - Dual-stack (IPv4 + IPv6) listeners with STARTTLS required; PLAIN and EXTERNAL
-  are disabled; SCRAM-SHA-256 and SCRAM-SHA-1 authenticate against `xmpp-auth`.
+  are disabled; SCRAM-SHA-256 and SCRAM-SHA-1 (plus their channel-bound `-PLUS`
+  variants, mapped to the same verifiers and verified by `XmppConnection`)
+  authenticate against `xmpp-auth`.
 - Resource binding (multiple resources per account) and an in-memory session
   registry of bound local full JIDs.
 - Raw IQ-only routing between bound local full JIDs, with RFC 6120 IQ errors.
@@ -173,14 +175,17 @@ madrigald --config madrigal.conf
 ## Behavior summary and limits
 
 - **Transport/TLS:** c2s STARTTLS required on every connection; PLAIN and
-  EXTERNAL disabled; SCRAM-SHA-256 and SCRAM-SHA-1 offered. Streams addressed to
-  a domain other than the configured one are rejected (`host-unknown`).
+  EXTERNAL disabled; SCRAM-SHA-256 and SCRAM-SHA-1 offered, and their
+  channel-bound `-PLUS` variants are advertised and accepted too (mapped to the
+  same verifiers; channel binding verification is done by `XmppConnection`).
+  Streams addressed to a domain other than the configured one are rejected
+  (`host-unknown`).
 - **Authentication:** password validation only, through
   `xa_auth_scram_lookup`; unknown and disabled accounts fail.
 - **Resources:** a requested resource is prepared with the OpaqueString profile
   (`xi_opaque_prepare`, at most 1023 bytes; invalid → bind not allowed); a
   missing/empty resource generates 8 lowercase alphanumeric characters from
-  `xp_random_bytes`, retried up to 8 times on collision. Generated resources
+  `xp_random_bytes`, up to 8 attempts. Generated resources
   never supersede an existing session; an explicitly requested resource that is
   already bound supersedes the old session (removed from the registry, closed
   and drained).

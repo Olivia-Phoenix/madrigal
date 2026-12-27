@@ -9,7 +9,7 @@
 
 #define MDG_TC_IN_CAP 16384
 #define MDG_TC_OUT_CAP (256u * 1024u)
-#define MDG_TC_XM_OUT_CAP 16384
+#define MDG_TC_XM_OUT_CAP (64u * 1024u)
 #define MDG_TC_MAX_FILE (1024u * 1024u)
 #define MDG_TC_JID_MAX 4096
 

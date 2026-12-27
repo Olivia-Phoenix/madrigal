@@ -966,6 +966,173 @@ static void test_queue_cap_close(void)
     mdg_test_remove_dir(g_dir);
 }
 
+/* ---- Scenario 7: oversized forwarded stanza is dropped, not fatal ----- */
+
+static void check_forward_iq(const char *label, mdg_tc *tc, const char *id,
+                             const char *from, const char *to,
+                             const char *payload)
+{
+    sp_node *s = NULL;
+    int r = mdg_tc_collect_stanza(tc, 3000, &s);
+    const char *got;
+
+    if (r != 1 || !s) {
+        fprintf(stderr, "FAIL %s: collect=%d (no stanza)\n", label, r);
+        g_failures++;
+        mdg_tc_stanza_free(s);
+        return;
+    }
+    if (!s->local || strcmp(s->local, "iq") != 0 || !s->ns ||
+        strcmp(s->ns, "jabber:client") != 0) {
+        fprintf(stderr, "FAIL %s: root {%s}%s, want {jabber:client}iq\n", label,
+                s->ns ? s->ns : "", s->local ? s->local : "(null)");
+        g_failures++;
+    }
+    got = sp_attr_local(s, "type");
+    if (!got || strcmp(got, "get") != 0) {
+        fprintf(stderr, "FAIL %s: type='%s', want 'get'\n", label,
+                got ? got : "(absent)");
+        g_failures++;
+    }
+    got = sp_attr_local(s, "id");
+    if (!got || strcmp(got, id) != 0) {
+        fprintf(stderr, "FAIL %s: id='%s', want '%s'\n", label,
+                got ? got : "(absent)", id);
+        g_failures++;
+    }
+    got = sp_attr_local(s, "from");
+    if (!got || strcmp(got, from) != 0) {
+        fprintf(stderr, "FAIL %s: from='%s', want '%s'\n", label,
+                got ? got : "(absent)", from);
+        g_failures++;
+    }
+    got = sp_attr_local(s, "to");
+    if (!got || strcmp(got, to) != 0) {
+        fprintf(stderr, "FAIL %s: to='%s', want '%s'\n", label,
+                got ? got : "(absent)", to);
+        g_failures++;
+    }
+    if (s->child_count != 1 || !s->children[0].local ||
+        strcmp(s->children[0].local, "payload") != 0 ||
+        !s->children[0].text || strcmp(s->children[0].text, payload) != 0) {
+        fprintf(stderr, "FAIL %s: payload child missing or wrong\n", label);
+        g_failures++;
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void test_oversize_stanza_drop(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *target = NULL;
+    mdg_tc *sender = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    xa_db *db;
+    char payload[20001];
+    sp_node *s = NULL;
+    int tries;
+    int logged = 0;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    db = open_db();
+    if (db) {
+        db_bootstrap(db, "admin@example.test", "adminpw");
+        mdg_auth_close(db);
+    }
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            target = new_client(loop);
+            if (target &&
+                client_connect(target, "127.0.0.1", v4, "admin", "adminpw",
+                               "t", "oversize target") == 0 &&
+                expect_ready(target, "oversize target", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(target), "admin@example.test/t") == 0);
+            }
+            sender = new_client(loop);
+            if (sender &&
+                client_connect(sender, "127.0.0.1", v4, "admin", "adminpw",
+                               "s", "oversize sender") == 0 &&
+                expect_ready(sender, "oversize sender", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(sender), "admin@example.test/s") == 0);
+            }
+            if (target && sender && mdg_tc_is_ready(target) &&
+                mdg_tc_is_ready(sender)) {
+                /* Larger than the server's 16 KiB XmppConnection staging
+                 * buffer, but valid and within parser/generator limits. */
+                memset(payload, 'x', 20000);
+                payload[20000] = '\0';
+                if (send_forward_iq(sender, "big-1", "admin@example.test/t",
+                                    payload) != 0) {
+                    fprintf(stderr, "FAIL oversize: sender send failed\n");
+                    g_failures++;
+                }
+                for (tries = 0; tries < 2000; tries++) {
+                    if (log_contains_needle("cannot send stanza")) {
+                        logged = 1;
+                        break;
+                    }
+                    if (mdg_tc_pump(sender, 1) != 0) {
+                        fprintf(stderr, "FAIL oversize: loop error\n");
+                        g_failures++;
+                        break;
+                    }
+                }
+                CHECK(logged);
+                CHECK(log_contains_needle("dropping stanza"));
+                CHECK(!log_contains_needle("closing connection"));
+                CHECK(!log_contains_needle("outbound queue"));
+                CHECK(!mdg_tc_is_closed(target));
+                CHECK(!mdg_tc_is_closed(sender));
+                CHECK(!mdg_tc_had_error(target));
+                CHECK(!mdg_tc_had_error(sender));
+
+                /* Neither side received the oversized stanza. */
+                CHECK(mdg_tc_collect_stanza(target, 250, &s) == 0);
+                mdg_tc_stanza_free(s);
+                s = NULL;
+                CHECK(mdg_tc_collect_stanza(sender, 250, &s) == 0);
+                mdg_tc_stanza_free(s);
+                s = NULL;
+
+                /* Both connections are healthy: a small exchange works. */
+                if (send_forward_iq(sender, "small-1", "admin@example.test/t",
+                                    "ping") != 0) {
+                    fprintf(stderr, "FAIL oversize: small send failed\n");
+                    g_failures++;
+                }
+                check_forward_iq("oversize small request", target, "small-1",
+                                 "admin@example.test/s", "admin@example.test/t",
+                                 "ping");
+                if (send_forward_iq(target, "small-2", "admin@example.test/s",
+                                    "pong") != 0) {
+                    fprintf(stderr, "FAIL oversize: small reply failed\n");
+                    g_failures++;
+                }
+                check_forward_iq("oversize small reply", sender, "small-2",
+                                 "admin@example.test/t", "admin@example.test/s",
+                                 "pong");
+            }
+        }
+    }
+    mdg_tc_stanza_free(s);
+    mdg_tc_destroy(sender);
+    mdg_tc_destroy(target);
+    if (loop) {
+        xp_io_destroy(loop);
+    }
+    stop_server(&child, "oversize stanza scenario");
+    dump_log_if_failed("oversize stanza drop", before);
+    mdg_test_remove_dir(g_dir);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -978,6 +1145,7 @@ int main(void)
     test_disconnect_cleanup();
     test_graceful_stop();
     test_queue_cap_close();
+    test_oversize_stanza_drop();
     xp_io_global_cleanup();
 
     if (g_failures != 0) {
