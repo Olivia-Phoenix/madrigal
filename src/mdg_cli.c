@@ -184,8 +184,8 @@ static int mdg_validate_jid(const char *raw, const char *configured_domain,
 }
 
 /* Reads one password line: up to '\n' or EOF, with one trailing '\r' stripped
- * after the newline. Returns 0 on success, 1 for an empty password, -1 for a
- * read error, -2 when the line is too long or contains a NUL byte. */
+ * (also at end of input). Returns 0 on success, 1 for an empty password, -1
+ * for a read error, -2 when the line is too long or contains a NUL byte. */
 static int mdg_read_password_line(FILE *in, char *buf, size_t cap,
                                   size_t *len_out)
 {

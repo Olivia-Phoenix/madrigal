@@ -32,12 +32,14 @@ mdg_registry *mdg_registry_create(void);
 void mdg_registry_destroy(mdg_registry *r);
 
 /* Reserves a full JID and returns a newly allocated session in *out_session
- * (inactive until mdg_session_activate). requested_resource NULL or ""
- * generates 8 lowercase alphanumeric characters from rnd, retried up to 8
+ * (inactive until mdg_session_activate). prepared_localpart and
+ * canonical_domain must already be canonical; the registry checks only that
+ * they are non-empty and fit the session buffers. requested_resource NULL or
+ * "" generates 8 lowercase alphanumeric characters from rnd, retried up to 8
  * total attempts if the resulting full JID is in use; a generated resource
  * never supersedes. A non-empty requested resource is prepared with
- * mdg_resource_prepare; invalid/oversize resource or invalid localpart/domain
- * yields MDG_BIND_NOT_ALLOWED. A requested full JID already in the table is
+ * mdg_resource_prepare; an invalid/oversize resource yields
+ * MDG_BIND_NOT_ALLOWED. A requested full JID already in the table is
  * superseded: the old session is removed, the new one reserved, and the old
  * pointer returned in *superseded (never freed here); superseded must be
  * non-NULL in that case. On failure the output pointers are NULL and the

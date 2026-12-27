@@ -218,6 +218,11 @@ int mdg_test_write_file(const char *path, const char *text)
 
 /* ---- child process execution ------------------------------------------- */
 
+#define MDG_TEST_RUN_TIMEOUT_MS 30000
+
+static uint64_t mdg_test_now_ms(void);
+static void mdg_test_sleep_ms(int ms);
+
 static char *mdg_read_stream(FILE *f, size_t *len_out)
 {
     long size;
@@ -249,6 +254,7 @@ static char *mdg_read_stream(FILE *f, size_t *len_out)
 
 #ifndef _WIN32
 static int mdg_test_run_child(const char *const *argv, const char *stdin_text,
+                              int timeout_ms,
                               mdg_test_process_result *result)
 {
     FILE *in = NULL;
@@ -316,15 +322,33 @@ static int mdg_test_run_child(const char *const *argv, const char *stdin_text,
         execv(argv[0], (char *const *)argv);
         _exit(127);
     }
-    for (;;) {
-        pid_t w = waitpid(pid, &status, 0);
-        if (w == pid) {
-            break;
+    {
+        uint64_t deadline = mdg_test_now_ms() + (uint64_t)timeout_ms;
+
+        for (;;) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+
+            if (w == pid) {
+                break;
+            }
+            if (w < 0 && errno == EINTR) {
+                continue;
+            }
+            if (w < 0) {
+                goto done;
+            }
+            if (mdg_test_now_ms() >= deadline) {
+                pid_t r;
+
+                (void)kill(pid, SIGKILL);
+                do {
+                    r = waitpid(pid, &status, 0);
+                } while (r < 0 && errno == EINTR);
+                result->timed_out = 1;
+                goto done;
+            }
+            mdg_test_sleep_ms(10);
         }
-        if (w < 0 && errno == EINTR) {
-            continue;
-        }
-        goto done;
     }
     out_buf = mdg_read_stream(out, &out_len);
     err_buf = mdg_read_stream(err, &err_len);
@@ -457,6 +481,7 @@ static int mdg_build_cmdline(const char *const *argv, char **out)
 }
 
 static int mdg_test_run_child(const char *const *argv, const char *stdin_text,
+                              int timeout_ms,
                               mdg_test_process_result *result)
 {
     FILE *in = NULL;
@@ -530,8 +555,18 @@ static int mdg_test_run_child(const char *const *argv, const char *stdin_text,
         goto done;
     }
     have_pi = 1;
-    if (WaitForSingleObject(pi.hProcess, INFINITE) != WAIT_OBJECT_0) {
-        goto done;
+    {
+        DWORD wr = WaitForSingleObject(pi.hProcess, (DWORD)timeout_ms);
+
+        if (wr == WAIT_TIMEOUT) {
+            (void)TerminateProcess(pi.hProcess, 1);
+            (void)WaitForSingleObject(pi.hProcess, INFINITE);
+            result->timed_out = 1;
+            goto done;
+        }
+        if (wr != WAIT_OBJECT_0) {
+            goto done;
+        }
     }
     if (!GetExitCodeProcess(pi.hProcess, &code)) {
         goto done;
@@ -571,15 +606,24 @@ done:
 }
 #endif
 
-int mdg_test_run(const char *const *argv, const char *stdin_text,
-                 mdg_test_process_result *result)
+int mdg_test_run_timeout(const char *const *argv, const char *stdin_text,
+                         int timeout_ms, mdg_test_process_result *result)
 {
     if (!argv || !argv[0] || !result) {
         return -1;
     }
     memset(result, 0, sizeof *result);
     result->exit_code = -1;
-    return mdg_test_run_child(argv, stdin_text, result);
+    return mdg_test_run_child(argv, stdin_text,
+                              timeout_ms > 0 ? timeout_ms
+                                             : MDG_TEST_RUN_TIMEOUT_MS,
+                              result);
+}
+
+int mdg_test_run(const char *const *argv, const char *stdin_text,
+                 mdg_test_process_result *result)
+{
+    return mdg_test_run_timeout(argv, stdin_text, 0, result);
 }
 
 void mdg_test_process_result_free(mdg_test_process_result *result)

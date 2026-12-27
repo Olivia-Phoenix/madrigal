@@ -19,6 +19,14 @@ set(XMPP_AUTH_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xmpp-auth"
     CACHE PATH "Path to the xmpp-auth source tree")
 set(XMPP_PLATFORM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xmpp-platform"
     CACHE PATH "Path to the xmpp-platform source tree")
+set(XMPP_I18N_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xmpp-i18n"
+    CACHE PATH "Path to the xmpp-i18n source tree")
+set(XMPP_CRYPTO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xmpp-crypto"
+    CACHE PATH "Path to the xmpp-crypto source tree")
+set(XMPP_SQLITE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xmpp-sqlite"
+    CACHE PATH "Path to the xmpp-sqlite source tree")
+set(OP_HASHTABLE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../op_hashtable"
+    CACHE PATH "Path to the op_hashtable source tree")
 set(XM_BUILD_TESTS OFF)
 set(XM_BUILD_FUZZERS OFF)
 set(XA_BUILD_TESTS OFF)

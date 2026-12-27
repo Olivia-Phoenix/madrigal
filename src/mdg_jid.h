@@ -24,9 +24,11 @@ typedef struct {
 } mdg_jid;
 
 /* Parses and canonicalizes text. Returns MDG_JID_TOO_LONG when a prepared
- * part (or the assembled full JID) does not fit its buffer and
- * MDG_JID_MALFORMED for all other failures, including NULL arguments. On
- * failure *out is zeroed. */
+ * part does not fit its buffer (XI_ENOSPC), a resource exceeds 1023 bytes or
+ * its buffer, or the assembled full JID does not fit; MDG_JID_MALFORMED for
+ * all other failures, including inputs rejected by the preparation profiles
+ * (e.g. a 1024-byte localpart) and NULL arguments. On failure *out is
+ * zeroed. */
 mdg_jid_status mdg_jid_parse(const char *text, mdg_jid *out);
 
 /* Canonicalizes a domain to its U-label form via xi_domain_prepare. Returns

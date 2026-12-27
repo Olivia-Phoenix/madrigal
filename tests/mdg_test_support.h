@@ -12,6 +12,7 @@ typedef struct {
     size_t out_len;
     char *err;
     size_t err_len;
+    int timed_out;
 } mdg_test_process_result;
 
 /* Creates a fresh unique temporary directory. Returns 0 on success and stores
@@ -41,6 +42,12 @@ int mdg_test_write_file(const char *path, const char *text);
  * the child could not be started or waited for. */
 int mdg_test_run(const char *const *argv, const char *stdin_text,
                  mdg_test_process_result *result);
+
+/* Like mdg_test_run, but kills the child if it has not exited within
+ * timeout_ms milliseconds. On timeout result->timed_out is 1 and the
+ * function returns -1. timeout_ms <= 0 uses a 30000 ms default. */
+int mdg_test_run_timeout(const char *const *argv, const char *stdin_text,
+                         int timeout_ms, mdg_test_process_result *result);
 
 /* Frees the captured buffers and clears the result. Safe with NULL. */
 void mdg_test_process_result_free(mdg_test_process_result *result);

@@ -1371,6 +1371,32 @@ static void test_drain_timeout(void)
     mdg_test_remove_dir(g_dir);
 }
 
+static void test_run_timeout(void)
+{
+    int before = g_failures;
+    const char *argv_run[] = { MDG_BINARY, "run", "--config", g_cfg, NULL };
+    mdg_test_process_result res;
+    xa_db *db;
+
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    db = open_db();
+    if (db) {
+        db_bootstrap(db, "admin@example.test", "adminpw");
+        mdg_auth_close(db);
+    }
+    if (mdg_test_run_timeout(argv_run, NULL, 600, &res) != -1) {
+        fprintf(stderr, "FAIL run timeout: expected -1\n");
+        g_failures++;
+    } else {
+        CHECK(res.timed_out == 1);
+    }
+    mdg_test_process_result_free(&res);
+    dump_log_if_failed("run timeout", before);
+    mdg_test_remove_dir(g_dir);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -1378,6 +1404,7 @@ int main(void)
         return 2;
     }
     test_startup_refusals();
+    test_run_timeout();
     test_dual_stack_and_auth();
     test_bind_rules();
     test_disconnect_cleanup();
