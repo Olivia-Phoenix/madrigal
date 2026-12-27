@@ -626,6 +626,681 @@ static int collect_directed(mdg_presence *p, const mdg_presence_entry *e,
     return 0;
 }
 
+static const char *attr_id_nonempty(const sp_node *root)
+{
+    const char *id = mdg_sp_attr(root, "id");
+
+    return (id && id[0] != '\0') ? id : NULL;
+}
+
+static int account_exists(mdg_presence *p, const char *bare, int *exists)
+{
+    xa_error err;
+    xa_status st;
+
+    if (!p || !p->auth_db || !bare || !exists) {
+        return -1;
+    }
+    *exists = 0;
+    xa_error_clear(&err);
+    st = xa_account_exists(p->auth_db, bare, exists, &err);
+    if (st != XA_OK) {
+        *exists = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static void sp_node_remove_attr(sp_node *node, const char *local)
+{
+    size_t i;
+    sp_attr *attrs;
+
+    if (!node || !local || node->attr_count == 0 || !node->attrs) {
+        return;
+    }
+    attrs = (sp_attr *)node->attrs;
+    for (i = 0; i < node->attr_count; i++) {
+        const char *ns = attrs[i].ns ? attrs[i].ns : "";
+
+        if (ns[0] == '\0' && attrs[i].local &&
+            strcmp(attrs[i].local, local) == 0) {
+            free((void *)attrs[i].name);
+            free((void *)attrs[i].ns);
+            free((void *)attrs[i].local);
+            free((void *)attrs[i].value);
+            if (i + 1 < node->attr_count) {
+                memmove(&attrs[i], &attrs[i + 1],
+                        (node->attr_count - i - 1) * sizeof *attrs);
+            }
+            memset(&attrs[node->attr_count - 1], 0, sizeof *attrs);
+            node->attr_count--;
+            return;
+        }
+    }
+}
+
+static int directed_add(mdg_presence_entry *e, const char *target)
+{
+    size_t i;
+    size_t len;
+    char *copy;
+    char **grown;
+
+    for (i = 0; i < e->directed_count; i++) {
+        if (strcmp(e->directed[i], target) == 0) {
+            return 0;
+        }
+    }
+    if (e->directed_count >= MDG_PRESENCE_DIRECTED_MAX) {
+        mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
+                "directed list full; not recording %s", target);
+        return 0;
+    }
+    len = strlen(target) + 1;
+    copy = malloc(len);
+    if (!copy) {
+        return -1;
+    }
+    memcpy(copy, target, len);
+    grown = realloc(e->directed,
+                    (e->directed_count + 1) * sizeof *grown);
+    if (!grown) {
+        free(copy);
+        return -1;
+    }
+    e->directed = grown;
+    e->directed[e->directed_count++] = copy;
+    return 0;
+}
+
+static void directed_remove(mdg_presence_entry *e, const char *target)
+{
+    size_t i;
+
+    for (i = 0; i < e->directed_count; i++) {
+        if (strcmp(e->directed[i], target) == 0) {
+            free(e->directed[i]);
+            if (i + 1 < e->directed_count) {
+                memmove(&e->directed[i], &e->directed[i + 1],
+                        (e->directed_count - i - 1) * sizeof e->directed[0]);
+            }
+            e->directed_count--;
+            if (e->directed_count == 0) {
+                free(e->directed);
+                e->directed = NULL;
+            }
+            return;
+        }
+    }
+}
+
+static int handle_directed(mdg_presence *p, const mdg_session *sender,
+                           const sp_node *root, const char *raw_to,
+                           int unavailable, mdg_out *out)
+{
+    mdg_jid j;
+    int exists = 0;
+    int own;
+    int delivered = 0;
+    recipient_list rl;
+    size_t i;
+    int rc = 0;
+
+    if (mdg_jid_parse(raw_to, &j) != MDG_JID_OK) {
+        return emit_presence_error(sender, root, "modify", "jid-malformed",
+                                   sender->bare, out);
+    }
+    if (!p->local_domain || !mdg_domain_equal(j.domain, p->local_domain)) {
+        return emit_presence_error(sender, root, "cancel",
+                                   "remote-server-not-found", raw_to, out);
+    }
+    if (!j.has_localpart) {
+        mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
+                "dropping directed presence to domain-only '%s'", raw_to);
+        return 0;
+    }
+    own = strcmp(j.bare, sender->bare) == 0;
+    if (!own) {
+        if (account_exists(p, j.bare, &exists) != 0) {
+            return emit_store_failure(sender, root, error_from(root, sender),
+                                      "account exists", out);
+        }
+        if (!exists) {
+            mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
+                    "dropping directed presence to unknown account %s", j.bare);
+            return 0;
+        }
+    }
+
+    memset(&rl, 0, sizeof rl);
+    if (j.has_resource) {
+        mdg_session *s = mdg_registry_find_active(p->registry, j.full);
+
+        if (s && session_is_available(p, s) &&
+            recipient_list_add(&rl, s, j.full) != 0) {
+            recipient_list_free(&rl);
+            return -1;
+        }
+    } else {
+        if (collect_bare_available(p, j.bare, j.bare, NULL, &rl) != 0) {
+            recipient_list_free(&rl);
+            return -1;
+        }
+    }
+    for (i = 0; i < rl.count; i++) {
+        if (append_copy(out, rl.items[i].session, root, sender->full,
+                        rl.items[i].to) != 0) {
+            rc = -1;
+            goto done;
+        }
+        delivered = 1;
+    }
+
+    if (!unavailable) {
+        if (delivered && !own) {
+            const char *target = j.has_resource ? j.full : j.bare;
+            mdg_presence_entry *e = entry_get_or_create(p, sender);
+
+            if (!e || directed_add(e, target) != 0) {
+                rc = -1;
+                goto done;
+            }
+        }
+    } else {
+        mdg_presence_entry *e = entry_lookup(p, sender);
+
+        if (e) {
+            directed_remove(e, j.has_resource ? j.full : j.bare);
+        }
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
+            "directed %s from %s to %s (%lu recipient(s))",
+            unavailable ? "unavailable" : "available", sender->full, raw_to,
+            (unsigned long)rl.count);
+
+done:
+    recipient_list_free(&rl);
+    return rc;
+}
+
+/* Appends a copy of each available visited session's stored presence to all
+ * probe reply targets. */
+typedef struct {
+    mdg_presence *p;
+    mdg_out *out;
+    const recipient_list *targets;
+    int sent;
+    int status;
+} probe_bare_ctx;
+
+static int probe_bare_visit_cb(void *ud, mdg_session *s)
+{
+    probe_bare_ctx *ctx = ud;
+    mdg_presence_entry *e;
+    size_t i;
+
+    if (ctx->status) {
+        return 1;
+    }
+    e = entry_lookup(ctx->p, s);
+    if (!e || !e->available || !e->last_presence) {
+        return 0;
+    }
+    for (i = 0; i < ctx->targets->count; i++) {
+        const recipient_list *rl = ctx->targets;
+
+        if (append_copy(ctx->out, rl->items[i].session, e->last_presence,
+                        s->full, rl->items[i].to) != 0) {
+            ctx->status = -1;
+            return 1;
+        }
+    }
+    ctx->sent++;
+    return 0;
+}
+
+static int send_simple_to_targets(mdg_out *out, const recipient_list *rl,
+                                  const char *type, const char *id,
+                                  const char *from, const char *to)
+{
+    size_t i;
+
+    for (i = 0; i < rl->count; i++) {
+        if (append_simple(out, rl->items[i].session, type, id, from, to) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int full_directed_authorized(mdg_presence *p,
+                                    const mdg_session *sender,
+                                    const char *full)
+{
+    mdg_session *s = mdg_registry_find_active(p->registry, full);
+    mdg_presence_entry *e;
+    size_t i;
+
+    if (!s) {
+        return 0;
+    }
+    e = entry_lookup(p, s);
+    if (!e || !e->available) {
+        return 0;
+    }
+    for (i = 0; i < e->directed_count; i++) {
+        if (strcmp(e->directed[i], sender->bare) == 0 ||
+            strcmp(e->directed[i], sender->full) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---- local roster push builder (until mdg_roster exports its push API) --- */
+
+static char *push_dup(const char *s)
+{
+    size_t n;
+    char *d;
+
+    if (!s) {
+        return NULL;
+    }
+    n = strlen(s) + 1;
+    d = malloc(n);
+    if (d) {
+        memcpy(d, s, n);
+    }
+    return d;
+}
+
+static const char *roster_subscription_text(xmp_roster_subscription s)
+{
+    switch (s) {
+    case XMP_ROSTER_NONE:
+        return "none";
+    case XMP_ROSTER_TO:
+        return "to";
+    case XMP_ROSTER_FROM:
+        return "from";
+    case XMP_ROSTER_BOTH:
+        return "both";
+    }
+    return "none";
+}
+
+static int push_set_attr(sg_node *n, size_t *idx, const char *local,
+                         const char *value)
+{
+    sg_attr *a = (sg_attr *)&n->attrs[*idx];
+
+    a->ns = push_dup("");
+    a->local = push_dup(local);
+    a->value = push_dup(value);
+    if (!a->ns || !a->local || !a->value) {
+        return -1;
+    }
+    (*idx)++;
+    return 0;
+}
+
+static sg_node *build_prober_push(const char *id, const char *from,
+                                  const char *to, const xmp_roster_item *item)
+{
+    sg_node *iq = calloc(1, sizeof *iq);
+    sg_node *query;
+    sg_node *inode;
+    size_t attr_count;
+    size_t idx = 0;
+    size_t gi;
+    int has_name = item->name && item->name[0] != '\0';
+
+    if (!iq) {
+        return NULL;
+    }
+    iq->ns = push_dup("jabber:client");
+    iq->local = push_dup("iq");
+    iq->attrs = calloc(4, sizeof(sg_attr));
+    iq->children = calloc(1, sizeof(sg_node));
+    if (!iq->ns || !iq->local || !iq->attrs || !iq->children) {
+        goto fail;
+    }
+    iq->attr_count = 4;
+    iq->child_count = 1;
+    if (push_set_attr(iq, &idx, "type", "set") != 0 ||
+        push_set_attr(iq, &idx, "id", id) != 0 ||
+        push_set_attr(iq, &idx, "from", from) != 0 ||
+        push_set_attr(iq, &idx, "to", to) != 0) {
+        goto fail;
+    }
+
+    query = &((sg_node *)iq->children)[0];
+    query->ns = push_dup(MDG_ROSTER_NS);
+    query->local = push_dup("query");
+    query->children = calloc(1, sizeof(sg_node));
+    if (!query->ns || !query->local || !query->children) {
+        goto fail;
+    }
+    query->child_count = 1;
+
+    inode = &((sg_node *)query->children)[0];
+    inode->ns = push_dup(MDG_ROSTER_NS);
+    inode->local = push_dup("item");
+    attr_count = 2 + (has_name ? 1u : 0u) +
+                 (item->ask_subscribe ? 1u : 0u);
+    inode->attrs = calloc(attr_count, sizeof(sg_attr));
+    if (!inode->ns || !inode->local || !inode->attrs) {
+        goto fail;
+    }
+    inode->attr_count = attr_count;
+    idx = 0;
+    if (push_set_attr(inode, &idx, "jid", item->jid) != 0) {
+        goto fail;
+    }
+    if (has_name && push_set_attr(inode, &idx, "name", item->name) != 0) {
+        goto fail;
+    }
+    if (push_set_attr(inode, &idx, "subscription",
+                      roster_subscription_text(item->subscription)) != 0) {
+        goto fail;
+    }
+    if (item->ask_subscribe &&
+        push_set_attr(inode, &idx, "ask", "subscribe") != 0) {
+        goto fail;
+    }
+    if (item->group_count > 0) {
+        if (!item->groups) {
+            goto fail;
+        }
+        inode->children = calloc(item->group_count, sizeof(sg_node));
+        if (!inode->children) {
+            goto fail;
+        }
+        inode->child_count = item->group_count;
+        for (gi = 0; gi < item->group_count; gi++) {
+            sg_node *g = &((sg_node *)inode->children)[gi];
+
+            if (!item->groups[gi]) {
+                goto fail;
+            }
+            g->ns = push_dup(MDG_ROSTER_NS);
+            g->local = push_dup("group");
+            g->text = push_dup(item->groups[gi]);
+            if (!g->ns || !g->local || !g->text) {
+                goto fail;
+            }
+        }
+    }
+    return iq;
+
+fail:
+    mdg_sg_free(iq);
+    return NULL;
+}
+
+typedef struct {
+    mdg_presence *p;
+    const mdg_session *owner;
+    const xmp_roster_item *item;
+    mdg_out *out;
+    int failed;
+} prober_push_ctx;
+
+static int prober_push_cb(void *ud, mdg_session *s)
+{
+    prober_push_ctx *ctx = ud;
+    char id[48];
+    sg_node *push;
+    int n;
+
+    if (ctx->failed) {
+        return 1;
+    }
+    n = snprintf(id, sizeof id, "mdg-roster-push-%llu",
+                 ctx->p->roster->push_id++);
+    if (n < 0 || (size_t)n >= sizeof id) {
+        ctx->failed = 1;
+        return 1;
+    }
+    push = build_prober_push(id, ctx->owner->bare, s->full, ctx->item);
+    if (!push) {
+        ctx->failed = 1;
+        return 1;
+    }
+    if (mdg_out_add(ctx->out, s->conn, push) != 0) {
+        mdg_sg_free(push);
+        ctx->failed = 1;
+        return 1;
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT, "pushing roster to %s",
+            s->full);
+    return 0;
+}
+
+static int handle_probe(mdg_presence *p, const mdg_session *sender,
+                        const sp_node *root, const char *raw_to, mdg_out *out)
+{
+    const char *probe_id = attr_id_nonempty(root);
+    mdg_jid j;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_roster_item item;
+    bool found = false;
+    int authorized = 0;
+    int own;
+    int exists = 0;
+    int rc = 0;
+
+    if (!raw_to) {
+        return emit_presence_error(sender, root, "modify", "bad-request",
+                                   sender->bare, out);
+    }
+    if (mdg_jid_parse(raw_to, &j) != MDG_JID_OK) {
+        return emit_presence_error(sender, root, "modify", "jid-malformed",
+                                   sender->bare, out);
+    }
+    if (!p->local_domain || !mdg_domain_equal(j.domain, p->local_domain)) {
+        return emit_presence_error(sender, root, "cancel",
+                                   "remote-server-not-found", raw_to, out);
+    }
+    if (!j.has_localpart) {
+        mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
+                "dropping probe to domain-only '%s'", raw_to);
+        return 0;
+    }
+    own = strcmp(j.bare, sender->bare) == 0;
+    if (!own) {
+        if (account_exists(p, j.bare, &exists) != 0) {
+            return emit_store_failure(sender, root, error_from(root, sender),
+                                      "account exists", out);
+        }
+        if (!exists) {
+            mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
+                    "dropping probe to unknown account %s", j.bare);
+            return 0;
+        }
+    }
+    if (!p->store) {
+        return emit_store_failure(sender, root, error_from(root, sender),
+                                  "missing store", out);
+    }
+
+    memset(&item, 0, sizeof item);
+    xmp_error_clear(&err);
+    if (xmp_write_begin(p->store, &tx, &err) != XMP_OK || !tx) {
+        if (tx) {
+            xmp_rollback(tx);
+        }
+        return emit_store_failure(sender, root, error_from(root, sender),
+                                  "probe write begin", out);
+    }
+    if (xmp_roster_get(tx, j.bare, sender->bare, &item, &found, &err) !=
+        XMP_OK) {
+        xmp_roster_item_free(&item);
+        xmp_rollback(tx);
+        return emit_store_failure(sender, root, error_from(root, sender),
+                                  "probe roster get", out);
+    }
+    authorized = found && sub_has_from(item.subscription);
+    if (!authorized && j.has_resource &&
+        full_directed_authorized(p, sender, j.full)) {
+        authorized = 1;
+    }
+    if (authorized) {
+        recipient_list rl;
+
+        xmp_rollback(tx);
+        tx = NULL;
+        xmp_roster_item_free(&item);
+        memset(&rl, 0, sizeof rl);
+        if (collect_bare_available(p, sender->bare, sender->bare, NULL,
+                                   &rl) != 0) {
+            recipient_list_free(&rl);
+            return -1;
+        }
+        if (!j.has_resource) {
+            probe_bare_ctx ctx;
+
+            ctx.p = p;
+            ctx.out = out;
+            ctx.targets = &rl;
+            ctx.sent = 0;
+            ctx.status = 0;
+            if (p->registry) {
+                (void)mdg_registry_visit_bare(p->registry, j.bare,
+                                              probe_bare_visit_cb, &ctx);
+            }
+            if (ctx.status) {
+                rc = -1;
+            } else if (ctx.sent == 0 &&
+                       send_simple_to_targets(out, &rl, "unavailable",
+                                              probe_id, j.bare,
+                                              sender->bare) != 0) {
+                rc = -1;
+            }
+        } else {
+            mdg_session *x = mdg_registry_find_active(p->registry, j.full);
+
+            if (x && session_is_available(p, x)) {
+                if (send_simple_to_targets(out, &rl, NULL, probe_id, j.full,
+                                           sender->bare) != 0) {
+                    rc = -1;
+                }
+            } else if (send_simple_to_targets(out, &rl, "unavailable",
+                                              probe_id, j.bare,
+                                              sender->bare) != 0) {
+                rc = -1;
+            }
+        }
+        recipient_list_free(&rl);
+        mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
+                "probe reply for %s to %s", sender->full, j.bare);
+        return rc;
+    }
+
+    /* Denied probe: apply inbound unsubscribed to the prober's item. */
+    {
+        mdg_sub_bits bits;
+        mdg_sub_in_result in;
+        xmp_roster_subscription new_sub;
+        bool new_ask;
+        recipient_list rl;
+        prober_push_ctx pctx;
+
+        xmp_roster_item_free(&item);
+        memset(&item, 0, sizeof item);
+        found = false;
+        if (xmp_roster_get(tx, sender->bare, j.bare, &item, &found, &err) !=
+            XMP_OK) {
+            xmp_roster_item_free(&item);
+            xmp_rollback(tx);
+            return emit_store_failure(sender, root, error_from(root, sender),
+                                      "prober roster get", out);
+        }
+        memset(&bits, 0, sizeof bits);
+        if (found) {
+            bits.to = sub_has_to(item.subscription) ? 1 : 0;
+            bits.from = sub_has_from(item.subscription) ? 1 : 0;
+            bits.ask = item.ask_subscribe ? 1 : 0;
+        }
+        in = mdg_sub_inbound(MDG_SUB_UNSUBSCRIBED, bits);
+        if (!in.deliver) {
+            xmp_roster_item_free(&item);
+            xmp_rollback(tx);
+            mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
+                    "probe from %s to %s denied with no state change",
+                    sender->full, j.bare);
+            return 0;
+        }
+        new_sub = in.state.from ? XMP_ROSTER_FROM : XMP_ROSTER_NONE;
+        new_ask = in.state.ask ? true : false;
+        if (xmp_roster_set_state(tx, sender->bare, j.bare, new_sub, new_ask,
+                                 &err) != XMP_OK) {
+            xmp_roster_item_free(&item);
+            xmp_rollback(tx);
+            return emit_store_failure(sender, root, error_from(root, sender),
+                                      "probe roster set state", out);
+        }
+        xmp_roster_item_free(&item);
+        memset(&item, 0, sizeof item);
+        found = false;
+        if (xmp_roster_get(tx, sender->bare, j.bare, &item, &found, &err) !=
+                XMP_OK ||
+            !found) {
+            xmp_roster_item_free(&item);
+            xmp_rollback(tx);
+            return emit_store_failure(sender, root, error_from(root, sender),
+                                      "probe final roster get", out);
+        }
+        if (!p->roster) {
+            xmp_roster_item_free(&item);
+            xmp_rollback(tx);
+            return emit_store_failure(sender, root, error_from(root, sender),
+                                      "missing roster", out);
+        }
+        if (xmp_commit(tx, &err) != XMP_OK) {
+            xmp_roster_item_free(&item);
+            return emit_store_failure(sender, root, error_from(root, sender),
+                                      "probe commit", out);
+        }
+        tx = NULL;
+
+        memset(&rl, 0, sizeof rl);
+        if (collect_bare_available(p, sender->bare, sender->bare, NULL,
+                                   &rl) != 0) {
+            recipient_list_free(&rl);
+            xmp_roster_item_free(&item);
+            return -1;
+        }
+        if (send_simple_to_targets(out, &rl, "unsubscribed", probe_id, j.bare,
+                                   sender->bare) != 0) {
+            rc = -1;
+        }
+        recipient_list_free(&rl);
+        if (rc == 0) {
+            pctx.p = p;
+            pctx.owner = sender;
+            pctx.item = &item;
+            pctx.out = out;
+            pctx.failed = 0;
+            if (p->registry) {
+                (void)mdg_registry_visit_bare(p->registry, sender->bare,
+                                              prober_push_cb, &pctx);
+            }
+            if (pctx.failed) {
+                rc = -1;
+            }
+        }
+        xmp_roster_item_free(&item);
+        mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
+                "probe from %s to %s denied; prober item updated",
+                sender->full, j.bare);
+        return rc;
+    }
+}
+
 static int handle_available_broadcast(mdg_presence *p,
                                       const mdg_session *sender,
                                       const sp_node *root, mdg_out *out)
@@ -685,6 +1360,7 @@ static int handle_available_broadcast(mdg_presence *p,
         return emit_presence_error(sender, root, "wait",
                                    "internal-server-error", sender->bare, out);
     }
+    sp_node_remove_attr(new_last, "to");
     entry = entry_get_or_create(p, sender);
     if (!entry) {
         mdg_sp_free(new_last);
@@ -827,26 +1503,33 @@ static int handle_unavailable_broadcast(mdg_presence *p,
     was_available = entry && entry->available;
     had_directed = entry && entry->directed_count > 0;
 
-    if (!p->store) {
-        return emit_store_failure(sender, root, sender->bare,
-                                  "missing store", out);
+    if (!was_available && !had_directed) {
+        mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
+                "unavailable from %s ignored (not available)", sender->full);
+        return 0;
     }
-    xmp_error_clear(&err);
-    if (xmp_read_begin(p->store, &tx, &err) != XMP_OK || !tx) {
-        if (tx) {
-            xmp_rollback(tx);
+    if (was_available) {
+        if (!p->store) {
+            return emit_store_failure(sender, root, sender->bare,
+                                      "missing store", out);
         }
-        return emit_store_failure(sender, root, sender->bare,
-                                  "read begin", out);
-    }
-    if (xmp_roster_list(tx, sender->bare, &items, &err) != XMP_OK) {
-        xmp_roster_items_free(&items);
+        xmp_error_clear(&err);
+        if (xmp_read_begin(p->store, &tx, &err) != XMP_OK || !tx) {
+            if (tx) {
+                xmp_rollback(tx);
+            }
+            return emit_store_failure(sender, root, sender->bare,
+                                      "read begin", out);
+        }
+        if (xmp_roster_list(tx, sender->bare, &items, &err) != XMP_OK) {
+            xmp_roster_items_free(&items);
+            xmp_rollback(tx);
+            return emit_store_failure(sender, root, sender->bare,
+                                      "roster list", out);
+        }
         xmp_rollback(tx);
-        return emit_store_failure(sender, root, sender->bare,
-                                  "roster list", out);
+        tx = NULL;
     }
-    xmp_rollback(tx);
-    tx = NULL;
 
     if (was_available) {
         if (collect_bare_available(p, sender->bare, NULL, NULL, &rl) != 0) {
@@ -957,23 +1640,21 @@ int mdg_presence_handle(mdg_presence *p, const mdg_session *sender,
 
     if (!type) {
         if (raw_to) {
-            mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
-                    "directed presence not handled yet from %s", sender->full);
-            return 0;
+            return handle_directed(p, sender, root, raw_to, 0, out);
         }
         return handle_available_broadcast(p, sender, root, out);
     }
     if (strcmp(type, "unavailable") == 0) {
         if (raw_to) {
-            mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
-                    "directed unavailable not handled yet from %s",
-                    sender->full);
-            return 0;
+            return handle_directed(p, sender, root, raw_to, 1, out);
         }
         return handle_unavailable_broadcast(p, sender, root, out);
     }
+    if (strcmp(type, "probe") == 0) {
+        return handle_probe(p, sender, root, raw_to, out);
+    }
 
-    /* subscribe/subscribed/unsubscribe/unsubscribed/probe are later tasks. */
+    /* subscribe/subscribed/unsubscribe/unsubscribed are later tasks. */
     mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
             "presence type '%s' not handled yet from %s", type, sender->full);
     return 0;
