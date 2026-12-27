@@ -258,11 +258,12 @@ madrigald --config madrigal.conf
   = the sender's bare JID, `to` = the sender's full JID, and echo `id` and the
   original payload. A non-roster payload (or empty IQ) in the same addressing
   keeps the legacy `<service-unavailable/>` error with `from` = the raw `to`
-  when present else the sender's bare JID. Store writes commit before any
-  stanza is emitted; on success the result IQ is sent first, then one roster
-  push (`<iq type='set' id='mdg-roster-push-<n>'>`, `n` starting at 1 per
-  server instance) to every **active** resource of the owner, including the
-  requester, carrying the full stored item or a `subscription='remove'` item.
+  when present and non-empty else the sender's bare JID. Store writes commit
+  before any stanza is emitted; on success the result IQ is sent first, then
+  one roster push (`<iq type='set' id='mdg-roster-push-<n>'>`, `n` starting
+  at 1 per server instance) to every **active** resource of the owner,
+  including the requester, carrying the full stored item or a
+  `subscription='remove'` item.
   Reserved sessions that have not reached bind readiness get no push. Removing
   an item delegates to the presence module and performs the subscription side
   effects described below. Policy enforcement (`msg.roster`,
@@ -275,7 +276,8 @@ madrigald --config madrigal.conf
   `auth`/`not-authorized` when different). Presence errors go to the sender's
   full JID, echo `id` when present and never echo the payload; `from` is the
   sender's bare JID except for remote-target, missing-account `subscribe`,
-  budget and store-failure errors, which use the raw `to` when present.
+  budget and store-failure errors, which use the raw `to` when present and
+  non-empty.
   Malformed `to` → `jid-malformed`, remote `to` →
   `cancel`/`remote-server-not-found`, a local domain-only `to` is dropped
   silently, and a local `to` whose bare JID is not an active account (absent
@@ -316,12 +318,12 @@ madrigald --config madrigal.conf
     delivers and removes an equal directed entry.
   - **Probes** (`type='probe'`, `to` required, else `bad-request`): a bare
     local target whose roster item for the prober has `subscription` `from`
-    or `both` returns each available resource's stored presence (or one
-    generated unavailable from the bare target when it has no available
-    resource); a full-JID target authorized by subscription or by directed
-    presence returns bare available presence (no children) when the matching
-    resource is active and available, else one generated unavailable from the
-    bare target. An unauthorized probe runs the inbound
+    or `both` returns each available resource's in-memory last available
+    presence (or one generated unavailable from the bare target when it has
+    no available resource); a full-JID target authorized by subscription or
+    by directed presence returns bare available presence (no children) when
+    the matching resource is active and available, else one generated
+    unavailable from the bare target. An unauthorized probe runs the inbound
     `unsubscribed` transition on the prober's item and, if visible state
     changes, delivers `<presence type='unsubscribed'/>` then pushes the updated
     item. Replies go to the prober's available resources with `to` = prober
