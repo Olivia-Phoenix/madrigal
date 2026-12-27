@@ -466,19 +466,6 @@ static void send_message(mdg_tc *tc, const char *label, const char *to)
     }
 }
 
-static void send_presence(mdg_tc *tc, const char *label)
-{
-    sg_node pres;
-
-    memset(&pres, 0, sizeof pres);
-    pres.ns = "jabber:client";
-    pres.local = "presence";
-    if (mdg_tc_send_stanza(tc, &pres) != 0) {
-        fprintf(stderr, "FAIL [%s]: send failed\n", label);
-        g_failures++;
-    }
-}
-
 static void check_attr(const char *label, const sp_node *n, const char *attr,
                        const char *want)
 {
@@ -938,11 +925,10 @@ static void test_errors(void)
                 healthy_exchange(a, b, "after address errors", "h8", "8",
                                  "9");
 
-                /* 11. message/presence are dropped silently. */
+                /* 11. message is dropped silently (presence is covered by
+                 * presence_it). */
                 send_message(a, "drop message", "admin@example.test");
-                send_presence(a, "drop presence");
                 expect_no_stanza(b, "drop target", 250);
-                expect_no_stanza(a, "drop sender", 250);
                 CHECK(mdg_tc_is_ready(a));
                 CHECK(!mdg_tc_had_error(a));
                 healthy_exchange(a, b, "after drop", "h11", "10", "11");

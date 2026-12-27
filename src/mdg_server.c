@@ -13,6 +13,7 @@
 #include "mdg_auth.h"
 #include "mdg_jid.h"
 #include "mdg_log.h"
+#include "mdg_presence.h"
 #include "mdg_registry.h"
 #include "mdg_roster.h"
 #include "mdg_router.h"
@@ -88,6 +89,7 @@ struct mdg_server {
     mdg_registry *registry;
     mdg_router router;
     mdg_roster roster;
+    mdg_presence presence;
     xm_tls *tls;
     xm_rng *rng;
     xp_io *loop;
@@ -187,6 +189,7 @@ static void mdg_server_on_completion(void *user,
                                      const xp_io_completion *completion);
 static void mdg_conn_drive(mdg_conn *c, unsigned ready);
 static void mdg_conn_free(mdg_conn *c);
+static void mdg_conn_deliver(mdg_conn *target, const sg_node *stanza);
 
 /* ---- connection timers and buffers ------------------------------------ */
 
@@ -364,6 +367,21 @@ static void mdg_conn_try_recv(mdg_conn *c)
 static void mdg_conn_release_session(mdg_conn *c)
 {
     if (c->session) {
+        mdg_out out;
+        size_t i;
+
+        memset(&out, 0, sizeof out);
+        if (mdg_presence_session_end(&c->srv->presence, c->session, &out) !=
+            0) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "presence handling failed");
+        } else {
+            for (i = 0; i < out.count; i++) {
+                mdg_conn_deliver((mdg_conn *)out.items[i].conn,
+                                 out.items[i].stanza);
+            }
+        }
+        mdg_out_free(&out);
         mdg_registry_release(c->srv->registry, c->session);
         mdg_session_free(c->session);
         c->session = NULL;
@@ -751,6 +769,26 @@ static void mdg_conn_event(void *user, const xm_event *ev)
         if (!c->session || !c->session->active) {
             mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
                     "stanza before bind; dropped");
+            break;
+        }
+        if (ev->root && ev->root->ns &&
+            strcmp(ev->root->ns, "jabber:client") == 0 && ev->root->local &&
+            strcmp(ev->root->local, "presence") == 0) {
+            mdg_out out;
+            size_t i;
+
+            memset(&out, 0, sizeof out);
+            if (mdg_presence_handle(&srv->presence, c->session, ev->root,
+                                    &out) != 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "presence handling failed");
+            } else {
+                for (i = 0; i < out.count; i++) {
+                    mdg_conn_deliver((mdg_conn *)out.items[i].conn,
+                                     out.items[i].stanza);
+                }
+            }
+            mdg_out_free(&out);
             break;
         }
         if (mdg_router_handle(&srv->router, c->session, ev->root, &res) != 0) {
@@ -1198,6 +1236,9 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
     }
     mdg_router_init(&srv->router, srv->registry, srv->cfg.domain);
     mdg_roster_init(&srv->roster, store, srv->registry, srv->cfg.domain);
+    mdg_presence_init(&srv->presence, store, db, srv->registry, &srv->roster,
+                      srv->cfg.domain);
+    mdg_roster_set_presence(&srv->roster, &srv->presence);
 
     if (mdg_read_pem_file(cfg->ca, "ca", &ca, &ca_len, err, err_cap) != 0 ||
         mdg_read_pem_file(cfg->cert, "cert", &cert, &cert_len, err,
@@ -1355,6 +1396,7 @@ void mdg_server_destroy(mdg_server *srv)
     while (srv->conns != NULL) {
         mdg_conn_free(srv->conns);
     }
+    mdg_presence_destroy(&srv->presence);
     if (srv->registry) {
         mdg_registry_destroy(srv->registry);
         srv->registry = NULL;
