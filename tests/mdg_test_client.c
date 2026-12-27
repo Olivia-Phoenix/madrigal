@@ -56,8 +56,6 @@ struct mdg_tc {
     xm_stream_condition condition;
     xm_sasl_condition last_sasl;
     xm_sasl_mech mech;
-    xm_sasl_mech pin_mech;
-    int pin_mech_valid;
     char jid[MDG_TC_JID_MAX];
     char error_text[256];
 
@@ -422,33 +420,6 @@ static xm_io_status tc_transport_read(void *ctx, unsigned char *buf,
     return XM_IO_AGAIN;
 }
 
-/* XM_EV_READY does not carry the negotiated mechanism (xm_event.mech is only
- * defined for AUTH_FAILED and ERROR), so for a pinned successful login the
- * test client reports the mechanism it pinned. */
-static int tc_mech_from_name(const char *name, xm_sasl_mech *out)
-{
-    static const struct {
-        const char *name;
-        xm_sasl_mech mech;
-    } map[] = {
-        {"SCRAM-SHA-256-PLUS", XM_SASL_SCRAM_SHA_256_PLUS},
-        {"SCRAM-SHA-256", XM_SASL_SCRAM_SHA_256},
-        {"SCRAM-SHA-1-PLUS", XM_SASL_SCRAM_SHA_1_PLUS},
-        {"SCRAM-SHA-1", XM_SASL_SCRAM_SHA_1},
-        {"EXTERNAL", XM_SASL_EXTERNAL},
-        {"PLAIN", XM_SASL_PLAIN}
-    };
-    size_t i;
-
-    for (i = 0; i < sizeof map / sizeof map[0]; i++) {
-        if (strcmp(name, map[i].name) == 0) {
-            *out = map[i].mech;
-            return 0;
-        }
-    }
-    return -1;
-}
-
 static xm_io_status tc_transport_write(void *ctx, const unsigned char *buf,
                                        size_t len, size_t *n)
 {
@@ -487,11 +458,7 @@ static void tc_event(void *user, const xm_event *ev)
     switch (ev->kind) {
     case XM_EV_READY:
         tc->ready = 1;
-        if (tc->pin_mech_valid) {
-            tc->mech = tc->pin_mech;
-        } else {
-            tc->mech = ev->mech;
-        }
+        tc->mech = ev->mech;
         if (ev->jid) {
             snprintf(tc->jid, sizeof tc->jid, "%s", ev->jid);
         } else {
@@ -983,9 +950,6 @@ void mdg_tc_set_mechanism(mdg_tc *tc, const char *mechanism)
     } else {
         tc->mechanism[0] = '\0';
     }
-    tc->pin_mech_valid =
-        tc->mechanism[0] != '\0' &&
-        tc_mech_from_name(tc->mechanism, &tc->pin_mech) == 0;
 }
 
 int mdg_tc_is_closed(const mdg_tc *tc)

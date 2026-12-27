@@ -506,7 +506,8 @@ static void test_dual_stack_and_auth(void)
                                        "pinned sha1") == 0 &&
                 expect_ready(sha1, "pinned sha1", 5000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(sha1), "admin@example.test/s1") == 0);
-                CHECK(mdg_tc_mech(sha1) == XM_SASL_SCRAM_SHA_1);
+                CHECK(log_contains_needle(
+                    "SASL mechanism SCRAM-SHA-1 accepted for admin"));
             }
             sha1plus = new_client(loop);
             if (sha1plus) {
@@ -518,7 +519,8 @@ static void test_dual_stack_and_auth(void)
                 expect_ready(sha1plus, "pinned sha1-plus", 5000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(sha1plus), "admin@example.test/s2") ==
                       0);
-                CHECK(mdg_tc_mech(sha1plus) == XM_SASL_SCRAM_SHA_1_PLUS);
+                CHECK(log_contains_needle(
+                    "SASL mechanism SCRAM-SHA-1-PLUS accepted for admin"));
             }
             sha1bad = new_client(loop);
             if (sha1bad) {

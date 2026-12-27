@@ -552,6 +552,26 @@ static xm_io_status mdg_conn_transport_write(void *ctx,
 
 /* ---- auth and bind callbacks ------------------------------------------ */
 
+static const char *mdg_mech_name(xm_sasl_mech mech)
+{
+    switch (mech) {
+    case XM_SASL_SCRAM_SHA_256_PLUS:
+        return "SCRAM-SHA-256-PLUS";
+    case XM_SASL_SCRAM_SHA_256:
+        return "SCRAM-SHA-256";
+    case XM_SASL_SCRAM_SHA_1_PLUS:
+        return "SCRAM-SHA-1-PLUS";
+    case XM_SASL_SCRAM_SHA_1:
+        return "SCRAM-SHA-1";
+    case XM_SASL_EXTERNAL:
+        return "EXTERNAL";
+    case XM_SASL_PLAIN:
+        return "PLAIN";
+    default:
+        return "unknown";
+    }
+}
+
 static int mdg_conn_secret(void *ctx, const char *authcid, xm_sasl_mech mech,
                            xm_secret *out)
 {
@@ -582,6 +602,8 @@ static int mdg_conn_secret(void *ctx, const char *authcid, xm_sasl_mech mech,
                                &c->scram) != 0) {
         return 1;
     }
+    mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+            "SASL mechanism %s accepted for %s", mdg_mech_name(mech), authcid);
     out->kind = XM_SECRET_SCRAM;
     out->salt = c->scram.salt;
     out->salt_len = c->scram.salt_len;
