@@ -338,7 +338,7 @@ static int fail_with_error(mdg_out *out, const mdg_session *sender,
 /* ---- roster pushes ----------------------------------------------------- */
 
 static int build_push_for_session(mdg_roster *r, const mdg_session *session,
-                                  const mdg_session *owner,
+                                  const char *owner_bare,
                                   const xmp_roster_item *item,
                                   const char *remove_contact,
                                   mdg_out *out)
@@ -351,7 +351,7 @@ static int build_push_for_session(mdg_roster *r, const mdg_session *session,
     if (n < 0 || (size_t)n >= sizeof id) {
         return -1;
     }
-    push = build_push_iq(id, owner->bare, session->full, item,
+    push = build_push_iq(id, owner_bare, session->full, item,
                          remove_contact);
     if (!push) {
         return -1;
@@ -367,7 +367,7 @@ static int build_push_for_session(mdg_roster *r, const mdg_session *session,
 
 typedef struct {
     mdg_roster *r;
-    const mdg_session *owner;
+    const char *owner_bare;
     const xmp_roster_item *item;
     const char *remove_contact;
     mdg_out *out;
@@ -378,7 +378,7 @@ static int push_visit(void *ctx, mdg_session *session)
 {
     push_visit_ctx *p = ctx;
 
-    if (build_push_for_session(p->r, session, p->owner, p->item,
+    if (build_push_for_session(p->r, session, p->owner_bare, p->item,
                                p->remove_contact, p->out) != 0) {
         p->failed = 1;
         return 1;
@@ -386,7 +386,7 @@ static int push_visit(void *ctx, mdg_session *session)
     return 0;
 }
 
-static int push_to_owner_resources(mdg_roster *r, const mdg_session *owner,
+static int push_to_owner_resources(mdg_roster *r, const char *owner_bare,
                                    const xmp_roster_item *item,
                                    const char *remove_contact,
                                    mdg_out *out)
@@ -394,13 +394,13 @@ static int push_to_owner_resources(mdg_roster *r, const mdg_session *owner,
     push_visit_ctx ctx;
 
     ctx.r = r;
-    ctx.owner = owner;
+    ctx.owner_bare = owner_bare;
     ctx.item = item;
     ctx.remove_contact = remove_contact;
     ctx.out = out;
     ctx.failed = 0;
     if (r->registry) {
-        (void)mdg_registry_visit_bare(r->registry, owner->bare, push_visit,
+        (void)mdg_registry_visit_bare(r->registry, owner_bare, push_visit,
                                       &ctx);
     }
     return ctx.failed ? -1 : 0;
@@ -522,7 +522,7 @@ static int handle_remove(mdg_roster *r, const mdg_session *sender,
         mdg_out_free(out);
         return -1;
     }
-    if (push_to_owner_resources(r, sender, NULL, contact, out) != 0) {
+    if (push_to_owner_resources(r, sender->bare, NULL, contact, out) != 0) {
         mdg_out_free(out);
         return -1;
     }
@@ -730,7 +730,7 @@ static int handle_set(mdg_roster *r, const mdg_session *sender,
         mdg_out_free(out);
         return -1;
     }
-    if (push_to_owner_resources(r, sender, &stored, NULL, out) != 0) {
+    if (push_to_owner_resources(r, sender->bare, &stored, NULL, out) != 0) {
         xmp_roster_item_free(&stored);
         mdg_out_free(out);
         return -1;
@@ -771,16 +771,14 @@ sg_node *mdg_roster_build_result(const char *id, const char *from,
     return build_result_iq(id, from, to, items);
 }
 
-/* Only owner->bare is read (domain, localpart, resource, full, conn and
- * active are never read); active resources are enumerated via the registry. */
-int mdg_roster_push_item(mdg_roster *r, const mdg_session *owner,
+int mdg_roster_push_item(mdg_roster *r, const char *owner_bare,
                          const xmp_roster_item *item,
                          const char *remove_contact, mdg_out *out)
 {
-    if (!r || !owner || !out || (!item && !remove_contact)) {
+    if (!r || !owner_bare || !out || (!item && !remove_contact)) {
         return -1;
     }
-    return push_to_owner_resources(r, owner, item, remove_contact, out);
+    return push_to_owner_resources(r, owner_bare, item, remove_contact, out);
 }
 
 int mdg_roster_measure_item(const xmp_roster_item *item)

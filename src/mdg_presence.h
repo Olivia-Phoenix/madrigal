@@ -7,6 +7,8 @@
 #include "xmpp_persistence.h"
 #include "xmpp_auth.h"
 
+#include <stddef.h>
+
 #define MDG_PRESENCE_XML_MAX 32768u
 #define MDG_PRESENCE_DIRECTED_MAX 1024u
 
@@ -17,8 +19,12 @@ struct mdg_presence {
     mdg_registry *registry;
     mdg_roster *roster;
     const char *local_domain;
-    void *states;              /* op_hashtable: mdg_session * -> entry */
+    void *states;              /* op_hashtable: mdg_session * -> entry *;
+                                * may be NULL (lookups tolerate it) */
     unsigned long long gen_id; /* next mdg-presence-<n> number, starts at 1 */
+    size_t directed_max;       /* per-resource directed cap; set to
+                                * MDG_PRESENCE_DIRECTED_MAX by
+                                * mdg_presence_init; tests may lower */
 };
 
 void mdg_presence_init(mdg_presence *p, xmp_persistence *store, xa_db *auth_db,
@@ -44,8 +50,8 @@ int mdg_presence_session_end(mdg_presence *p, const mdg_session *session,
 /* Roster removal with subscription side effects (spec 3.3.5). Called by
  * mdg_roster when presence is wired; appends the result IQ, remove pushes and
  * side-effect notifications to out in emission order. Returns 0 or -1 on
- * allocation failure (out may hold partial items; caller frees). Any NULL
- * argument returns -1. */
+ * allocation failure; on -1 out is freed/zeroed (no partial items). Any NULL
+ * argument returns -1 without touching out. */
 int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
                                const mdg_session *sender, const sp_node *root,
                                const char *canonical_contact, mdg_out *out);

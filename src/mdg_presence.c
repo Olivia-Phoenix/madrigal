@@ -60,6 +60,7 @@ static int free_entry_cb(void *passthrough, void *key, size_t keylen,
     return 0;
 }
 
+/* Tolerates NULL p, p->states (states may be NULL) and session. */
 static mdg_presence_entry *entry_lookup(const mdg_presence *p,
                                         const mdg_session *session)
 {
@@ -134,6 +135,7 @@ void mdg_presence_init(mdg_presence *p, xmp_persistence *store, xa_db *auth_db,
     p->local_domain = canonical_local_domain;
     p->states = op_hashtable_create();
     p->gen_id = 1;
+    p->directed_max = MDG_PRESENCE_DIRECTED_MAX;
 }
 
 void mdg_presence_destroy(mdg_presence *p)
@@ -680,7 +682,8 @@ static void sp_node_remove_attr(sp_node *node, const char *local)
     }
 }
 
-static int directed_add(mdg_presence_entry *e, const char *target)
+static int directed_add(mdg_presence *p, mdg_presence_entry *e,
+                        const char *target)
 {
     size_t i;
     size_t len;
@@ -692,7 +695,7 @@ static int directed_add(mdg_presence_entry *e, const char *target)
             return 0;
         }
     }
-    if (e->directed_count >= MDG_PRESENCE_DIRECTED_MAX) {
+    if (e->directed_count >= p->directed_max) {
         mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
                 "directed list full; not recording %s", target);
         return 0;
@@ -802,7 +805,7 @@ static int handle_directed(mdg_presence *p, const mdg_session *sender,
             const char *target = j.has_resource ? j.full : j.bare;
             mdg_presence_entry *e = entry_get_or_create(p, sender);
 
-            if (!e || directed_add(e, target) != 0) {
+            if (!e || directed_add(p, e, target) != 0) {
                 rc = -1;
                 goto done;
             }
@@ -971,7 +974,6 @@ static int apply_sub_state(xmp_txn *tx, const char *owner, const char *contact,
                            xmp_roster_item *final_item, xmp_error *err)
 {
     int roster_changed = roster_bits_changed(from, to);
-    int need_item = bits_have_roster(&to->bits);
     xmp_roster_item tmp;
     xmp_roster_subscription new_sub;
     bool new_ask;
@@ -987,19 +989,17 @@ static int apply_sub_state(xmp_txn *tx, const char *owner, const char *contact,
             (to->bits.from ? (int)XMP_ROSTER_FROM : 0));
         new_ask = to->bits.ask ? true : false;
         if (!from->present) {
-            if (need_item) {
-                memset(&tmp, 0, sizeof tmp);
-                if (xmp_roster_set(tx, owner, contact, NULL, NULL, 0, &tmp,
-                                   err) != XMP_OK) {
-                    xmp_roster_item_free(&tmp);
-                    return -1;
-                }
+            memset(&tmp, 0, sizeof tmp);
+            if (xmp_roster_set(tx, owner, contact, NULL, NULL, 0, &tmp,
+                               err) != XMP_OK) {
                 xmp_roster_item_free(&tmp);
-                if (new_sub != XMP_ROSTER_NONE || new_ask) {
-                    if (xmp_roster_set_state(tx, owner, contact, new_sub,
-                                             new_ask, err) != XMP_OK) {
-                        return -1;
-                    }
+                return -1;
+            }
+            xmp_roster_item_free(&tmp);
+            if (new_sub != XMP_ROSTER_NONE || new_ask) {
+                if (xmp_roster_set_state(tx, owner, contact, new_sub,
+                                         new_ask, err) != XMP_OK) {
+                    return -1;
                 }
             }
         } else if (xmp_roster_set_state(tx, owner, contact, new_sub, new_ask,
@@ -1030,19 +1030,20 @@ static int apply_sub_state(xmp_txn *tx, const char *owner, const char *contact,
     return 0;
 }
 
-/* 1 fits, 0 exceeds, -1 measurement/store failure. */
+/* 1 fits, 0 exceeds, -1 measurement/store failure. Only visible roster
+ * changes are measured: pending-only writes do not change roster XML.
+ * final_item is measured first when non-NULL, then the owner's full roster. */
 static int measure_owner(const char *owner, xmp_txn *tx,
                          const xmp_roster_item *final_item, xmp_error *err)
 {
     xmp_roster_items items;
     int fits;
 
-    if (!final_item) {
-        return -1;
-    }
-    fits = mdg_roster_measure_item(final_item);
-    if (fits != 1) {
-        return fits;
+    if (final_item) {
+        fits = mdg_roster_measure_item(final_item);
+        if (fits != 1) {
+            return fits;
+        }
     }
     memset(&items, 0, sizeof items);
     if (xmp_roster_list(tx, owner, &items, err) != XMP_OK) {
@@ -1054,33 +1055,36 @@ static int measure_owner(const char *owner, xmp_txn *tx,
     return fits;
 }
 
-static int push_roster_item_to_bare(mdg_roster *roster, const char *owner_bare,
-                                    const xmp_roster_item *item, mdg_out *out)
+/* Read owner's roster list in a read transaction and roll back. Zeroes items
+ * on entry and frees/zeroes it on failure; returns 0 or -1. */
+static int read_owner_roster(mdg_presence *p, const char *owner,
+                             xmp_roster_items *items, xmp_error *err)
 {
-    mdg_session owner;
-    int n;
+    xmp_txn *tx = NULL;
+    xmp_status st;
 
-    if (!roster || !owner_bare || !item || !out || !item->jid) {
+    if (!items) {
         return -1;
     }
-    memset(&owner, 0, sizeof owner);
-    n = snprintf(owner.bare, sizeof owner.bare, "%s", owner_bare);
-    if (n < 0 || (size_t)n >= sizeof owner.bare) {
+    memset(items, 0, sizeof *items);
+    if (!p || !p->store || !owner || !err) {
         return -1;
     }
-    return mdg_roster_push_item(roster, &owner, item, NULL, out);
-}
-
-/* The synthetic owner session only fills in bare: mdg_roster_push_item reads
- * only owner->bare (domain, localpart, resource, full, conn and active are
- * never read) to enumerate active resources via the registry. */
-static int push_roster_to_bare(mdg_presence *p, const char *owner_bare,
-                               const xmp_roster_item *item, mdg_out *out)
-{
-    if (!p) {
+    xmp_error_clear(err);
+    st = xmp_read_begin(p->store, &tx, err);
+    if (st != XMP_OK || !tx) {
+        if (tx) {
+            xmp_rollback(tx);
+        }
         return -1;
     }
-    return push_roster_item_to_bare(p->roster, owner_bare, item, out);
+    st = xmp_roster_list(tx, owner, items, err);
+    xmp_rollback(tx);
+    if (st != XMP_OK) {
+        xmp_roster_items_free(items);
+        return -1;
+    }
+    return 0;
 }
 
 static int append_copy_to_bare(mdg_presence *p, mdg_out *out,
@@ -1253,12 +1257,12 @@ static int handle_probe(mdg_presence *p, const mdg_session *sender,
 
     memset(&item, 0, sizeof item);
     xmp_error_clear(&err);
-    if (xmp_write_begin(p->store, &tx, &err) != XMP_OK || !tx) {
+    if (xmp_read_begin(p->store, &tx, &err) != XMP_OK || !tx) {
         if (tx) {
             xmp_rollback(tx);
         }
         return emit_store_failure(sender, root, error_from(root, sender),
-                                  "probe write begin", out);
+                                  "probe read begin", out);
     }
     if (xmp_roster_get(tx, j.bare, sender->bare, &item, &found, &err) !=
         XMP_OK) {
@@ -1272,12 +1276,13 @@ static int handle_probe(mdg_presence *p, const mdg_session *sender,
         full_directed_authorized(p, sender, j.full)) {
         authorized = 1;
     }
+    xmp_rollback(tx);
+    tx = NULL;
+    xmp_roster_item_free(&item);
+    memset(&item, 0, sizeof item);
     if (authorized) {
         recipient_list rl;
 
-        xmp_rollback(tx);
-        tx = NULL;
-        xmp_roster_item_free(&item);
         memset(&rl, 0, sizeof rl);
         if (collect_bare_available(p, sender->bare, sender->bare, NULL,
                                    &rl) != 0) {
@@ -1325,6 +1330,14 @@ static int handle_probe(mdg_presence *p, const mdg_session *sender,
     }
 
     /* Denied probe: apply inbound unsubscribed to the prober's item. */
+    xmp_error_clear(&err);
+    if (xmp_write_begin(p->store, &tx, &err) != XMP_OK || !tx) {
+        if (tx) {
+            xmp_rollback(tx);
+        }
+        return emit_store_failure(sender, root, error_from(root, sender),
+                                  "probe write begin", out);
+    }
     {
         mdg_sub_state st;
         mdg_sub_state target;
@@ -1334,12 +1347,9 @@ static int handle_probe(mdg_presence *p, const mdg_session *sender,
         recipient_list rl;
         int vis;
 
-        xmp_roster_item_free(&item);
-        memset(&item, 0, sizeof item);
         memset(&final_item, 0, sizeof final_item);
         if (load_sub_state(tx, sender->bare, j.bare, &st, &loaded, &err) !=
             0) {
-            xmp_roster_item_free(&loaded);
             xmp_rollback(tx);
             return emit_store_failure(sender, root, error_from(root, sender),
                                       "prober roster get", out);
@@ -1389,7 +1399,8 @@ static int handle_probe(mdg_presence *p, const mdg_session *sender,
         }
         recipient_list_free(&rl);
         if (rc == 0 && vis) {
-            rc = push_roster_to_bare(p, sender->bare, &final_item, out);
+            rc = mdg_roster_push_item(p->roster, sender->bare, &final_item,
+                                      NULL, out);
         }
         xmp_roster_item_free(&final_item);
         mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
@@ -1403,7 +1414,6 @@ static int handle_available_broadcast(mdg_presence *p,
                                       const mdg_session *sender,
                                       const sp_node *root, mdg_out *out)
 {
-    xmp_txn *tx = NULL;
     xmp_error err;
     xmp_roster_items items;
     xmp_string_list pending;
@@ -1424,30 +1434,32 @@ static int handle_available_broadcast(mdg_presence *p,
         return emit_store_failure(sender, root, sender->bare,
                                   "missing store", out);
     }
-    xmp_error_clear(&err);
-    if (xmp_read_begin(p->store, &tx, &err) != XMP_OK || !tx) {
-        if (tx) {
-            xmp_rollback(tx);
-        }
-        return emit_store_failure(sender, root, sender->bare,
-                                  "read begin", out);
-    }
-    if (xmp_roster_list(tx, sender->bare, &items, &err) != XMP_OK) {
-        xmp_roster_items_free(&items);
-        xmp_rollback(tx);
+    if (read_owner_roster(p, sender->bare, &items, &err) != 0) {
         return emit_store_failure(sender, root, sender->bare,
                                   "roster list", out);
     }
-    if (initial &&
-        xmp_roster_pending_list(tx, sender->bare, &pending, &err) != XMP_OK) {
-        xmp_roster_items_free(&items);
-        xmp_string_list_free(&pending);
+    if (initial) {
+        xmp_txn *tx = NULL;
+
+        xmp_error_clear(&err);
+        if (xmp_read_begin(p->store, &tx, &err) != XMP_OK || !tx) {
+            if (tx) {
+                xmp_rollback(tx);
+            }
+            xmp_roster_items_free(&items);
+            return emit_store_failure(sender, root, sender->bare,
+                                      "read begin", out);
+        }
+        if (xmp_roster_pending_list(tx, sender->bare, &pending, &err) !=
+            XMP_OK) {
+            xmp_roster_items_free(&items);
+            xmp_string_list_free(&pending);
+            xmp_rollback(tx);
+            return emit_store_failure(sender, root, sender->bare,
+                                      "pending list", out);
+        }
         xmp_rollback(tx);
-        return emit_store_failure(sender, root, sender->bare,
-                                  "pending list", out);
     }
-    xmp_rollback(tx);
-    tx = NULL;
 
     if (mdg_sp_clone(root, &new_last) != MDG_SG_OK || !new_last) {
         mdg_sp_free(new_last);
@@ -1584,7 +1596,6 @@ static int handle_unavailable_broadcast(mdg_presence *p,
                                         const mdg_session *sender,
                                         const sp_node *root, mdg_out *out)
 {
-    xmp_txn *tx = NULL;
     xmp_error err;
     xmp_roster_items items;
     mdg_presence_entry *entry;
@@ -1611,22 +1622,10 @@ static int handle_unavailable_broadcast(mdg_presence *p,
             return emit_store_failure(sender, root, sender->bare,
                                       "missing store", out);
         }
-        xmp_error_clear(&err);
-        if (xmp_read_begin(p->store, &tx, &err) != XMP_OK || !tx) {
-            if (tx) {
-                xmp_rollback(tx);
-            }
-            return emit_store_failure(sender, root, sender->bare,
-                                      "read begin", out);
-        }
-        if (xmp_roster_list(tx, sender->bare, &items, &err) != XMP_OK) {
-            xmp_roster_items_free(&items);
-            xmp_rollback(tx);
+        if (read_owner_roster(p, sender->bare, &items, &err) != 0) {
             return emit_store_failure(sender, root, sender->bare,
                                       "roster list", out);
         }
-        xmp_rollback(tx);
-        tx = NULL;
     }
 
     if (was_available) {
@@ -1695,7 +1694,6 @@ static int handle_self_subscription(mdg_presence *p, const mdg_session *sender,
     }
     if (load_sub_state(tx, sender->bare, c_bare, &state, &loaded, &err) !=
         0) {
-        xmp_roster_item_free(&loaded);
         xmp_rollback(tx);
         return emit_store_failure(sender, root, error_from(root, sender),
                                   "self subscription load", out);
@@ -1764,7 +1762,8 @@ static int handle_self_subscription(mdg_presence *p, const mdg_session *sender,
                                   "self subscription commit", out);
     }
     if (vis) {
-        rc = push_roster_to_bare(p, sender->bare, &final_item, out);
+        rc = mdg_roster_push_item(p->roster, sender->bare, &final_item, NULL,
+                                  out);
     }
     xmp_roster_item_free(&final_item);
     mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
@@ -1810,15 +1809,12 @@ static int handle_subscription_pair(mdg_presence *p, const mdg_session *sender,
                                   "subscription write begin", out);
     }
     if (load_sub_state(tx, s_bare, c_bare, &state_s, &item_s, &err) != 0) {
-        xmp_roster_item_free(&item_s);
-        xmp_roster_item_free(&item_c);
         xmp_rollback(tx);
         return emit_store_failure(sender, root, error_from(root, sender),
                                   "subscription load sender state", out);
     }
     if (load_sub_state(tx, c_bare, s_bare, &state_c, &item_c, &err) != 0) {
         xmp_roster_item_free(&item_s);
-        xmp_roster_item_free(&item_c);
         xmp_rollback(tx);
         return emit_store_failure(sender, root, error_from(root, sender),
                                   "subscription load target state", out);
@@ -1839,7 +1835,6 @@ static int handle_subscription_pair(mdg_presence *p, const mdg_session *sender,
         auto_approve = 1;
         inr = mdg_sub_inbound(MDG_SUB_SUBSCRIBED, outr.state);
         target_s.bits = inr.state;
-        target_c = state_c;
     } else {
         inr = mdg_sub_inbound(kind, state_c.bits);
         target_c = state_c;
@@ -1912,7 +1907,7 @@ static int handle_subscription_pair(mdg_presence *p, const mdg_session *sender,
             rc = deliver_generated_subscribed(p, out, c_bare, s_bare);
         }
         if (rc == 0 && vis_s) {
-            rc = push_roster_to_bare(p, s_bare, &final_s, out);
+            rc = mdg_roster_push_item(p->roster, s_bare, &final_s, NULL, out);
         }
         if (rc == 0 && inr.deliver) {
             rc = deliver_presence_to_bare(p, out, c_bare, s_bare);
@@ -1925,7 +1920,8 @@ static int handle_subscription_pair(mdg_presence *p, const mdg_session *sender,
                                          c_bare);
             }
             if (rc == 0 && vis_s) {
-                rc = push_roster_to_bare(p, s_bare, &final_s, out);
+                rc = mdg_roster_push_item(p->roster, s_bare, &final_s, NULL,
+                                          out);
             }
             break;
         case MDG_SUB_SUBSCRIBED:
@@ -1934,10 +1930,12 @@ static int handle_subscription_pair(mdg_presence *p, const mdg_session *sender,
                                          c_bare);
             }
             if (rc == 0 && vis_s) {
-                rc = push_roster_to_bare(p, s_bare, &final_s, out);
+                rc = mdg_roster_push_item(p->roster, s_bare, &final_s, NULL,
+                                          out);
             }
             if (rc == 0 && inr.deliver) {
-                rc = push_roster_to_bare(p, c_bare, &final_c, out);
+                rc = mdg_roster_push_item(p->roster, c_bare, &final_c, NULL,
+                                          out);
             }
             if (rc == 0 && inr.deliver) {
                 rc = deliver_presence_to_bare(p, out, s_bare, c_bare);
@@ -1949,13 +1947,15 @@ static int handle_subscription_pair(mdg_presence *p, const mdg_session *sender,
                                          c_bare);
             }
             if (rc == 0 && vis_c) {
-                rc = push_roster_to_bare(p, c_bare, &final_c, out);
+                rc = mdg_roster_push_item(p->roster, c_bare, &final_c, NULL,
+                                          out);
             }
             if (rc == 0 && inr.deliver && state_c.bits.from) {
                 rc = deliver_generated_unavailable(p, out, c_bare, s_bare);
             }
             if (rc == 0 && vis_s) {
-                rc = push_roster_to_bare(p, s_bare, &final_s, out);
+                rc = mdg_roster_push_item(p->roster, s_bare, &final_s, NULL,
+                                          out);
             }
             break;
         case MDG_SUB_UNSUBSCRIBED:
@@ -1967,10 +1967,12 @@ static int handle_subscription_pair(mdg_presence *p, const mdg_session *sender,
                                          c_bare);
             }
             if (rc == 0 && vis_s) {
-                rc = push_roster_to_bare(p, s_bare, &final_s, out);
+                rc = mdg_roster_push_item(p->roster, s_bare, &final_s, NULL,
+                                          out);
             }
             if (rc == 0 && inr.deliver) {
-                rc = push_roster_to_bare(p, c_bare, &final_c, out);
+                rc = mdg_roster_push_item(p->roster, c_bare, &final_c, NULL,
+                                          out);
             }
             break;
         }
@@ -2183,16 +2185,10 @@ int mdg_presence_session_end(mdg_presence *p, const mdg_session *session,
     memset(&items, 0, sizeof items);
     if (was_available) {
         if (p->store) {
-            xmp_txn *tx = NULL;
             xmp_error err;
 
-            xmp_error_clear(&err);
-            if (xmp_read_begin(p->store, &tx, &err) == XMP_OK && tx) {
-                if (xmp_roster_list(tx, session->bare, &items, &err) ==
-                    XMP_OK) {
-                    roster_ok = 1;
-                }
-                xmp_rollback(tx);
+            if (read_owner_roster(p, session->bare, &items, &err) == 0) {
+                roster_ok = 1;
             }
         }
         if (!roster_ok) {
@@ -2238,6 +2234,8 @@ done:
 }
 
 /* ---- roster removal side effects --------------------------------------- */
+
+#define MDG_REMOVE_STEP_COUNT 4
 
 typedef struct {
     int ran;
@@ -2311,36 +2309,6 @@ static int apply_remove_step(xmp_txn *tx, const char *contact,
     return 0;
 }
 
-static int measure_contact_roster(xmp_txn *tx, const char *contact_bare,
-                                  const char *sender_bare, xmp_error *err)
-{
-    xmp_roster_item item;
-    xmp_roster_items items;
-    bool found = false;
-    int fits;
-
-    memset(&item, 0, sizeof item);
-    if (xmp_roster_get(tx, contact_bare, sender_bare, &item, &found, err) !=
-        XMP_OK) {
-        xmp_roster_item_free(&item);
-        return -1;
-    }
-    if (found) {
-        fits = measure_owner(contact_bare, tx, &item, err);
-        xmp_roster_item_free(&item);
-        return fits;
-    }
-    xmp_roster_item_free(&item);
-    memset(&items, 0, sizeof items);
-    if (xmp_roster_list(tx, contact_bare, &items, err) != XMP_OK) {
-        xmp_roster_items_free(&items);
-        return -1;
-    }
-    fits = mdg_roster_measure_query(&items);
-    xmp_roster_items_free(&items);
-    return fits;
-}
-
 int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
                                const mdg_session *sender, const sp_node *root,
                                const char *canonical_contact, mdg_out *out)
@@ -2351,7 +2319,7 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
     mdg_sub_state state_c;
     xmp_roster_item item_s;
     xmp_roster_item item_c;
-    remove_step steps[4];
+    remove_step steps[MDG_REMOVE_STEP_COUNT];
     bool removed = false;
     bool pending_removed = false;
     mdg_jid cj;
@@ -2391,7 +2359,6 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
         mdg_log(MDG_LOG_ERROR, MDG_PRESENCE_COMPONENT,
                 "roster removal sender state load failed for %s",
                 sender->full);
-        xmp_roster_item_free(&item_s);
         xmp_rollback(tx);
         return emit_roster_error(sender, root, "wait",
                                  "internal-server-error", out);
@@ -2405,6 +2372,9 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
     if (strcmp(contact_bare, sender->bare) != 0 &&
         contact_local_jid(p, contact_bare, &cj)) {
         if (account_exists(p, cj.bare, &exists) != 0) {
+            mdg_log(MDG_LOG_ERROR, MDG_PRESENCE_COMPONENT,
+                    "roster removal account check failed for %s",
+                    contact_bare);
             xmp_rollback(tx);
             return emit_roster_error(sender, root, "wait",
                                      "internal-server-error", out);
@@ -2416,7 +2386,6 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
                 mdg_log(MDG_LOG_ERROR, MDG_PRESENCE_COMPONENT,
                         "roster removal contact state load failed for %s",
                         contact_bare);
-                xmp_roster_item_free(&item_c);
                 xmp_rollback(tx);
                 return emit_roster_error(sender, root, "wait",
                                          "internal-server-error", out);
@@ -2469,15 +2438,28 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
                               &state_c, &steps[3], &err) != 0) {
             goto fail_rollback;
         }
-        fits = measure_contact_roster(tx, cj.bare, sender->bare, &err);
-        if (fits != 1) {
-            goto fail_rollback;
+        {
+            xmp_roster_item item;
+            bool found = false;
+
+            memset(&item, 0, sizeof item);
+            if (xmp_roster_get(tx, cj.bare, sender->bare, &item, &found,
+                               &err) != XMP_OK) {
+                xmp_roster_item_free(&item);
+                fits = -1;
+                goto fail_rollback;
+            }
+            fits = measure_owner(cj.bare, tx, found ? &item : NULL, &err);
+            xmp_roster_item_free(&item);
+            if (fits != 1) {
+                goto fail_rollback;
+            }
         }
     }
     if (xmp_commit(tx, &err) != XMP_OK) {
         mdg_log(MDG_LOG_ERROR, MDG_PRESENCE_COMPONENT,
                 "roster removal commit failed for %s", contact_bare);
-        free_remove_steps(steps, 4);
+        free_remove_steps(steps, MDG_REMOVE_STEP_COUNT);
         return emit_roster_error(sender, root, "wait",
                                  "internal-server-error", out);
     }
@@ -2486,24 +2468,26 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
     result = mdg_roster_build_result(attr_id_nonempty(root), sender->bare,
                                      sender->full, NULL);
     if (!result) {
-        free_remove_steps(steps, 4);
+        free_remove_steps(steps, MDG_REMOVE_STEP_COUNT);
         mdg_out_free(out);
         return -1;
     }
     if (mdg_out_add(out, sender->conn, result) != 0) {
         mdg_sg_free(result);
-        free_remove_steps(steps, 4);
+        free_remove_steps(steps, MDG_REMOVE_STEP_COUNT);
         mdg_out_free(out);
         return -1;
     }
-    if (mdg_roster_push_item(roster, sender, NULL, contact_bare, out) != 0) {
-        free_remove_steps(steps, 4);
+    if (mdg_roster_push_item(roster, sender->bare, NULL, contact_bare,
+                             out) != 0) {
+        free_remove_steps(steps, MDG_REMOVE_STEP_COUNT);
         mdg_out_free(out);
         return -1;
     }
     if (contact_active) {
         size_t i;
 
+        /* Steps 0 and 1 emit to/ask unsubscribe notifications. */
         for (i = 0; i < 2 && rc == 0; i++) {
             if (!steps[i].ran) {
                 continue;
@@ -2513,8 +2497,8 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
                                               sender->bare, cj.bare);
             }
             if (rc == 0 && steps[i].vis) {
-                rc = push_roster_item_to_bare(roster, cj.bare,
-                                              &steps[i].snapshot, out);
+                rc = mdg_roster_push_item(roster, cj.bare,
+                                          &steps[i].snapshot, NULL, out);
             }
             if (rc == 0 && steps[i].pre_from) {
                 rc = deliver_generated_unavailable(p, out, cj.bare,
@@ -2529,8 +2513,8 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
                                               sender->bare, cj.bare);
             }
             if (rc == 0 && steps[2].vis) {
-                rc = push_roster_item_to_bare(roster, cj.bare,
-                                              &steps[2].snapshot, out);
+                rc = mdg_roster_push_item(roster, cj.bare,
+                                          &steps[2].snapshot, NULL, out);
             }
         }
         if (rc == 0 && steps[3].ran) {
@@ -2539,12 +2523,12 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
                                               sender->bare, cj.bare);
             }
             if (rc == 0 && steps[3].vis) {
-                rc = push_roster_item_to_bare(roster, cj.bare,
-                                              &steps[3].snapshot, out);
+                rc = mdg_roster_push_item(roster, cj.bare,
+                                          &steps[3].snapshot, NULL, out);
             }
         }
     }
-    free_remove_steps(steps, 4);
+    free_remove_steps(steps, MDG_REMOVE_STEP_COUNT);
     if (rc != 0) {
         mdg_out_free(out);
         return -1;
@@ -2554,7 +2538,7 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
     return 0;
 
 fail_rollback:
-    free_remove_steps(steps, 4);
+    free_remove_steps(steps, MDG_REMOVE_STEP_COUNT);
     xmp_rollback(tx);
     if (fits == 0) {
         mdg_log(MDG_LOG_ERROR, MDG_PRESENCE_COMPONENT,

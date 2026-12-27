@@ -1597,7 +1597,7 @@ static void test_exported_push_and_result(void)
     }
 
     memset(&out, 0, sizeof out);
-    CHECK(mdg_roster_push_item(&f.roster, f.alice_r1, &stored, NULL,
+    CHECK(mdg_roster_push_item(&f.roster, "alice@example.test", &stored, NULL,
                                &out) == 0);
     CHECK(out.count == 2);
     if (out.count == 2) {
