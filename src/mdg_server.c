@@ -706,8 +706,12 @@ static xm_bind_result mdg_conn_bind(void *ctx, const char *authcid,
     }
     memcpy(jid_out, session->full, need);
     if (c->session != NULL) {
-        mdg_registry_release(srv->registry, c->session);
-        mdg_session_free(c->session);
+        /* A same-connection rebind of its own resource reports the old
+         * session as superseded; release_session already handles it. */
+        if (superseded == c->session) {
+            superseded = NULL;
+        }
+        mdg_conn_release_session(c);
     }
     c->session = session;
     if (superseded != NULL) {

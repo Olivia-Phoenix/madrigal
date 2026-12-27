@@ -3083,18 +3083,18 @@ static void test_directed_limits_and_targets(void)
     }
     mdg_out_free(&res);
 
-    /* Account with no available resources: not delivered, not recorded. */
+    /* Account with no available resources and full JID whose active session
+     * is not available: directed presence is dropped and not recorded. Make
+     * alice/r1 available with alice/r2 available as a control recipient so
+     * session end has a real delivery, then bring both targets available and
+     * confirm session end does not reach them. */
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.alice_r2);
     CHECK(presence_handle_xml(&f, f.alice_r1,
                               "<presence to='carol@example.test'/>",
                               &res) == 0);
     CHECK(res.count == 0);
     mdg_out_free(&res);
-    memset(&res, 0, sizeof res);
-    CHECK(mdg_presence_session_end(&f.presence, f.alice_r1, &res) == 0);
-    CHECK(res.count == 0);
-    mdg_out_free(&res);
-
-    /* Full JID whose active session is not available. */
     CHECK(presence_handle_xml(&f, f.alice_r1,
                               "<presence to='bob@example.test/r1'/>",
                               &res) == 0);
@@ -3104,6 +3104,18 @@ static void test_directed_limits_and_targets(void)
                               "<presence to='bob@example.test/nope'/>",
                               &res) == 0);
     CHECK(res.count == 0);
+    mdg_out_free(&res);
+    mdg_session_activate(f.carol_r1);
+    make_available(&f, f.carol_r1);
+    make_available(&f, f.bob_r1);
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, f.alice_r1, &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_generated_unavailable(&res.items[0], &f.conn_alice_r2,
+                                    "alice@example.test/r1",
+                                    "alice@example.test/r2");
+    }
     mdg_out_free(&res);
     fixture_destroy(&f);
 

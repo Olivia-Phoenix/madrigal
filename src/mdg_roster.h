@@ -42,10 +42,11 @@ sg_node *mdg_roster_build_result(const char *id, const char *from,
 
 /* Append one roster push per active resource of owner->bare to out, using
  * the shared push_id counter (id 'mdg-roster-push-<n>', from = owner bare, to
- * = target full JID). remove_contact non-NULL builds a subscription='remove'
- * push for that contact; otherwise item supplies the pushed roster item.
- * Returns 0 or -1 on allocation failure/invalid arguments (out may hold
- * partial items; caller frees). */
+ * = target full JID). Only owner->bare is read; owner->domain, localpart,
+ * resource, full, conn and active are never read. remove_contact non-NULL
+ * builds a subscription='remove' push for that contact; otherwise item
+ * supplies the pushed roster item. Returns 0 or -1 on allocation
+ * failure/invalid arguments (out may hold partial items; caller frees). */
 int mdg_roster_push_item(mdg_roster *r, const mdg_session *owner,
                          const xmp_roster_item *item,
                          const char *remove_contact, mdg_out *out);

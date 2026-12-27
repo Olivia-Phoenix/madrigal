@@ -368,8 +368,9 @@ madrigald --config madrigal.conf
     where the target has `from` but the sender lacks `to` follows the
     generated `subscribed`/push/presence path. A normal (non-auto-approved)
     `subscribe` when the sender already has `to` leaves the sender's item
-    unchanged (no sender push) while the request is still delivered to the
-    contact.
+    unchanged (no sender push); the request is delivered to the contact only
+    when the contact does not already have a pending request from the sender
+    (and does not already have `from`, which auto-approves it).
   - **Pending inbound:** a delivered `subscribe` request is stored in
     `roster_pending_in` and re-delivered only when the account next sends
     initial presence, once per pending row per newly available resource, as a

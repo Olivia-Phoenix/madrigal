@@ -771,6 +771,8 @@ sg_node *mdg_roster_build_result(const char *id, const char *from,
     return build_result_iq(id, from, to, items);
 }
 
+/* Only owner->bare is read (domain, localpart, resource, full, conn and
+ * active are never read); active resources are enumerated via the registry. */
 int mdg_roster_push_item(mdg_roster *r, const mdg_session *owner,
                          const xmp_roster_item *item,
                          const char *remove_contact, mdg_out *out)

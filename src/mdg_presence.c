@@ -1071,6 +1071,9 @@ static int push_roster_item_to_bare(mdg_roster *roster, const char *owner_bare,
     return mdg_roster_push_item(roster, &owner, item, NULL, out);
 }
 
+/* The synthetic owner session only fills in bare: mdg_roster_push_item reads
+ * only owner->bare (domain, localpart, resource, full, conn and active are
+ * never read) to enumerate active resources via the registry. */
 static int push_roster_to_bare(mdg_presence *p, const char *owner_bare,
                                const xmp_roster_item *item, mdg_out *out)
 {
@@ -2375,6 +2378,8 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
     }
     xmp_error_clear(&err);
     if (xmp_write_begin(p->store, &tx, &err) != XMP_OK || !tx) {
+        mdg_log(MDG_LOG_ERROR, MDG_PRESENCE_COMPONENT,
+                "roster removal write begin failed for %s", sender->full);
         if (tx) {
             xmp_rollback(tx);
         }
@@ -2383,6 +2388,9 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
     }
     if (load_sub_state(tx, sender->bare, contact_bare, &state_s, &item_s,
                        &err) != 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_PRESENCE_COMPONENT,
+                "roster removal sender state load failed for %s",
+                sender->full);
         xmp_roster_item_free(&item_s);
         xmp_rollback(tx);
         return emit_roster_error(sender, root, "wait",
@@ -2405,6 +2413,9 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
             contact_active = 1;
             if (load_sub_state(tx, cj.bare, sender->bare, &state_c, &item_c,
                                &err) != 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_PRESENCE_COMPONENT,
+                        "roster removal contact state load failed for %s",
+                        contact_bare);
                 xmp_roster_item_free(&item_c);
                 xmp_rollback(tx);
                 return emit_roster_error(sender, root, "wait",
@@ -2415,6 +2426,8 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
     }
     if (xmp_roster_remove(tx, sender->bare, contact_bare, &removed, &err) !=
         XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_PRESENCE_COMPONENT,
+                "roster removal delete failed for %s", contact_bare);
         xmp_rollback(tx);
         return emit_roster_error(sender, root, "wait",
                                  "internal-server-error", out);
@@ -2427,6 +2440,9 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
     if (state_s.bits.pending_in) {
         if (xmp_roster_pending_remove(tx, sender->bare, contact_bare,
                                       &pending_removed, &err) != XMP_OK) {
+            mdg_log(MDG_LOG_ERROR, MDG_PRESENCE_COMPONENT,
+                    "roster removal pending delete failed for %s",
+                    contact_bare);
             xmp_rollback(tx);
             return emit_roster_error(sender, root, "wait",
                                      "internal-server-error", out);
@@ -2459,6 +2475,8 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
         }
     }
     if (xmp_commit(tx, &err) != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_PRESENCE_COMPONENT,
+                "roster removal commit failed for %s", contact_bare);
         free_remove_steps(steps, 4);
         return emit_roster_error(sender, root, "wait",
                                  "internal-server-error", out);

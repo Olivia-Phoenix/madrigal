@@ -29,20 +29,23 @@ int mdg_presence_parse_priority(const sp_node *root);
 
 /* Client-originated jabber:client presence from an active session. Appends
  * stanzas to out in emission order; returns 0 or -1 on allocation failure
- * (out may hold partial items; caller frees). */
+ * (out may hold partial items; caller frees). Any NULL argument returns -1
+ * (out untouched). */
 int mdg_presence_handle(mdg_presence *p, const mdg_session *sender,
                         const sp_node *root, mdg_out *out);
 
 /* The bound session is being released. Emits the generated unavailable
  * broadcast/direct to out and drops the session's live state. Idempotent for
- * an unknown session. */
+ * an unknown session. Returns 0 on success or -1 on any NULL argument or
+ * allocation failure (out may hold partial items; caller frees). */
 int mdg_presence_session_end(mdg_presence *p, const mdg_session *session,
                              mdg_out *out);
 
 /* Roster removal with subscription side effects (spec 3.3.5). Called by
  * mdg_roster when presence is wired; appends the result IQ, remove pushes and
  * side-effect notifications to out in emission order. Returns 0 or -1 on
- * allocation failure. */
+ * allocation failure (out may hold partial items; caller frees). Any NULL
+ * argument returns -1. */
 int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
                                const mdg_session *sender, const sp_node *root,
                                const char *canonical_contact, mdg_out *out);
