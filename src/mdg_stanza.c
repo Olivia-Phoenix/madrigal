@@ -703,7 +703,8 @@ mdg_sg_status mdg_sg_presence_error(const char *id, const char *from,
         return MDG_SG_ERR_INVALID;
     }
     *out = NULL;
-    if (!err_type || !condition || condition[0] == '\0') {
+    if (!err_type || err_type[0] == '\0' || !condition ||
+        condition[0] == '\0') {
         return MDG_SG_ERR_INVALID;
     }
     st = presence_root("error", id, from, to, &root);

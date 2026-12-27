@@ -50,8 +50,8 @@ mdg_sg_status mdg_sg_presence_new(const char *type, const char *id, const char *
 /* Build <presence xmlns='jabber:client' type='error' [id] [from] [to]>
  * <error type='err_type'><condition xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/>
  * </error></presence>, with no payload echo. id/from/to are omitted when NULL;
- * err_type and condition are required (condition must be non-empty). Caller
- * frees with mdg_sg_free. On failure *out is NULL. */
+ * err_type and condition are required and must be non-empty. Caller frees
+ * with mdg_sg_free. On failure *out is NULL. */
 mdg_sg_status mdg_sg_presence_error(const char *id, const char *from, const char *to,
                                     const char *err_type, const char *condition,
                                     sg_node **out);

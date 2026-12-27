@@ -482,6 +482,69 @@ static void check_item(const sg_node *item, const char *jid, const char *name,
     }
 }
 
+/* Every output must be a roster push to one active alice resource carrying a
+ * single subscription='remove' item for contact; the two push ids must be
+ * id1 and id2 across the two resources. */
+static void check_alice_remove_pushes(const fixture *f, const mdg_out *out,
+                                      const char *contact, const char *id1,
+                                      const char *id2)
+{
+    parsed_action p;
+    int saw_r1 = 0;
+    int saw_r2 = 0;
+    int saw_id1 = 0;
+    int saw_id2 = 0;
+    size_t i;
+
+    CHECK(out->count == 2);
+    if (out->count != 2) {
+        return;
+    }
+    for (i = 0; i < out->count; i++) {
+        const sg_node *q;
+        const char *id;
+        const char *to;
+
+        CHECK(out->items[i].conn == &f->conn_alice_r1 ||
+              out->items[i].conn == &f->conn_alice_r2);
+        if (out->items[i].conn == &f->conn_alice_r1) {
+            saw_r1++;
+            to = "alice@example.test/r1";
+        } else {
+            saw_r2++;
+            to = "alice@example.test/r2";
+        }
+        CHECK(parse_action(&out->items[i], &p) == 0);
+        if (p.tree) {
+            check_iq_common(p.tree, "set", "alice@example.test", to);
+            id = sg_attr_val(p.tree, "id");
+            CHECK(id != NULL);
+            if (id) {
+                if (strcmp(id, id1) == 0) {
+                    saw_id1++;
+                } else if (strcmp(id, id2) == 0) {
+                    saw_id2++;
+                }
+            }
+            CHECK(p.tree->child_count == 1);
+            if (p.tree->child_count == 1) {
+                q = &p.tree->children[0];
+                CHECK_STR(q->ns, ROSTER_NS);
+                CHECK_STR(q->local, "query");
+                CHECK(q->attr_count == 0);
+                CHECK(q->child_count == 1);
+                if (q->child_count == 1) {
+                    check_item(&q->children[0], contact, NULL, "remove",
+                               NULL, NULL, 0);
+                }
+            }
+        }
+        parsed_action_free(&p);
+    }
+    CHECK(saw_r1 == 1 && saw_r2 == 1);
+    CHECK(saw_id1 == 1 && saw_id2 == 1);
+}
+
 /* ---- XML builders ------------------------------------------------------ */
 
 static char *build_item_set_xml(const char *id, const char *jid,
@@ -590,6 +653,34 @@ static void test_empty_get(void)
                      "<query xmlns='jabber:iq:roster'>text</query></iq>",
                      &res) == 0);
     CHECK(res.count == 1);
+    mdg_out_free(&res);
+
+    /* A ver attribute on the query is ignored (no roster versioning). */
+    CHECK(handle_xml(&f.roster, f.alice_r1,
+                     "<iq type='get' id='vg1'>"
+                     "<query xmlns='jabber:iq:roster' ver='v9'/></iq>",
+                     &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        const sg_node *q;
+
+        CHECK(res.items[0].conn == &f.conn_alice_r1);
+        CHECK(parse_action(&res.items[0], &p) == 0);
+        if (p.tree) {
+            check_iq_full(p.tree, "result", "vg1", "alice@example.test",
+                          "alice@example.test/r1");
+            CHECK(p.tree->child_count == 1);
+            if (p.tree->child_count == 1) {
+                q = &p.tree->children[0];
+                CHECK_STR(q->ns, ROSTER_NS);
+                CHECK_STR(q->local, "query");
+                CHECK(q->attr_count == 0);
+                CHECK(sg_attr_val(q, "ver") == NULL);
+                CHECK(q->child_count == 0);
+            }
+        }
+        parsed_action_free(&p);
+    }
     mdg_out_free(&res);
 
     fixture_destroy(&f);
@@ -1564,6 +1655,97 @@ static void test_measure_helpers(void)
     CHECK(mdg_roster_measure_query(NULL) == -1);
 }
 
+static void test_get_over_budget_oob(void)
+{
+    fixture f;
+    char longname[1025];
+    char groupbufs[6][1001];
+    const char *groups[6];
+    char jid[32];
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_roster_item stored;
+    xmp_roster_items items;
+    mdg_out res;
+    parsed_action p;
+    int i;
+    int j;
+
+    fixture_init(&f);
+    if (!f.store || !f.reg) {
+        return;
+    }
+
+    memset(longname, 'n', 1024);
+    longname[1024] = '\0';
+    for (j = 0; j < 6; j++) {
+        memset(groupbufs[j], 'a' + j, 1000);
+        groupbufs[j][1000] = '\0';
+        groups[j] = groupbufs[j];
+    }
+
+    /* Seed an over-budget roster directly, bypassing the handler check. */
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK);
+    if (tx) {
+        for (i = 0; i < 5; i++) {
+            snprintf(jid, sizeof jid, "u%d@example.test", i);
+            memset(&stored, 0, sizeof stored);
+            CHECK(xmp_roster_set(tx, "alice@example.test", jid, longname,
+                                 groups, 6, &stored, &err) == XMP_OK);
+            xmp_roster_item_free(&stored);
+        }
+        CHECK(xmp_commit(tx, &err) == XMP_OK);
+        tx = NULL;
+    }
+
+    /* Each seeded item fits its own budget; the query as a whole does not. */
+    xmp_error_clear(&err);
+    memset(&items, 0, sizeof items);
+    CHECK(xmp_read_begin(f.store, &tx, &err) == XMP_OK);
+    if (tx) {
+        CHECK(xmp_roster_list(tx, "alice@example.test", &items, &err) ==
+              XMP_OK);
+        xmp_rollback(tx);
+        tx = NULL;
+    }
+    CHECK(items.count == 5);
+    CHECK(mdg_roster_measure_query(&items) == 0);
+    for (i = 0; i < 5 && (size_t)i < items.count; i++) {
+        CHECK(mdg_roster_measure_item(&items.items[i]) == 1);
+    }
+    xmp_roster_items_free(&items);
+
+    /* A get returns one internal-server-error and no partial roster. */
+    CHECK(handle_xml(&f.roster, f.alice_r1,
+                     "<iq type='get' id='ob1'>"
+                     "<query xmlns='jabber:iq:roster'/></iq>",
+                     &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        const sg_node *q;
+
+        CHECK(res.items[0].conn == &f.conn_alice_r1);
+        CHECK(parse_action(&res.items[0], &p) == 0);
+        if (p.tree) {
+            check_error_fields(&p, "wait", "internal-server-error",
+                               "alice@example.test",
+                               "alice@example.test/r1", "ob1", 1);
+            CHECK(p.tree->child_count == 2);
+            if (p.tree->child_count == 2) {
+                q = &p.tree->children[0];
+                CHECK_STR(q->ns, ROSTER_NS);
+                CHECK_STR(q->local, "query");
+                CHECK(q->child_count == 0);
+            }
+        }
+        parsed_action_free(&p);
+    }
+    mdg_out_free(&res);
+
+    fixture_destroy(&f);
+}
+
 static void test_exported_push_and_result(void)
 {
     fixture f;
@@ -1647,6 +1829,22 @@ static void test_exported_push_and_result(void)
     CHECK(saw_id1 == 1 && saw_id2 == 1);
     mdg_out_free(&out);
 
+    /* Remove push: one item per active alice resource, ids continue. */
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_roster_push_item(&f.roster, "alice@example.test", NULL,
+                               "bob@example.test", &out) == 0);
+    check_alice_remove_pushes(&f, &out, "bob@example.test",
+                              "mdg-roster-push-3", "mdg-roster-push-4");
+    mdg_out_free(&out);
+
+    /* remove_contact wins when both item and remove_contact are non-NULL. */
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_roster_push_item(&f.roster, "alice@example.test", &stored,
+                               "bob@example.test", &out) == 0);
+    check_alice_remove_pushes(&f, &out, "bob@example.test",
+                              "mdg-roster-push-5", "mdg-roster-push-6");
+    mdg_out_free(&out);
+
     result = mdg_roster_build_result("r", "a@b", "a@b/r", NULL);
     CHECK(result != NULL);
     if (result) {
@@ -1702,8 +1900,10 @@ static void test_invalid_args(void)
 {
     fixture f;
     mdg_out res;
+    mdg_out out;
     mdg_roster r2;
     sp_node dummy;
+    xmp_roster_item item;
 
     fixture_init(&f);
     if (!f.store || !f.reg) {
@@ -1740,6 +1940,23 @@ static void test_invalid_args(void)
     mdg_out_free(&res);
     CHECK(res.items == NULL && res.count == 0);
 
+    /* Exported push guards reject without adding output. */
+    memset(&item, 0, sizeof item);
+    item.jid = "bob@example.test";
+    item.subscription = XMP_ROSTER_NONE;
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_roster_push_item(NULL, "alice@example.test", &item, NULL,
+                               &out) == -1);
+    CHECK(out.items == NULL && out.count == 0);
+    CHECK(mdg_roster_push_item(&f.roster, NULL, &item, NULL, &out) == -1);
+    CHECK(out.items == NULL && out.count == 0);
+    CHECK(mdg_roster_push_item(&f.roster, "alice@example.test", &item, NULL,
+                               NULL) == -1);
+    CHECK(mdg_roster_push_item(&f.roster, "alice@example.test", NULL, NULL,
+                               &out) == -1);
+    CHECK(out.items == NULL && out.count == 0);
+    mdg_out_free(&out);
+
     fixture_destroy(&f);
 }
 
@@ -1754,6 +1971,7 @@ int main(void)
     test_remote_domain();
     test_budgets();
     test_measure_helpers();
+    test_get_over_budget_oob();
     test_exported_push_and_result();
     test_invalid_args();
 

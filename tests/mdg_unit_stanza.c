@@ -1062,6 +1062,12 @@ static void test_presence_error(void)
     CHECK(mdg_sg_presence_error("e", "f", "t", NULL, "bad-request", &tree) ==
           MDG_SG_ERR_INVALID);
     CHECK(tree == NULL);
+    CHECK(mdg_sg_presence_error("e", NULL, NULL, NULL, "bad-request", &tree) ==
+          MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    CHECK(mdg_sg_presence_error("e", "f", "t", "", "bad-request", &tree) ==
+          MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
     CHECK(mdg_sg_presence_error("e", "f", "t", "modify", NULL, &tree) ==
           MDG_SG_ERR_INVALID);
     CHECK(tree == NULL);
@@ -1097,8 +1103,11 @@ static void test_out_list(void)
     mdg_out out;
     sg_node *a = NULL;
     sg_node *b = NULL;
+    sg_node *spare = NULL;
     int conn_a = 0;
     int conn_b = 0;
+    char buf[1024];
+    size_t len = 0;
 
     memset(&out, 0, sizeof out);
     CHECK(out.items == NULL && out.count == 0);
@@ -1123,6 +1132,17 @@ static void test_out_list(void)
     CHECK(out.items == NULL && out.count == 0);
     mdg_out_free(NULL);
     CHECK(mdg_out_add(NULL, NULL, NULL) == -1);
+
+    /* A NULL out rejects the stanza and leaves it caller-owned and usable. */
+    CHECK(mdg_sg_presence_new("unavailable", "o3", "a@b/r", "c@d", &spare) ==
+          MDG_SG_OK);
+    CHECK(spare != NULL);
+    if (spare) {
+        CHECK(mdg_out_add(NULL, &conn_a, spare) == -1);
+        CHECK(generate_tree(spare, buf, sizeof buf, &len) == 0);
+        CHECK(strstr(buf, "id=\"o3\"") != NULL);
+        mdg_sg_free(spare);
+    }
 }
 
 int main(void)
