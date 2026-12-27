@@ -1,3 +1,4 @@
+#include "mdg_out.h"
 #include "mdg_stanza.h"
 #include "stanza_generator.h"
 #include "stanza_parser.h"
@@ -593,12 +594,549 @@ static void test_iq_error(void)
                           NULL) == MDG_SG_ERR_INVALID);
 }
 
+/* ---- clone, copy_with and presence builders --------------------------- */
+
+static const char *sp_attr_ns_value(const sp_node *n, const char *ns,
+                                    const char *local)
+{
+    size_t i;
+    const char *want_ns = ns ? ns : "";
+
+    for (i = 0; i < n->attr_count; i++) {
+        const char *ans = n->attrs[i].ns ? n->attrs[i].ns : "";
+
+        if (strcmp(ans, want_ns) == 0 && n->attrs[i].local &&
+            strcmp(n->attrs[i].local, local) == 0) {
+            return n->attrs[i].value;
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    sp_node *clone;
+    mdg_sg_status status;
+    int saw;
+} clone_ctx;
+
+static int clone_cb(void *ud, const sp_event *ev)
+{
+    clone_ctx *ctx = ud;
+
+    if (ev->kind == SP_EV_ERROR) {
+        return 0;
+    }
+    if (ev->kind != SP_EV_STANZA) {
+        return 0;
+    }
+    ctx->saw++;
+    if (!ctx->clone) {
+        ctx->status = mdg_sp_clone(ev->root, &ctx->clone);
+    }
+    return 0;
+}
+
+static int capture_clone(const char *xml, sp_node **out)
+{
+    sp_parser *p;
+    clone_ctx ctx;
+    int ok = 0;
+
+    memset(&ctx, 0, sizeof ctx);
+    ctx.status = MDG_SG_ERR_INVALID;
+    p = sp_parser_create(clone_cb, &ctx);
+    if (!p) {
+        return -1;
+    }
+    if (sp_parser_feed(p, (const unsigned char *)STREAM_HDR,
+                       strlen(STREAM_HDR)) == SP_FEED_OK &&
+        sp_parser_feed(p, (const unsigned char *)xml, strlen(xml)) ==
+            SP_FEED_OK &&
+        ctx.saw == 1) {
+        ok = 1;
+    }
+    sp_parser_destroy(p);
+    if (!ok || ctx.status != MDG_SG_OK || !ctx.clone) {
+        mdg_sp_free(ctx.clone);
+        return -1;
+    }
+    *out = ctx.clone;
+    return 0;
+}
+
+static void test_clone_roundtrip(void)
+{
+    static const char *const xml =
+        "<presence id='p1' xml:lang='en'>"
+        "<show>away</show>"
+        "<status xml:lang='cs'>Pryc</status>"
+        "<x:ext xmlns:x='urn:x' a='1'>txt</x:ext>"
+        "</presence>";
+    sp_node *clone = NULL;
+    sg_node *from_clone = NULL;
+    sg_node *fresh = NULL;
+    char cloned_out[2048];
+    char fresh_out[2048];
+    size_t cloned_len = 0;
+    size_t fresh_len = 0;
+
+    CHECK(capture_clone(xml, &clone) == 0);
+    if (clone) {
+        CHECK_STR(clone->ns, "jabber:client");
+        CHECK_STR(clone->local, "presence");
+        CHECK_STR(clone->text, "");
+        CHECK(clone->attr_count == 2);
+        CHECK_STR(sp_attr_ns_value(clone, "", "id"), "p1");
+        CHECK_STR(sp_attr_ns_value(clone, XML_NS, "lang"), "en");
+        CHECK(clone->child_count == 3);
+        if (clone->child_count == 3) {
+            const sp_node *show = &clone->children[0];
+            const sp_node *status = &clone->children[1];
+            const sp_node *ext = &clone->children[2];
+
+            CHECK_STR(show->ns, "jabber:client");
+            CHECK_STR(show->local, "show");
+            CHECK_STR(show->text, "away");
+            CHECK(show->attr_count == 0);
+            CHECK(show->child_count == 0);
+
+            CHECK_STR(status->ns, "jabber:client");
+            CHECK_STR(status->local, "status");
+            CHECK_STR(status->text, "Pryc");
+            CHECK(status->attr_count == 1);
+            CHECK_STR(sp_attr_ns_value(status, XML_NS, "lang"), "cs");
+            CHECK(status->child_count == 0);
+
+            CHECK_STR(ext->ns, "urn:x");
+            CHECK_STR(ext->local, "ext");
+            CHECK_STR(ext->text, "txt");
+            CHECK(ext->attr_count == 1);
+            CHECK_STR(sp_attr_ns_value(ext, "", "a"), "1");
+            CHECK(ext->child_count == 0);
+        }
+    }
+
+    CHECK(capture_tree(xml, NULL, &fresh) == 0);
+    if (clone && fresh) {
+        CHECK(mdg_sg_from_sp(clone, NULL, &from_clone) == MDG_SG_OK);
+        CHECK(from_clone != NULL);
+        if (from_clone) {
+            CHECK(node_equal(from_clone, fresh));
+            CHECK(generate_tree(from_clone, cloned_out, sizeof cloned_out,
+                                &cloned_len) == 0);
+            CHECK(generate_tree(fresh, fresh_out, sizeof fresh_out,
+                                &fresh_len) == 0);
+            CHECK(cloned_len == fresh_len);
+            CHECK_STR(cloned_out, fresh_out);
+            CHECK(strstr(cloned_out, "id=\"p1\"") != NULL);
+            CHECK(strstr(cloned_out, "xml:lang=\"en\"") != NULL);
+            CHECK(strstr(cloned_out, "<show>away</show>") != NULL);
+            CHECK(strstr(cloned_out, "xml:lang=\"cs\"") != NULL);
+            CHECK(strstr(cloned_out, ">Pryc</status>") != NULL);
+            CHECK(strstr(cloned_out, "\"urn:x\"") != NULL);
+            CHECK(strstr(cloned_out, ">txt</") != NULL);
+        }
+    }
+
+    {
+        sp_node *bad = NULL;
+        CHECK(mdg_sp_clone(NULL, &bad) == MDG_SG_ERR_INVALID);
+        CHECK(bad == NULL);
+        CHECK(mdg_sp_clone(clone, NULL) == MDG_SG_ERR_INVALID);
+    }
+
+    mdg_sg_free(from_clone);
+    mdg_sg_free(fresh);
+    mdg_sp_free(clone);
+    mdg_sp_free(NULL);
+}
+
+typedef struct {
+    const char *from;
+    const char *to;
+    sg_node *tree;
+    mdg_sg_status status;
+    int saw;
+} copy_ctx;
+
+static int copy_cb(void *ud, const sp_event *ev)
+{
+    copy_ctx *ctx = ud;
+
+    if (ev->kind == SP_EV_ERROR) {
+        return 0;
+    }
+    if (ev->kind != SP_EV_STANZA) {
+        return 0;
+    }
+    ctx->saw++;
+    ctx->status = mdg_sg_copy_with(ev->root, ctx->from, ctx->to, &ctx->tree);
+    return 0;
+}
+
+static int build_copy(const char *xml, const char *from, const char *to,
+                      sg_node **out, mdg_sg_status *status)
+{
+    sp_parser *p;
+    copy_ctx ctx;
+    int ok = 0;
+
+    memset(&ctx, 0, sizeof ctx);
+    ctx.from = from;
+    ctx.to = to;
+    p = sp_parser_create(copy_cb, &ctx);
+    if (!p) {
+        return -1;
+    }
+    if (sp_parser_feed(p, (const unsigned char *)STREAM_HDR,
+                       strlen(STREAM_HDR)) == SP_FEED_OK &&
+        sp_parser_feed(p, (const unsigned char *)xml, strlen(xml)) ==
+            SP_FEED_OK &&
+        ctx.saw == 1) {
+        ok = 1;
+    }
+    sp_parser_destroy(p);
+    if (!ok) {
+        mdg_sg_free(ctx.tree);
+        return -1;
+    }
+    *status = ctx.status;
+    if (ctx.status != MDG_SG_OK || !ctx.tree) {
+        mdg_sg_free(ctx.tree);
+        return -1;
+    }
+    *out = ctx.tree;
+    return 0;
+}
+
+static void test_copy_with(void)
+{
+    static const char *const xml =
+        "<presence id='p' from='old@x/y' to='a@b/c' type='unavailable'>"
+        "<status>bye</status></presence>";
+    static const char *const no_to =
+        "<presence id='q' from='old@x/y'/>";
+    static const char *const bare = "<presence id='r'/>";
+    sg_node *tree = NULL;
+    mdg_sg_status status = MDG_SG_ERR_INVALID;
+    char out[2048];
+    size_t len = 0;
+
+    /* Replace from and to; everything else preserved. */
+    CHECK(build_copy(xml, "new@x/r", "t@b", &tree, &status) == 0);
+    if (tree) {
+        CHECK_STR(tree->ns, "jabber:client");
+        CHECK_STR(tree->local, "presence");
+        CHECK(tree->attr_count == 4);
+        CHECK_STR(attr_value(tree, "", "id"), "p");
+        CHECK_STR(attr_value(tree, "", "type"), "unavailable");
+        CHECK_STR(attr_value(tree, "", "from"), "new@x/r");
+        CHECK_STR(attr_value(tree, "", "to"), "t@b");
+        CHECK(tree->child_count == 1);
+        if (tree->child_count == 1) {
+            CHECK_STR(tree->children[0].ns, "jabber:client");
+            CHECK_STR(tree->children[0].local, "status");
+            CHECK_STR(tree->children[0].text, "bye");
+        }
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK(strstr(out, "from=\"new@x/r\"") != NULL);
+        CHECK(strstr(out, "to=\"t@b\"") != NULL);
+        CHECK(strstr(out, "old@x/y") == NULL);
+        CHECK(strstr(out, "a@b/c") == NULL);
+        CHECK(strstr(out, "<status>bye</status>") != NULL);
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* NULL from and to: from stays, to is removed. */
+    CHECK(build_copy(xml, NULL, NULL, &tree, &status) == 0);
+    if (tree) {
+        CHECK(tree->attr_count == 3);
+        CHECK_STR(attr_value(tree, "", "id"), "p");
+        CHECK_STR(attr_value(tree, "", "type"), "unavailable");
+        CHECK_STR(attr_value(tree, "", "from"), "old@x/y");
+        CHECK(attr_value(tree, "", "to") == NULL);
+        CHECK(tree->child_count == 1);
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK(strstr(out, "from=\"old@x/y\"") != NULL);
+        CHECK(strstr(out, "to=") == NULL);
+        CHECK(strstr(out, "<status>bye</status>") != NULL);
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* Non-NULL from with NULL to: to removed, from replaced. */
+    CHECK(build_copy(xml, "f@x/r", NULL, &tree, &status) == 0);
+    if (tree) {
+        CHECK(tree->attr_count == 3);
+        CHECK_STR(attr_value(tree, "", "from"), "f@x/r");
+        CHECK(attr_value(tree, "", "to") == NULL);
+        CHECK_STR(attr_value(tree, "", "id"), "p");
+        CHECK_STR(attr_value(tree, "", "type"), "unavailable");
+        CHECK(tree->child_count == 1);
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* Adds to when absent; from stays when NULL. */
+    CHECK(build_copy(no_to, NULL, "new@y", &tree, &status) == 0);
+    if (tree) {
+        CHECK(tree->attr_count == 3);
+        CHECK_STR(attr_value(tree, "", "from"), "old@x/y");
+        CHECK_STR(attr_value(tree, "", "to"), "new@y");
+        CHECK_STR(attr_value(tree, "", "id"), "q");
+        CHECK(tree->child_count == 0);
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* Adds from and to when both absent; NULL to removes nothing. */
+    CHECK(build_copy(bare, "new@x/r", NULL, &tree, &status) == 0);
+    if (tree) {
+        CHECK(tree->attr_count == 2);
+        CHECK_STR(attr_value(tree, "", "id"), "r");
+        CHECK_STR(attr_value(tree, "", "from"), "new@x/r");
+        CHECK(attr_value(tree, "", "to") == NULL);
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+    CHECK(build_copy(bare, "new@x/r", "t@b", &tree, &status) == 0);
+    if (tree) {
+        CHECK(tree->attr_count == 3);
+        CHECK_STR(attr_value(tree, "", "id"), "r");
+        CHECK_STR(attr_value(tree, "", "from"), "new@x/r");
+        CHECK_STR(attr_value(tree, "", "to"), "t@b");
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* Invalid arguments. */
+    tree = NULL;
+    CHECK(mdg_sg_copy_with(NULL, NULL, NULL, &tree) == MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    {
+        sp_node dummy;
+        memset(&dummy, 0, sizeof dummy);
+        dummy.local = "presence";
+        dummy.ns = "jabber:client";
+        dummy.text = "";
+        CHECK(mdg_sg_copy_with(&dummy, NULL, NULL, NULL) ==
+              MDG_SG_ERR_INVALID);
+    }
+}
+
+static void test_presence_new(void)
+{
+    sg_node *tree = NULL;
+    char out[1024];
+    size_t len = 0;
+
+    CHECK(mdg_sg_presence_new(NULL, NULL, "a@b/r", "a@b", &tree) ==
+          MDG_SG_OK);
+    if (tree) {
+        CHECK_STR(tree->ns, "jabber:client");
+        CHECK_STR(tree->local, "presence");
+        CHECK(tree->text == NULL);
+        CHECK(tree->attr_count == 2);
+        CHECK_STR(attr_value(tree, "", "from"), "a@b/r");
+        CHECK_STR(attr_value(tree, "", "to"), "a@b");
+        CHECK(attr_value(tree, "", "type") == NULL);
+        CHECK(attr_value(tree, "", "id") == NULL);
+        CHECK(tree->child_count == 0);
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK_STR(out,
+                  "<presence xmlns=\"jabber:client\" from=\"a@b/r\""
+                  " to=\"a@b\"/>");
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    CHECK(mdg_sg_presence_new("unavailable", "i1", "c@d/r", "u@d", &tree) ==
+          MDG_SG_OK);
+    if (tree) {
+        CHECK_STR(tree->ns, "jabber:client");
+        CHECK_STR(tree->local, "presence");
+        CHECK(tree->attr_count == 4);
+        CHECK_STR(attr_value(tree, "", "type"), "unavailable");
+        CHECK_STR(attr_value(tree, "", "id"), "i1");
+        CHECK_STR(attr_value(tree, "", "from"), "c@d/r");
+        CHECK_STR(attr_value(tree, "", "to"), "u@d");
+        CHECK(tree->child_count == 0);
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK_STR(out,
+                  "<presence xmlns=\"jabber:client\" type=\"unavailable\""
+                  " id=\"i1\" from=\"c@d/r\" to=\"u@d\"/>");
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* All arguments NULL produces a bare presence element. */
+    CHECK(mdg_sg_presence_new(NULL, NULL, NULL, NULL, &tree) == MDG_SG_OK);
+    if (tree) {
+        CHECK(tree->attr_count == 0);
+        CHECK(tree->child_count == 0);
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK_STR(out, "<presence xmlns=\"jabber:client\"/>");
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    CHECK(mdg_sg_presence_new(NULL, NULL, NULL, NULL, NULL) ==
+          MDG_SG_ERR_INVALID);
+}
+
+static void test_presence_error(void)
+{
+    sg_node *tree = NULL;
+    char out[2048];
+    size_t len = 0;
+
+    CHECK(mdg_sg_presence_error("e1", "a@b", "a@b/r", "modify", "bad-request",
+                                &tree) == MDG_SG_OK);
+    if (tree) {
+        const sg_node *err;
+        const sg_node *cond;
+
+        CHECK_STR(tree->ns, "jabber:client");
+        CHECK_STR(tree->local, "presence");
+        CHECK(tree->attr_count == 4);
+        CHECK_STR(attr_value(tree, "", "type"), "error");
+        CHECK_STR(attr_value(tree, "", "id"), "e1");
+        CHECK_STR(attr_value(tree, "", "from"), "a@b");
+        CHECK_STR(attr_value(tree, "", "to"), "a@b/r");
+        CHECK(tree->child_count == 1);
+        err = tree->child_count == 1 ? &tree->children[0] : NULL;
+        CHECK(err != NULL);
+        if (err) {
+            CHECK_STR(err->ns, "jabber:client");
+            CHECK_STR(err->local, "error");
+            CHECK(err->attr_count == 1);
+            CHECK_STR(attr_value(err, "", "type"), "modify");
+            CHECK(err->child_count == 1);
+            cond = err->child_count == 1 ? &err->children[0] : NULL;
+            CHECK(cond != NULL);
+            if (cond) {
+                CHECK_STR(cond->ns, STANZAS_NS);
+                CHECK_STR(cond->local, "bad-request");
+                CHECK(cond->attr_count == 0);
+                CHECK(cond->child_count == 0);
+                CHECK(cond->text == NULL);
+            }
+        }
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK_STR(out,
+                  "<presence xmlns=\"jabber:client\" type=\"error\""
+                  " id=\"e1\" from=\"a@b\" to=\"a@b/r\">"
+                  "<error type=\"modify\">"
+                  "<bad-request"
+                  " xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/>"
+                  "</error></presence>");
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* NULL id/from/to are omitted. */
+    CHECK(mdg_sg_presence_error(NULL, NULL, NULL, "cancel",
+                                "service-unavailable", &tree) == MDG_SG_OK);
+    if (tree) {
+        CHECK(tree->attr_count == 1);
+        CHECK_STR(attr_value(tree, "", "type"), "error");
+        CHECK(attr_value(tree, "", "id") == NULL);
+        CHECK(attr_value(tree, "", "from") == NULL);
+        CHECK(attr_value(tree, "", "to") == NULL);
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK(strstr(out, " id=") == NULL);
+        CHECK(strstr(out, " from=") == NULL);
+        CHECK(strstr(out, " to=") == NULL);
+        CHECK(strstr(out,
+                     "<error type=\"cancel\">"
+                     "<service-unavailable"
+                     " xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/>"
+                     "</error></presence>") != NULL);
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* Invalid arguments. */
+    tree = NULL;
+    CHECK(mdg_sg_presence_error("e", "f", "t", NULL, "bad-request", &tree) ==
+          MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    CHECK(mdg_sg_presence_error("e", "f", "t", "modify", NULL, &tree) ==
+          MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    CHECK(mdg_sg_presence_error("e", "f", "t", "modify", "", &tree) ==
+          MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    CHECK(mdg_sg_presence_error("e", "f", "t", "modify", "bad-request",
+                                NULL) == MDG_SG_ERR_INVALID);
+}
+
+static void test_measure(void)
+{
+    sg_node *tree = NULL;
+    char out[1024];
+    size_t len = 0;
+
+    CHECK(mdg_sg_presence_new("unavailable", "m1", "a@b/r", "c@d", &tree) ==
+          MDG_SG_OK);
+    if (tree) {
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK(len > 0);
+        CHECK(mdg_sg_measure(tree, len) == 1);
+        CHECK(mdg_sg_measure(tree, len + 1) == 1);
+        CHECK(mdg_sg_measure(tree, len - 1) == 0);
+        CHECK(mdg_sg_measure(tree, 0) == 0);
+        CHECK(mdg_sg_measure(NULL, 10) == -1);
+        mdg_sg_free(tree);
+    }
+}
+
+static void test_out_list(void)
+{
+    mdg_out out;
+    sg_node *a = NULL;
+    sg_node *b = NULL;
+    int conn_a = 0;
+    int conn_b = 0;
+
+    memset(&out, 0, sizeof out);
+    CHECK(out.items == NULL && out.count == 0);
+
+    CHECK(mdg_sg_presence_new("unavailable", "o1", "a@b/r", "c@d", &a) ==
+          MDG_SG_OK);
+    CHECK(mdg_sg_presence_new("unavailable", "o2", "a@b/r", "e@d", &b) ==
+          MDG_SG_OK);
+    CHECK(a != NULL && b != NULL);
+    CHECK(mdg_out_add(&out, &conn_a, a) == 0);
+    CHECK(mdg_out_add(&out, &conn_b, b) == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        CHECK(out.items[0].conn == &conn_a);
+        CHECK(out.items[0].stanza == a);
+        CHECK(out.items[1].conn == &conn_b);
+        CHECK(out.items[1].stanza == b);
+    }
+    mdg_out_free(&out);
+    CHECK(out.items == NULL && out.count == 0);
+    mdg_out_free(&out);
+    CHECK(out.items == NULL && out.count == 0);
+    mdg_out_free(NULL);
+    CHECK(mdg_out_add(NULL, NULL, NULL) == -1);
+}
+
 int main(void)
 {
     test_sp_helpers_run();
     test_conversion_preserves_tree();
     test_override_from();
     test_iq_error();
+    test_clone_roundtrip();
+    test_copy_with();
+    test_presence_new();
+    test_presence_error();
+    test_measure();
+    test_out_list();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

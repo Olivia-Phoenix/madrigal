@@ -769,7 +769,7 @@ static void mdg_conn_event(void *user, const xm_event *ev)
                     res.reason ? res.reason : "");
             mdg_conn_deliver((mdg_conn *)res.target_conn, res.stanza);
         } else if (res.kind == MDG_ROUTE_SERVER) {
-            mdg_roster_result rr;
+            mdg_out rr;
             size_t i;
 
             if (mdg_roster_handle(&srv->roster, c->session, ev->root,
@@ -781,7 +781,7 @@ static void mdg_conn_event(void *user, const xm_event *ev)
                     mdg_conn_deliver((mdg_conn *)rr.items[i].conn,
                                      rr.items[i].stanza);
                 }
-                mdg_roster_result_free(&rr);
+                mdg_out_free(&rr);
             }
         } else {
             mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "dropping stanza: %s",

@@ -122,7 +122,7 @@ static void fixture_destroy(fixture *f)
 typedef struct {
     mdg_roster *roster;
     const mdg_session *sender;
-    mdg_roster_result result;
+    mdg_out result;
     int status;
     int calls;
 } handle_ctx;
@@ -146,7 +146,7 @@ static int handle_cb(void *ud, const sp_event *ev)
 }
 
 static int handle_xml(mdg_roster *r, const mdg_session *sender,
-                      const char *xml, mdg_roster_result *out)
+                      const char *xml, mdg_out *out)
 {
     sp_parser *p;
     handle_ctx ctx;
@@ -170,7 +170,7 @@ static int handle_xml(mdg_roster *r, const mdg_session *sender,
     }
     sp_parser_destroy(p);
     if (!ok) {
-        mdg_roster_result_free(&ctx.result);
+        mdg_out_free(&ctx.result);
         return -1;
     }
     *out = ctx.result;
@@ -302,7 +302,7 @@ typedef struct {
     char *xml;
 } parsed_action;
 
-static int parse_action(const mdg_roster_out *a, parsed_action *out)
+static int parse_action(const mdg_out_item *a, parsed_action *out)
 {
     memset(out, 0, sizeof *out);
     if (!a || !a->stanza) {
@@ -549,7 +549,7 @@ static char *build_item_set_xml(const char *id, const char *jid,
 static void test_empty_get(void)
 {
     fixture f;
-    mdg_roster_result res;
+    mdg_out res;
     parsed_action p;
 
     fixture_init(&f);
@@ -581,7 +581,7 @@ static void test_empty_get(void)
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
     CHECK(res.items == NULL && res.count == 0);
 
     /* Text-only content in the query is ignored (no element children). */
@@ -590,7 +590,7 @@ static void test_empty_get(void)
                      "<query xmlns='jabber:iq:roster'>text</query></iq>",
                      &res) == 0);
     CHECK(res.count == 1);
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     fixture_destroy(&f);
 }
@@ -598,7 +598,7 @@ static void test_empty_get(void)
 static void test_set_add_pushes(void)
 {
     fixture f;
-    mdg_roster_result res;
+    mdg_out res;
     parsed_action p;
     const char *groups[2] = { "Friends", "Work" };
     int i;
@@ -689,7 +689,7 @@ static void test_set_add_pushes(void)
     }
     CHECK(saw_r1 && saw_r2);
     CHECK(saw_id1 == 1 && saw_id2 == 1);
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     /* Follow-up get returns the stored item with sorted groups. */
     CHECK(handle_xml(&f.roster, f.alice_r1,
@@ -719,7 +719,7 @@ static void test_set_add_pushes(void)
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     fixture_destroy(&f);
 }
@@ -727,7 +727,7 @@ static void test_set_add_pushes(void)
 static void test_update_preserves_state(void)
 {
     fixture f;
-    mdg_roster_result res;
+    mdg_out res;
     parsed_action p;
     xmp_txn *tx = NULL;
     xmp_error err;
@@ -750,7 +750,7 @@ static void test_update_preserves_state(void)
                      "</query></iq>",
                      &res) == 0);
     CHECK(res.count == 3);
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     /* Server-side state update in a write transaction. */
     xmp_error_clear(&err);
@@ -807,7 +807,7 @@ static void test_update_preserves_state(void)
             parsed_action_free(&p);
         }
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     /* Get reflects name, groups and preserved state. */
     CHECK(handle_xml(&f.roster, f.alice_r1,
@@ -834,7 +834,7 @@ static void test_update_preserves_state(void)
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     /* Store itself reflects both. */
     xmp_error_clear(&err);
@@ -865,7 +865,7 @@ static void test_update_preserves_state(void)
 static void test_remove_and_missing(void)
 {
     fixture f;
-    mdg_roster_result res;
+    mdg_out res;
     parsed_action p;
     int i;
     int saw_r1 = 0;
@@ -884,7 +884,7 @@ static void test_remove_and_missing(void)
                      "</query></iq>",
                      &res) == 0);
     CHECK(res.count == 3);
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     CHECK(handle_xml(&f.roster, f.alice_r2,
                      "<iq type='set' id='rm1'>"
@@ -941,7 +941,7 @@ static void test_remove_and_missing(void)
         }
     }
     CHECK(saw_r1 && saw_r2);
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     /* Get is empty after removal. */
     CHECK(handle_xml(&f.roster, f.alice_r1,
@@ -965,7 +965,7 @@ static void test_remove_and_missing(void)
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     /* Removing again: single item-not-found error, payload echoed, no pushes. */
     CHECK(handle_xml(&f.roster, f.alice_r2,
@@ -998,7 +998,7 @@ static void test_remove_and_missing(void)
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     fixture_destroy(&f);
 }
@@ -1006,7 +1006,7 @@ static void test_remove_and_missing(void)
 static void test_fallback_non_roster(void)
 {
     fixture f;
-    mdg_roster_result res;
+    mdg_out res;
     parsed_action p;
 
     fixture_init(&f);
@@ -1034,7 +1034,7 @@ static void test_fallback_non_roster(void)
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     /* Present to (own bare with case variant): error from is the raw to. */
     CHECK(handle_xml(&f.roster, f.alice_r1,
@@ -1057,7 +1057,7 @@ static void test_fallback_non_roster(void)
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     /* Empty IQ: same error with no payload echoed beyond the error child. */
     CHECK(handle_xml(&f.roster, f.alice_r1,
@@ -1072,7 +1072,7 @@ static void test_fallback_non_roster(void)
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     fixture_destroy(&f);
 }
@@ -1080,7 +1080,7 @@ static void test_fallback_non_roster(void)
 static void expect_bad_request(fixture *f, const char *xml, const char *id,
                                size_t payload_children)
 {
-    mdg_roster_result res;
+    mdg_out res;
     parsed_action p;
 
     memset(&p, 0, sizeof p);
@@ -1100,13 +1100,13 @@ static void expect_bad_request(fixture *f, const char *xml, const char *id,
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 }
 
 static void test_validation_errors(void)
 {
     fixture f;
-    mdg_roster_result res;
+    mdg_out res;
     parsed_action p;
     char xml[4096];
     char big[1030];
@@ -1230,7 +1230,7 @@ static void test_validation_errors(void)
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     fixture_destroy(&f);
 }
@@ -1238,7 +1238,7 @@ static void test_validation_errors(void)
 static void test_remote_domain(void)
 {
     fixture f;
-    mdg_roster_result res;
+    mdg_out res;
     parsed_action p;
     const char *groups[1] = { "G" };
     int i;
@@ -1290,7 +1290,7 @@ static void test_remote_domain(void)
             parsed_action_free(&p);
         }
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     CHECK(handle_xml(&f.roster, f.alice_r1,
                      "<iq type='get' id='rd2'>"
@@ -1317,7 +1317,7 @@ static void test_remote_domain(void)
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     fixture_destroy(&f);
 }
@@ -1325,7 +1325,7 @@ static void test_remote_domain(void)
 static void test_budgets(void)
 {
     fixture f;
-    mdg_roster_result res;
+    mdg_out res;
     parsed_action p;
     char longname[1025];
     char groupbufs[12][1025];
@@ -1380,7 +1380,7 @@ static void test_budgets(void)
             }
             parsed_action_free(&p);
         }
-        mdg_roster_result_free(&res);
+        mdg_out_free(&res);
         free(xml);
     }
 
@@ -1402,7 +1402,7 @@ static void test_budgets(void)
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     /* Six under-item-budget items fill the query to just under 32 KiB. */
     for (j = 0; j < 4; j++) {
@@ -1428,7 +1428,7 @@ static void test_budgets(void)
                 }
                 parsed_action_free(&p);
             }
-            mdg_roster_result_free(&res);
+            mdg_out_free(&res);
             free(xml);
         }
     }
@@ -1449,7 +1449,7 @@ static void test_budgets(void)
             }
             parsed_action_free(&p);
         }
-        mdg_roster_result_free(&res);
+        mdg_out_free(&res);
         free(xml);
     }
 
@@ -1491,7 +1491,7 @@ static void test_budgets(void)
         }
         parsed_action_free(&p);
     }
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
 
     fixture_destroy(&f);
 }
@@ -1499,7 +1499,7 @@ static void test_budgets(void)
 static void test_invalid_args(void)
 {
     fixture f;
-    mdg_roster_result res;
+    mdg_out res;
     mdg_roster r2;
     sp_node dummy;
 
@@ -1533,9 +1533,9 @@ static void test_invalid_args(void)
     CHECK(res.items == NULL && res.count == 0);
 
     mdg_roster_init(NULL, f.store, f.reg, "example.test");
-    mdg_roster_result_free(NULL);
+    mdg_out_free(NULL);
     memset(&res, 0, sizeof res);
-    mdg_roster_result_free(&res);
+    mdg_out_free(&res);
     CHECK(res.items == NULL && res.count == 0);
 
     fixture_destroy(&f);

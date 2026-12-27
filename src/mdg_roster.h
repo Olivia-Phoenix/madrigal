@@ -1,6 +1,7 @@
 #ifndef MDG_ROSTER_H
 #define MDG_ROSTER_H
 
+#include "mdg_out.h"
 #include "mdg_registry.h"
 #include "mdg_stanza.h"
 #include "xmpp_persistence.h"
@@ -15,16 +16,6 @@
 #define MDG_ROSTER_QUERY_XML_MAX 32768u
 
 typedef struct {
-    void *conn;
-    sg_node *stanza;
-} mdg_roster_out;
-
-typedef struct {
-    mdg_roster_out *items;
-    size_t count;
-} mdg_roster_result;
-
-typedef struct {
     xmp_persistence *store;
     mdg_registry *registry;
     const char *local_domain;
@@ -34,7 +25,6 @@ typedef struct {
 void mdg_roster_init(mdg_roster *r, xmp_persistence *store,
                      mdg_registry *registry, const char *local_domain);
 int mdg_roster_handle(mdg_roster *r, const mdg_session *sender,
-                      const sp_node *root, mdg_roster_result *out);
-void mdg_roster_result_free(mdg_roster_result *out);
+                      const sp_node *root, mdg_out *out);
 
 #endif

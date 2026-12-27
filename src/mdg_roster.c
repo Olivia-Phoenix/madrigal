@@ -286,65 +286,6 @@ static sg_node *build_push_iq(const char *id, const char *from, const char *to,
     return iq;
 }
 
-/* Returns 1 when node serializes within limit, 0 when it exceeds limit, and
- * -1 on allocation or generator failure. */
-static int measure_against(const sg_node *node, size_t limit)
-{
-    char *buf = malloc(limit + 1);
-    sg_buffer b;
-    sg_status st;
-
-    if (!buf) {
-        return -1;
-    }
-    b.data = buf;
-    b.len = 0;
-    b.cap = limit + 1;
-    st = sg_other_top(&b, node);
-    free(buf);
-    if (st == SG_ENOSPC) {
-        return 0;
-    }
-    if (st != SG_OK) {
-        return -1;
-    }
-    return b.len <= limit ? 1 : 0;
-}
-
-/* ---- result collection ------------------------------------------------- */
-
-static int result_add(mdg_roster_result *out, void *conn, sg_node *stanza)
-{
-    mdg_roster_out *grown;
-
-    if (out->count >= SIZE_MAX / sizeof *grown) {
-        return -1;
-    }
-    grown = realloc(out->items, (out->count + 1) * sizeof *grown);
-    if (!grown) {
-        return -1;
-    }
-    out->items = grown;
-    out->items[out->count].conn = conn;
-    out->items[out->count].stanza = stanza;
-    out->count++;
-    return 0;
-}
-
-void mdg_roster_result_free(mdg_roster_result *out)
-{
-    size_t i;
-
-    if (!out) {
-        return;
-    }
-    for (i = 0; i < out->count; i++) {
-        mdg_sg_free(out->items[i].stanza);
-    }
-    free(out->items);
-    memset(out, 0, sizeof *out);
-}
-
 /* ---- errors and logging ----------------------------------------------- */
 
 static const char *error_id(const sp_node *root)
@@ -360,7 +301,7 @@ static void log_store_error(const char *what, xmp_status st)
             "roster store error during %s (status %d)", what, (int)st);
 }
 
-static int reject_error(mdg_roster_result *out, const mdg_session *sender,
+static int reject_error(mdg_out *out, const mdg_session *sender,
                         const sp_node *root, const char *from,
                         const char *err_type, const char *condition,
                         const char *reason)
@@ -374,20 +315,20 @@ static int reject_error(mdg_roster_result *out, const mdg_session *sender,
         !stanza) {
         return -1;
     }
-    if (result_add(out, sender->conn, stanza) != 0) {
+    if (mdg_out_add(out, sender->conn, stanza) != 0) {
         mdg_sg_free(stanza);
         return -1;
     }
     return 0;
 }
 
-static int fail_with_error(mdg_roster_result *out, const mdg_session *sender,
+static int fail_with_error(mdg_out *out, const mdg_session *sender,
                            const sp_node *root, const char *err_type,
                            const char *condition, const char *reason)
 {
     if (reject_error(out, sender, root, sender->bare, err_type, condition,
                      reason) != 0) {
-        mdg_roster_result_free(out);
+        mdg_out_free(out);
         return -1;
     }
     return 0;
@@ -399,7 +340,7 @@ static int build_push_for_session(mdg_roster *r, const mdg_session *session,
                                   const mdg_session *owner,
                                   const xmp_roster_item *item,
                                   const char *remove_contact,
-                                  mdg_roster_result *out)
+                                  mdg_out *out)
 {
     char id[48];
     sg_node *push;
@@ -414,7 +355,7 @@ static int build_push_for_session(mdg_roster *r, const mdg_session *session,
     if (!push) {
         return -1;
     }
-    if (result_add(out, session->conn, push) != 0) {
+    if (mdg_out_add(out, session->conn, push) != 0) {
         mdg_sg_free(push);
         return -1;
     }
@@ -428,7 +369,7 @@ typedef struct {
     const mdg_session *owner;
     const xmp_roster_item *item;
     const char *remove_contact;
-    mdg_roster_result *out;
+    mdg_out *out;
     int failed;
 } push_visit_ctx;
 
@@ -447,7 +388,7 @@ static int push_visit(void *ctx, mdg_session *session)
 static int push_to_owner_resources(mdg_roster *r, const mdg_session *owner,
                                    const xmp_roster_item *item,
                                    const char *remove_contact,
-                                   mdg_roster_result *out)
+                                   mdg_out *out)
 {
     push_visit_ctx ctx;
 
@@ -468,7 +409,7 @@ static int push_to_owner_resources(mdg_roster *r, const mdg_session *owner,
 
 static int handle_get(mdg_roster *r, const mdg_session *sender,
                       const sp_node *root, const sp_node *query,
-                      mdg_roster_result *out)
+                      mdg_out *out)
 {
     xmp_txn *tx = NULL;
     xmp_error err;
@@ -503,11 +444,11 @@ static int handle_get(mdg_roster *r, const mdg_session *sender,
                              &items);
     xmp_roster_items_free(&items);
     if (!result) {
-        mdg_roster_result_free(out);
+        mdg_out_free(out);
         return -1;
     }
-    fits = measure_against((const sg_node *)&result->children[0],
-                           MDG_ROSTER_QUERY_XML_MAX);
+    fits = mdg_sg_measure((const sg_node *)&result->children[0],
+                          MDG_ROSTER_QUERY_XML_MAX);
     if (fits != 1) {
         mdg_sg_free(result);
         if (fits == 0) {
@@ -522,9 +463,9 @@ static int handle_get(mdg_roster *r, const mdg_session *sender,
                                "internal-server-error",
                                "roster query over budget");
     }
-    if (result_add(out, sender->conn, result) != 0) {
+    if (mdg_out_add(out, sender->conn, result) != 0) {
         mdg_sg_free(result);
-        mdg_roster_result_free(out);
+        mdg_out_free(out);
         return -1;
     }
     mdg_log(MDG_LOG_DEBUG, MDG_ROSTER_COMPONENT, "serving roster get for %s",
@@ -534,7 +475,7 @@ static int handle_get(mdg_roster *r, const mdg_session *sender,
 
 static int handle_remove(mdg_roster *r, const mdg_session *sender,
                          const sp_node *root, const char *contact,
-                         mdg_roster_result *out)
+                         mdg_out *out)
 {
     xmp_txn *tx = NULL;
     xmp_error err;
@@ -572,16 +513,16 @@ static int handle_remove(mdg_roster *r, const mdg_session *sender,
     result = build_result_iq(error_id(root), sender->bare, sender->full,
                              NULL);
     if (!result) {
-        mdg_roster_result_free(out);
+        mdg_out_free(out);
         return -1;
     }
-    if (result_add(out, sender->conn, result) != 0) {
+    if (mdg_out_add(out, sender->conn, result) != 0) {
         mdg_sg_free(result);
-        mdg_roster_result_free(out);
+        mdg_out_free(out);
         return -1;
     }
     if (push_to_owner_resources(r, sender, NULL, contact, out) != 0) {
-        mdg_roster_result_free(out);
+        mdg_out_free(out);
         return -1;
     }
     mdg_log(MDG_LOG_DEBUG, MDG_ROSTER_COMPONENT,
@@ -591,7 +532,7 @@ static int handle_remove(mdg_roster *r, const mdg_session *sender,
 
 static int handle_set(mdg_roster *r, const mdg_session *sender,
                       const sp_node *root, const sp_node *query,
-                      mdg_roster_result *out)
+                      mdg_out *out)
 {
     const sp_node *item;
     const char *jid_attr;
@@ -726,7 +667,7 @@ static int handle_set(mdg_roster *r, const mdg_session *sender,
         xmp_roster_item_free(&stored);
         return -1;
     }
-    fits = measure_against(item_node, MDG_ROSTER_ITEM_XML_MAX);
+    fits = mdg_sg_measure(item_node, MDG_ROSTER_ITEM_XML_MAX);
     mdg_sg_free(item_node);
     if (fits != 1) {
         if (fits == 0) {
@@ -762,7 +703,7 @@ static int handle_set(mdg_roster *r, const mdg_session *sender,
         xmp_roster_item_free(&stored);
         return -1;
     }
-    fits = measure_against(query_node, MDG_ROSTER_QUERY_XML_MAX);
+    fits = mdg_sg_measure(query_node, MDG_ROSTER_QUERY_XML_MAX);
     mdg_sg_free(query_node);
     xmp_roster_items_free(&items);
     if (fits != 1) {
@@ -794,18 +735,18 @@ static int handle_set(mdg_roster *r, const mdg_session *sender,
                              NULL);
     if (!result) {
         xmp_roster_item_free(&stored);
-        mdg_roster_result_free(out);
+        mdg_out_free(out);
         return -1;
     }
-    if (result_add(out, sender->conn, result) != 0) {
+    if (mdg_out_add(out, sender->conn, result) != 0) {
         mdg_sg_free(result);
         xmp_roster_item_free(&stored);
-        mdg_roster_result_free(out);
+        mdg_out_free(out);
         return -1;
     }
     if (push_to_owner_resources(r, sender, &stored, NULL, out) != 0) {
         xmp_roster_item_free(&stored);
-        mdg_roster_result_free(out);
+        mdg_out_free(out);
         return -1;
     }
     mdg_log(MDG_LOG_DEBUG, MDG_ROSTER_COMPONENT,
@@ -829,7 +770,7 @@ void mdg_roster_init(mdg_roster *r, xmp_persistence *store,
 }
 
 int mdg_roster_handle(mdg_roster *r, const mdg_session *sender,
-                      const sp_node *root, mdg_roster_result *out)
+                      const sp_node *root, mdg_out *out)
 {
     const char *type;
     const sp_node *query = NULL;
@@ -867,7 +808,7 @@ int mdg_roster_handle(mdg_roster *r, const mdg_session *sender,
 
         if (reject_error(out, sender, root, from, "cancel",
                          "service-unavailable", "no roster query") != 0) {
-            mdg_roster_result_free(out);
+            mdg_out_free(out);
             return -1;
         }
         return 0;

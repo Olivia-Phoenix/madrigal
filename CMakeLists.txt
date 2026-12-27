@@ -70,6 +70,7 @@ add_library(madrigal_core STATIC
     src/mdg_cli.c
     src/mdg_jid.c
     src/mdg_stanza.c
+    src/mdg_out.c
     src/mdg_registry.c
     src/mdg_roster.c
     src/mdg_router.c
