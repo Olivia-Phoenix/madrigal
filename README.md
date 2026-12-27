@@ -1,8 +1,9 @@
 # Madrigal
 
 Madrigal is a cross-platform XMPP chat server. This repository currently holds
-the c2s skeleton and the roster IQ slice (`madrigald`, library target
-`madrigal_core`, C prefix `mdg_`), built on `XmppConnection`, `xmpp-auth`,
+the c2s skeleton, the roster IQ slice and local presence/subscription flows
+(`madrigald`, library target `madrigal_core`, C prefix `mdg_`), built on
+`XmppConnection`, `xmpp-auth`,
 `xmpp-platform` (including its `xp_io` proactor), `xmpp-i18n`, `xmpp-sqlite`,
 `xmpp-crypto`, `xmpp-persistence`, `op_hashtable`, `StanzaParser` and
 `StanzaGenerator`. License: GPL-2.0-or-later.
@@ -16,27 +17,36 @@ the c2s skeleton and the roster IQ slice (`madrigald`, library target
   authenticate against `xmpp-auth`.
 - Resource binding (multiple resources per account) and an in-memory session
   registry of bound local full JIDs.
-- Raw IQ-only routing between bound local full JIDs, with RFC 6120 IQ errors.
+- IQ-only routing between bound local full JIDs, with RFC 6120 IQ errors.
   `get`/`set` addressed to the sender's own bare JID or with absent/empty `to`
   are dispatched to the server IQ path: `jabber:iq:roster` get/set/remove is
   served by the roster module with pushes to the account's active resources,
   while non-roster payloads keep the legacy `<service-unavailable/>` error.
-  `message` and `presence` are dropped and debug-logged; the ping is answered
-  by `XmppConnection`.
+  `jabber:client` `presence` is dispatched to the presence module before the
+  IQ router; `message` is dropped and debug-logged; the ping is answered by
+  `XmppConnection`.
+- Local 1:1 presence (available/unavailable broadcasts, directed presence,
+  probes, session-end unavailable) and local subscription management
+  (`subscribe`/`subscribed`/`unsubscribe`/`unsubscribed`, pending inbound
+  requests, roster-removal side effects) between accounts on the configured
+  domain.
 - Durable roster store in `madrigal_db` (`xmpp-persistence` schema v3); roster
   items and pending-subscription state survive server restart.
 - `madrigald` admin CLI for bootstrap and account creation/password reset.
 
-Out of scope for now: presence and subscription flows, roster versioning
-(XEP-0237), messaging, MAM, MUC, S2S, disco, self-registration, in-band
-commands, stream-management resumption, EXTERNAL/mTLS, virtual hosting,
-io_uring/IOCP proactor backends, worker pools, packaging and a command-line
-client. The roster store persists `subscription`/`ask`/pending-subscription
-state, but no presence is broadcast and removing an item has no subscription
-side effects yet. See the roadmap in
+Out of scope for now: pre-approval (the `approved` attribute and RFC 6121
+§3.4), offline presence storage, roster versioning (XEP-0237), messaging, MAM,
+MUC, S2S/federation, disco, self-registration, in-band commands,
+stream-management resumption, EXTERNAL/mTLS, virtual hosting, io_uring/IOCP
+proactor backends, worker pools, packaging and a command-line client. Live
+presence state is RAM-only; the roster store persists `subscription`/`ask` and
+pending-subscription state. See the roadmap in
 [`../Research/2026-12-26-madrigal-skeleton-design.md`](../Research/2026-12-26-madrigal-skeleton-design.md)
-§11 and the roster design
-[`../Research/2026-12-26-madrigal-roster-design.md`](../Research/2026-12-26-madrigal-roster-design.md).
+§11, the roster design
+[`../Research/2026-12-26-madrigal-roster-design.md`](../Research/2026-12-26-madrigal-roster-design.md)
+and the presence design
+[`../Research/2026-12-27-madrigal-presence-design.md`](../Research/2026-12-27-madrigal-presence-design.md)
+(plan: [`../Research/2026-12-27-madrigal-presence-plan.md`](../Research/2026-12-27-madrigal-presence-plan.md)).
 
 ## Build and test
 
@@ -81,7 +91,7 @@ cmake --preset win-debug; cmake --build --preset win-debug; ctest --preset win-d
 
 The whole workspace matrix is run with `../xmpp-build/scripts/run-tests.sh`
 (Linux) or `../xmpp-build/scripts/run-tests.ps1` (Windows); `madrigal` is the
-last runner item. The eleven CTest targets are:
+last runner item. The thirteen CTest targets are:
 
 | Test | Kind |
 | --- | --- |
@@ -89,13 +99,15 @@ last runner item. The eleven CTest targets are:
 | `mdg_auth` | unit: auth DB readiness, SCRAM lookup glue, admin check injection |
 | `mdg_cli_it` | integration: `madrigald` CLI subcommands, exit codes and server-mode config checks |
 | `mdg_jid` | unit: canonical JID handling and resource rules |
-| `mdg_stanza` | unit: `sp_node` → `sg_node` conversion and IQ errors |
+| `mdg_stanza` | unit: `sp_node` → `sg_node` conversion, presence/IQ builders and output list |
 | `mdg_registry` | unit: session reserve/commit/cancel/release/supersede and bare-JID visit |
 | `mdg_roster` | unit: roster IQ get/set/remove, pushes, validation and serialized budgets |
+| `mdg_presence` | unit: presence broadcast/directed/probe rules, subscription transitions, priority, budgets and removal side effects |
 | `mdg_router` | unit: IQ routing, server-addressed classification and error table |
 | `mdg_server_it` | integration: real loopback listeners, TLS, SASL, bind, shutdown |
 | `mdg_routing_it` | integration: end-to-end IQ routing between bound sessions |
 | `mdg_roster_it` | integration: roster IQ over loopback, multi-resource pushes, large roster and restart persistence |
+| `mdg_presence_it` | integration: presence and subscription flows over loopback, probes, errors, supersession and restart persistence |
 
 Focused run example: `ctest --preset linux-debug -R '^mdg_router$'`. The
 integration tests spawn the built `madrigald` on loopback with temporary auth
@@ -252,10 +264,117 @@ madrigald --config madrigal.conf
   server instance) to every **active** resource of the owner, including the
   requester, carrying the full stored item or a `subscription='remove'` item.
   Reserved sessions that have not reached bind readiness get no push. Removing
-  an item has no subscription/presence side effects; presence and subscription
-  flows, presence broadcast and policy enforcement (`msg.roster`,
-  `limit.roster_size`, `ceiling.roster_size` remain inert) are still out of
-  scope.
+  an item delegates to the presence module and performs the subscription side
+  effects described below. Policy enforcement (`msg.roster`,
+  `limit.roster_size`, `ceiling.roster_size`) remains inert.
+- **Presence (`jabber:client`):** presence from a bound active session may be
+  available (no `type`), `unavailable`, `subscribe`, `subscribed`,
+  `unsubscribe`, `unsubscribed` or `probe`; `type='error'` is dropped silently
+  and any other `type` gets `modify`/`bad-request`. A client-supplied `from`
+  must equal the bound full JID (`jid-malformed` when malformed,
+  `auth`/`not-authorized` when different). Presence errors go to the sender's
+  full JID, echo `id` when present and never echo the payload; `from` is the
+  sender's bare JID except for remote-target, nonexistent-subscribe, budget
+  and store-failure errors, which use the raw `to` when present. Malformed
+  `to` → `jid-malformed`, remote `to` →
+  `cancel`/`remote-server-not-found`, a local domain-only `to` is dropped
+  silently, and a nonexistent local target is dropped silently except
+  `subscribe`, which answers `cancel`/`service-unavailable`. Each accepted
+  stanza must serialize to at most `MDG_PRESENCE_XML_MAX` (32768) bytes with
+  `from`/`to` normalized, else `cancel`/`resource-constraint` with no state
+  change. Live presence state is RAM-only, keyed per bound session.
+  - **Available broadcast** (no `to`): updates the resource's live state and
+    stored last presence (payload preserved on relay, parsed priority stored).
+    The first available presence on a resource first receives the stored
+    presence of the account's other available resources, the current presence
+    of local contacts whose owner-roster item has `subscription` `to` or
+    `both`, and a minimal generated
+    `<presence type='subscribe' from='<contact>' to='<resource full>'
+    id='mdg-presence-<n>'/>` for each pending inbound request. It is then
+    echoed to every available resource of the account (including the sender)
+    and broadcast to available resources of local contacts whose roster item
+    has `subscription` `from` or `both`; remote roster contacts are skipped
+    with a debug log. Later broadcasts replace the stored presence and
+    re-broadcast without the initial extras. Priority is parsed from the first
+    direct `<priority>` child (optional sign plus decimal digits, saturating
+    to -128..127; missing or malformed → 0) and reset to 0 on unavailable.
+  - **Unavailable** (client `unavailable` or session end on close, error or
+    supersede): delivered once per recipient session to the account's own
+    available resources, subscribed contacts and still-recorded directed
+    targets; a client-sent `unavailable` preserves its payload, while generated
+    session-end copies are bare `<presence type='unavailable'/>`. A superseded
+    old session emits nothing when its replacement session is already
+    available.
+  - **Directed presence** (`to` local bare or full JID): available delivers to
+    the target's available resources (or the matching active, available full-JID
+    session) and records the canonical target in the resource's directed list
+    (cap `MDG_PRESENCE_DIRECTED_MAX` 1024 per resource; additional targets are
+    still delivered but not recorded) only when at least one resource received
+    it; own bare/full targets are delivered but never recorded. `unavailable`
+    delivers and removes an equal directed entry.
+  - **Probes** (`type='probe'`, `to` required, else `bad-request`): a bare
+    local target whose roster item for the prober has `subscription` `from`
+    or `both` returns each available resource's stored presence (or one
+    generated unavailable from the bare target when it has no available
+    resource); a full-JID target authorized by subscription or by directed
+    presence returns bare available presence (no children) when the matching
+    resource is active and available, else one generated unavailable from the
+    bare target. An unauthorized probe runs the inbound
+    `unsubscribed` transition on the prober's item and, if visible state
+    changes, delivers `<presence type='unsubscribed'/>` then pushes the updated
+    item. Replies go to the prober's available resources with `to` = prober
+    bare JID; self-probes follow the same rules.
+- **Subscriptions:** `subscribe`/`subscribed`/`unsubscribe`/`unsubscribed`
+  between accounts on the configured domain follow the RFC 6121 Appendix A bit
+  state machine (`to`, `from`, `ask`, pending inbound). One write transaction
+  loads both accounts' states, applies the outbound rule to the sender and the
+  inbound rule to the recipient (or the auto-approval path below), checks
+  roster budgets, commits, and only then emits in the documented order:
+  notification copies to available resources, roster pushes
+  (`id='mdg-roster-push-<n>'`) to every active resource of each changed
+  account, and stored-presence or generated unavailable notifications.
+  Reserved but not yet available sessions receive roster pushes but no
+  presence notifications. Full-JID local targets are treated as their bare
+  JID. A `subscribe` to a nonexistent active local account answers
+  `service-unavailable`; `subscribed`/`unsubscribe`/`unsubscribed` to a
+  nonexistent target are dropped silently; remote targets answer
+  `remote-server-not-found` with no state change; missing or empty `to`
+  answers `bad-request`.
+  - **Auto-approval:** a `subscribe` to a local contact that already has the
+    `from` bit does not create a pending request; the sender's state is
+    updated to `to`, pushed when changed, and answered with a generated
+    `subscribed` from the target plus the target's stored presence. A
+    `subscribe` when the sender already has `to` leaves the sender's item
+    unchanged (no sender push) while still being delivered to the recipient.
+  - **Pending inbound:** a delivered `subscribe` request is stored in
+    `roster_pending_in` and re-delivered only when the account next sends
+    initial presence, once per pending row per newly available resource, as a
+    minimal generated `<presence type='subscribe' id='mdg-presence-<n>'/>`
+    without the original `status`/extensions (schema stays v3). Approval,
+    denial, inbound `unsubscribe`, roster removal and self-subscription clear
+    the row.
+  - **Self-subscription:** `subscribe` to the own bare/full JID creates or
+    updates the self item to `both`; `subscribed` converts `ask` into `to`;
+    `unsubscribe`/`unsubscribed` clear `to`/`from`/`ask` and any self pending
+    row; no presence stanzas are emitted, only roster pushes when changed.
+  - **Roster removal side effects:** removing an item runs the subscription
+    effects in the same write transaction: `to`/`ask` send generated
+    `unsubscribe` to the contact and clear its pending row/state, `from` emits
+    generated unavailable from the sender's available resources followed by
+    `unsubscribed`, and a pending inbound request is denied with `unsubscribed`
+    and its row cleared; each step pushes any visibly changed contact item.
+    Remote contacts, nonexistent accounts and the self item get only the
+    roster result IQ and remove pushes.
+  - **Atomicity and budgets:** presence and subscription handling changes no
+    live or store state until all reads and `xa_account_exists` lookups
+    succeed and the transaction commits. Roster writes on the presence path
+    are measured against the roster item/query budgets inside the transaction:
+    overflow rolls back and answers `cancel`/`resource-constraint`; store or
+    account-lookup failure rolls back and answers
+    `wait`/`internal-server-error`, with no broadcast or push besides the
+    error. Pre-approval (`approved` attribute / RFC 6121 §3.4) is unsupported,
+    a client-set `approved` roster attribute is ignored, and a `subscribed`
+    with no pending inbound request is ignored.
 - **Budgets and staging:** roster name and group limits apply to raw bytes
   (1024 each) and at most 64 distinct groups; serialized output is additionally
   bounded: an `<item xmlns='jabber:iq:roster' …>` must fit 8192 bytes and the
@@ -264,7 +383,11 @@ madrigald --config madrigal.conf
   `wait`/`<resource-constraint/>` (no pushes, roster unchanged); a get whose
   stored roster still exceeds the query budget (only reachable by out-of-band
   database edits) is answered with `wait`/`<internal-server-error/>` plus an
-  error log, never a partial roster. Each connection encodes into a 64 KiB
+  error log, never a partial roster. Presence stanzas are bounded by
+  `MDG_PRESENCE_XML_MAX` (32768 bytes) after `from`/`to` normalization;
+  rewriting those JIDs adds at most about 6 KiB, leaving headroom in the
+  staging buffer, and generated roster pushes are bounded by the roster item
+  budget. Each connection encodes into a 64 KiB
   staging buffer (`MDG_SRV_XM_OUT_CAP`); a stanza that still does not fit is
   dropped with an error log by `mdg_conn_deliver` instead of closing the
   recipient.
@@ -273,15 +396,19 @@ madrigald --config madrigal.conf
   1024, `MDG_JID_MAX` 3073; roster `MDG_ROSTER_NAME_MAX` 1024 bytes,
   `MDG_ROSTER_GROUP_MAX` 1024 bytes, `MDG_ROSTER_GROUPS_MAX` 64,
   `MDG_ROSTER_ITEM_XML_MAX` 8192 bytes, `MDG_ROSTER_QUERY_XML_MAX` 32768
-  bytes; staging buffer `MDG_SRV_XM_OUT_CAP` 64 KiB.
+  bytes; presence `MDG_PRESENCE_XML_MAX` 32768 bytes and
+  `MDG_PRESENCE_DIRECTED_MAX` 1024 directed targets per resource; staging
+  buffer `MDG_SRV_XM_OUT_CAP` 64 KiB.
 
 The skeleton design document
 [`../Research/2026-12-26-madrigal-skeleton-design.md`](../Research/2026-12-26-madrigal-skeleton-design.md)
 is the reference for the base behavior specification and roadmap; the roster
 slice is specified in
-[`../Research/2026-12-26-madrigal-roster-design.md`](../Research/2026-12-26-madrigal-roster-design.md).
-The roster IQ slice and durable roster store (schema v3) are implemented; later
-slices cover presence and subscription flows (using the stored
-`subscription`/`ask`/pending state), messaging/MAM, MUC, S2S, disco, virtual
-hosting, worker pool, io_uring/IOCP proactor backends, packaging, policy
-enforcement and more.
+[`../Research/2026-12-26-madrigal-roster-design.md`](../Research/2026-12-26-madrigal-roster-design.md);
+the presence and subscription slice is specified in
+[`../Research/2026-12-27-madrigal-presence-design.md`](../Research/2026-12-27-madrigal-presence-design.md)
+(plan: [`../Research/2026-12-27-madrigal-presence-plan.md`](../Research/2026-12-27-madrigal-presence-plan.md)).
+The roster IQ slice, durable roster store (schema v3) and local presence and
+subscription flows are implemented; later slices cover messaging/MAM, MUC,
+S2S, disco, virtual hosting, worker pool, io_uring/IOCP proactor backends,
+packaging, policy enforcement, pre-approval, offline presence and more.
