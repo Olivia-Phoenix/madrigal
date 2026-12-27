@@ -449,6 +449,10 @@ static void test_dual_stack_and_auth(void)
     xp_io *loop = NULL;
     mdg_tc *v4admin = NULL;
     mdg_tc *v6admin = NULL;
+    mdg_tc *sha1 = NULL;
+    mdg_tc *sha1plus = NULL;
+    mdg_tc *sha1bad = NULL;
+    mdg_tc *plain = NULL;
     mdg_tc *wrongpw = NULL;
     mdg_tc *unknown = NULL;
     mdg_tc *disabled = NULL;
@@ -493,6 +497,49 @@ static void test_dual_stack_and_auth(void)
                 CHECK(is_scram_sha256_mech(mdg_tc_mech(v6admin)));
             }
 
+            sha1 = new_client(loop);
+            if (sha1) {
+                mdg_tc_set_mechanism(sha1, "SCRAM-SHA-1");
+            }
+            if (sha1 && client_connect(sha1, "127.0.0.1", v4, "admin",
+                                       "adminpw", "s1",
+                                       "pinned sha1") == 0 &&
+                expect_ready(sha1, "pinned sha1", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(sha1), "admin@example.test/s1") == 0);
+                CHECK(mdg_tc_mech(sha1) == XM_SASL_SCRAM_SHA_1);
+            }
+            sha1plus = new_client(loop);
+            if (sha1plus) {
+                mdg_tc_set_mechanism(sha1plus, "SCRAM-SHA-1-PLUS");
+            }
+            if (sha1plus &&
+                client_connect(sha1plus, "127.0.0.1", v4, "admin", "adminpw",
+                               "s2", "pinned sha1-plus") == 0 &&
+                expect_ready(sha1plus, "pinned sha1-plus", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(sha1plus), "admin@example.test/s2") ==
+                      0);
+                CHECK(mdg_tc_mech(sha1plus) == XM_SASL_SCRAM_SHA_1_PLUS);
+            }
+            sha1bad = new_client(loop);
+            if (sha1bad) {
+                mdg_tc_set_mechanism(sha1bad, "SCRAM-SHA-1");
+            }
+            if (sha1bad &&
+                client_connect(sha1bad, "127.0.0.1", v4, "admin", "wrongpw",
+                               "s3", "pinned sha1 bad password") == 0) {
+                expect_login_failure(sha1bad, "pinned sha1 bad password");
+                CHECK(mdg_tc_mech(sha1bad) == XM_SASL_SCRAM_SHA_1);
+            }
+            plain = new_client(loop);
+            if (plain) {
+                mdg_tc_set_mechanism(plain, "PLAIN");
+            }
+            if (plain &&
+                client_connect(plain, "127.0.0.1", v4, "admin", "adminpw",
+                               "s4", "pinned plain") == 0) {
+                expect_login_failure(plain, "pinned plain");
+            }
+
             wrongpw = new_client(loop);
             if (wrongpw &&
                 client_connect(wrongpw, "127.0.0.1", v4, "admin", "wrongpw",
@@ -515,6 +562,10 @@ static void test_dual_stack_and_auth(void)
     }
     mdg_tc_destroy(v4admin);
     mdg_tc_destroy(v6admin);
+    mdg_tc_destroy(sha1);
+    mdg_tc_destroy(sha1plus);
+    mdg_tc_destroy(sha1bad);
+    mdg_tc_destroy(plain);
     mdg_tc_destroy(wrongpw);
     mdg_tc_destroy(unknown);
     mdg_tc_destroy(disabled);

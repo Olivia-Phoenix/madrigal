@@ -66,6 +66,10 @@ int mdg_tc_send_stanza(mdg_tc *tc, const sg_node *root);
  * output before the server's outbound queue cap is reached. */
 void mdg_tc_disable_stream_management(mdg_tc *tc);
 
+/* Pins the SASL mechanism for the next connect (e.g. "SCRAM-SHA-1");
+ * call before mdg_tc_connect. NULL or "" restores the default order. */
+void mdg_tc_set_mechanism(mdg_tc *tc, const char *mechanism);
+
 /* Waits up to timeout_ms for the next inbound top-level stanza and removes it
  * from the queue. Returns 1 and stores an owned deep copy in *out (free with
  * mdg_tc_stanza_free), 0 on timeout, -1 when the connection ended before
