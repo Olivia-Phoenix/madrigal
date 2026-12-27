@@ -507,6 +507,7 @@ static void fixture_init(fixture *f)
     mdg_roster_init(&f->roster, f->store, f->reg, "example.test");
     mdg_presence_init(&f->presence, f->store, f->auth, f->reg, &f->roster,
                       "example.test");
+    mdg_roster_set_presence(&f->roster, &f->presence);
 }
 
 static void fixture_destroy(fixture *f)
@@ -1265,6 +1266,122 @@ static void check_roster_push_auto(const mdg_out_item *it, const void *conn,
         }
     }
     mdg_sp_free(t);
+}
+
+static void check_roster_result(const mdg_out_item *it, const void *conn,
+                                const char *id, const char *from,
+                                const char *to)
+{
+    sp_node *t;
+
+    CHECK(it != NULL);
+    if (!it) {
+        return;
+    }
+    CHECK(it->conn == conn);
+    t = out_tree(it);
+    CHECK(t != NULL);
+    if (!t) {
+        return;
+    }
+    CHECK_STR(t->ns, "jabber:client");
+    CHECK_STR(t->local, "iq");
+    CHECK_STR(mdg_sp_attr(t, "type"), "result");
+    if (id) {
+        CHECK_STR(mdg_sp_attr(t, "id"), id);
+    } else {
+        CHECK(mdg_sp_attr(t, "id") == NULL);
+    }
+    CHECK_STR(mdg_sp_attr(t, "from"), from);
+    CHECK_STR(mdg_sp_attr(t, "to"), to);
+    CHECK(t->child_count == 1);
+    if (t->child_count == 1) {
+        const sp_node *q = &t->children[0];
+
+        CHECK_STR(q->ns, "jabber:iq:roster");
+        CHECK_STR(q->local, "query");
+        CHECK(q->child_count == 0);
+    }
+    mdg_sp_free(t);
+}
+
+static void check_remove_error(const mdg_out_item *it, const void *conn,
+                               const char *err_type, const char *condition,
+                               const char *from, const char *to,
+                               const char *id, const char *contact)
+{
+    sp_node *t;
+
+    CHECK(it != NULL);
+    if (!it) {
+        return;
+    }
+    CHECK(it->conn == conn);
+    t = out_tree(it);
+    CHECK(t != NULL);
+    if (!t) {
+        return;
+    }
+    CHECK_STR(t->ns, "jabber:client");
+    CHECK_STR(t->local, "iq");
+    CHECK_STR(mdg_sp_attr(t, "type"), "error");
+    CHECK_STR(mdg_sp_attr(t, "id"), id);
+    CHECK_STR(mdg_sp_attr(t, "from"), from);
+    CHECK_STR(mdg_sp_attr(t, "to"), to);
+    CHECK(t->child_count == 2);
+    if (t->child_count == 2) {
+        const sp_node *q = &t->children[0];
+        const sp_node *errn = &t->children[1];
+
+        CHECK_STR(q->ns, "jabber:iq:roster");
+        CHECK_STR(q->local, "query");
+        CHECK(q->child_count == 1);
+        if (q->child_count == 1) {
+            const sp_node *item = &q->children[0];
+
+            CHECK_STR(item->ns, "jabber:iq:roster");
+            CHECK_STR(item->local, "item");
+            CHECK_STR(mdg_sp_attr(item, "jid"), contact);
+            CHECK_STR(mdg_sp_attr(item, "subscription"), "remove");
+        }
+        CHECK_STR(errn->ns, "jabber:client");
+        CHECK_STR(errn->local, "error");
+        CHECK_STR(mdg_sp_attr(errn, "type"), err_type);
+        CHECK(errn->child_count == 1);
+        if (errn->child_count == 1) {
+            const sp_node *c = &errn->children[0];
+
+            CHECK_STR(c->ns, STANZAS_NS);
+            CHECK_STR(c->local, condition);
+        }
+    }
+    mdg_sp_free(t);
+}
+
+static void check_alice_remove_pushes(const mdg_out_item *items,
+                                      const fixture *f, const char *contact)
+{
+    char ids[2][48];
+    size_t i;
+
+    CHECK(items[0].conn == &f->conn_alice_r1 ||
+          items[0].conn == &f->conn_alice_r2);
+    CHECK(items[1].conn == &f->conn_alice_r1 ||
+          items[1].conn == &f->conn_alice_r2);
+    CHECK(items[0].conn != items[1].conn);
+    for (i = 0; i < 2; i++) {
+        const char *to = items[i].conn == &f->conn_alice_r1
+                             ? "alice@example.test/r1"
+                             : "alice@example.test/r2";
+
+        check_roster_push_auto(&items[i], items[i].conn,
+                               "alice@example.test", to, contact, "remove",
+                               0, ids[i], sizeof ids[i]);
+    }
+    CHECK((strcmp(ids[0], "mdg-roster-push-1") == 0 &&
+           strcmp(ids[1], "mdg-roster-push-2") == 0) ||
+          (strcmp(ids[0], "mdg-roster-push-2") == 0 &&
+           strcmp(ids[1], "mdg-roster-push-1") == 0));
 }
 
 /* Sets owner's item contact to `target_len` serialized bytes. Uses a
@@ -4547,6 +4664,37 @@ static void test_subscription_targets(void)
     mdg_out_free(&res);
     CHECK(roster_item_count(&f, "alice@example.test") == 0);
 
+    /* Local domain-only to drops silently; missing to errors for other types. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='subscribe' id='dd1' to='example.test'/>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    {
+        static const char *types[] = {"subscribed", "unsubscribe",
+                                      "unsubscribed"};
+        size_t ti;
+
+        for (ti = 0; ti < sizeof types / sizeof types[0]; ti++) {
+            char xml[160];
+            char id[16];
+
+            snprintf(id, sizeof id, "mt%u", (unsigned)(ti + 1));
+            snprintf(xml, sizeof xml, "<presence type='%s' id='%s'/>",
+                     types[ti], id);
+            CHECK(presence_handle_xml(&f, f.alice_r1, xml, &res) == 0);
+            CHECK(res.count == 1);
+            if (res.count == 1) {
+                check_error_item(&res.items[0], &f.conn_alice_r1, "modify",
+                                 "bad-request", "alice@example.test",
+                                 "alice@example.test/r1", id);
+            }
+            mdg_out_free(&res);
+        }
+    }
+    CHECK(roster_item_count(&f, "alice@example.test") == 0);
+
     /* Full local target behaves as bare, copy to = bare target. */
     CHECK(presence_handle_xml(
               &f, f.alice_r1,
@@ -4747,6 +4895,454 @@ static void test_store_failure_atomicity(void)
     fixture_destroy(&f);
 }
 
+/* ---- roster removal side effects --------------------------------------- */
+
+static const char *remove_bob_xml(const char *id)
+{
+    static char buf[512];
+
+    snprintf(buf, sizeof buf,
+             "<iq type='set' id='%s'><query xmlns='jabber:iq:roster'>"
+             "<item jid='bob@example.test' subscription='remove'/>"
+             "</query></iq>",
+             id);
+    return buf;
+}
+
+static void test_remove_plain(void)
+{
+    fixture f;
+    mdg_out res;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_NONE, 0);
+    seed_item(&f, "bob@example.test", "alice@example.test",
+              XMP_ROSTER_NONE, 0);
+    make_available(&f, f.bob_r1);
+
+    CHECK(roster_handle_xml(&f, f.alice_r1, remove_bob_xml("rmp"), &res) == 0);
+    CHECK(res.count == 3);
+    if (res.count == 3) {
+        check_roster_result(&res.items[0], &f.conn_alice_r1, "rmp",
+                            "alice@example.test", "alice@example.test/r1");
+        check_alice_remove_pushes(&res.items[1], &f, "bob@example.test");
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 3);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "bob@example.test", "alice@example.test", 0);
+    fixture_destroy(&f);
+}
+
+static void test_remove_to(void)
+{
+    fixture f;
+    mdg_out res;
+    char id[48];
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test", XMP_ROSTER_TO, 0);
+    seed_item(&f, "bob@example.test", "alice@example.test", XMP_ROSTER_FROM,
+              0);
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.bob_r1);
+
+    CHECK(roster_handle_xml(&f, f.alice_r1, remove_bob_xml("rmt"), &res) ==
+          0);
+    CHECK(res.count == 6);
+    if (res.count == 6) {
+        check_roster_result(&res.items[0], &f.conn_alice_r1, "rmt",
+                            "alice@example.test", "alice@example.test/r1");
+        check_alice_remove_pushes(&res.items[1], &f, "bob@example.test");
+        check_simple_presence(&res.items[3], &f.conn_bob_r1, "unsubscribe",
+                              "alice@example.test", "bob@example.test", NULL);
+        check_roster_push_auto(&res.items[4], &f.conn_bob_r1,
+                               "bob@example.test", "bob@example.test/r1",
+                               "alice@example.test", "none", 0, id,
+                               sizeof id);
+        CHECK_STR(id, "mdg-roster-push-3");
+        check_generated_unavailable(&res.items[5], &f.conn_alice_r1,
+                                    "bob@example.test/r1",
+                                    "alice@example.test");
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 4);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "bob@example.test", "alice@example.test", 0);
+    fixture_destroy(&f);
+}
+
+static void test_remove_from(void)
+{
+    fixture f;
+    mdg_out res;
+    char id[48];
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test", XMP_ROSTER_FROM,
+              0);
+    seed_item(&f, "bob@example.test", "alice@example.test", XMP_ROSTER_TO, 0);
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.bob_r1);
+
+    CHECK(roster_handle_xml(&f, f.alice_r1, remove_bob_xml("rmfr"), &res) ==
+          0);
+    CHECK(res.count == 6);
+    if (res.count == 6) {
+        check_roster_result(&res.items[0], &f.conn_alice_r1, "rmfr",
+                            "alice@example.test", "alice@example.test/r1");
+        check_alice_remove_pushes(&res.items[1], &f, "bob@example.test");
+        check_generated_unavailable(&res.items[3], &f.conn_bob_r1,
+                                    "alice@example.test/r1",
+                                    "bob@example.test");
+        check_simple_presence(&res.items[4], &f.conn_bob_r1, "unsubscribed",
+                              "alice@example.test", "bob@example.test", NULL);
+        check_roster_push_auto(&res.items[5], &f.conn_bob_r1,
+                               "bob@example.test", "bob@example.test/r1",
+                               "alice@example.test", "none", 0, id,
+                               sizeof id);
+        CHECK_STR(id, "mdg-roster-push-3");
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 4);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+    fixture_destroy(&f);
+}
+
+static void test_remove_both(void)
+{
+    fixture f;
+    mdg_out res;
+    char id[48];
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test", XMP_ROSTER_BOTH,
+              0);
+    seed_item(&f, "bob@example.test", "alice@example.test", XMP_ROSTER_BOTH,
+              0);
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.bob_r1);
+
+    CHECK(roster_handle_xml(&f, f.alice_r1, remove_bob_xml("rmb"), &res) ==
+          0);
+    CHECK(res.count == 9);
+    if (res.count == 9) {
+        check_roster_result(&res.items[0], &f.conn_alice_r1, "rmb",
+                            "alice@example.test", "alice@example.test/r1");
+        check_alice_remove_pushes(&res.items[1], &f, "bob@example.test");
+        check_simple_presence(&res.items[3], &f.conn_bob_r1, "unsubscribe",
+                              "alice@example.test", "bob@example.test", NULL);
+        check_roster_push_auto(&res.items[4], &f.conn_bob_r1,
+                               "bob@example.test", "bob@example.test/r1",
+                               "alice@example.test", "to", 0, id,
+                               sizeof id);
+        CHECK_STR(id, "mdg-roster-push-3");
+        check_generated_unavailable(&res.items[5], &f.conn_alice_r1,
+                                    "bob@example.test/r1",
+                                    "alice@example.test");
+        check_generated_unavailable(&res.items[6], &f.conn_bob_r1,
+                                    "alice@example.test/r1",
+                                    "bob@example.test");
+        check_simple_presence(&res.items[7], &f.conn_bob_r1, "unsubscribed",
+                              "alice@example.test", "bob@example.test", NULL);
+        check_roster_push_auto(&res.items[8], &f.conn_bob_r1,
+                               "bob@example.test", "bob@example.test/r1",
+                               "alice@example.test", "none", 0, id,
+                               sizeof id);
+        CHECK_STR(id, "mdg-roster-push-4");
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 5);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+    fixture_destroy(&f);
+}
+
+static void test_remove_ask(void)
+{
+    fixture f;
+    mdg_out res;
+
+    /* Ask only, contact has no item: pending row cleared, unsubscribe sent. */
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_NONE, 1);
+    seed_pending(&f, "bob@example.test", "alice@example.test", 1);
+    make_available(&f, f.bob_r1);
+
+    CHECK(roster_handle_xml(&f, f.alice_r1, remove_bob_xml("rma1"), &res) ==
+          0);
+    CHECK(res.count == 4);
+    if (res.count == 4) {
+        check_roster_result(&res.items[0], &f.conn_alice_r1, "rma1",
+                            "alice@example.test", "alice@example.test/r1");
+        check_alice_remove_pushes(&res.items[1], &f, "bob@example.test");
+        check_simple_presence(&res.items[3], &f.conn_bob_r1, "unsubscribe",
+                              "alice@example.test", "bob@example.test", NULL);
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 3);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "bob@example.test", "alice@example.test", 0);
+    CHECK(pending_count(&f, "bob@example.test") == 0);
+    fixture_destroy(&f);
+
+    /* Contact has a none item plus pending row: pending cleared silently. */
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_NONE, 1);
+    seed_item(&f, "bob@example.test", "alice@example.test", XMP_ROSTER_NONE,
+              0);
+    seed_pending(&f, "bob@example.test", "alice@example.test", 1);
+    make_available(&f, f.bob_r1);
+
+    CHECK(roster_handle_xml(&f, f.alice_r1, remove_bob_xml("rma2"), &res) ==
+          0);
+    CHECK(res.count == 4);
+    if (res.count == 4) {
+        check_roster_result(&res.items[0], &f.conn_alice_r1, "rma2",
+                            "alice@example.test", "alice@example.test/r1");
+        check_alice_remove_pushes(&res.items[1], &f, "bob@example.test");
+        check_simple_presence(&res.items[3], &f.conn_bob_r1, "unsubscribe",
+                              "alice@example.test", "bob@example.test", NULL);
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 3);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "bob@example.test", "alice@example.test", 0);
+    CHECK(pending_count(&f, "bob@example.test") == 0);
+    fixture_destroy(&f);
+}
+
+static void test_remove_pending_in_only(void)
+{
+    fixture f;
+    mdg_out res;
+    char id[48];
+
+    /* Contact asked for a subscription (ask=1): denied and pushed. */
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_NONE, 0);
+    seed_pending(&f, "alice@example.test", "bob@example.test", 1);
+    seed_item(&f, "bob@example.test", "alice@example.test", XMP_ROSTER_NONE,
+              1);
+    make_available(&f, f.bob_r1);
+
+    CHECK(roster_handle_xml(&f, f.alice_r1, remove_bob_xml("rpi1"), &res) ==
+          0);
+    CHECK(res.count == 5);
+    if (res.count == 5) {
+        check_roster_result(&res.items[0], &f.conn_alice_r1, "rpi1",
+                            "alice@example.test", "alice@example.test/r1");
+        check_alice_remove_pushes(&res.items[1], &f, "bob@example.test");
+        check_simple_presence(&res.items[3], &f.conn_bob_r1, "unsubscribed",
+                              "alice@example.test", "bob@example.test", NULL);
+        check_roster_push_auto(&res.items[4], &f.conn_bob_r1,
+                               "bob@example.test", "bob@example.test/r1",
+                               "alice@example.test", "none", 0, id,
+                               sizeof id);
+        CHECK_STR(id, "mdg-roster-push-3");
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 4);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "alice@example.test", "bob@example.test", 0);
+    CHECK(pending_count(&f, "alice@example.test") == 0);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+    fixture_destroy(&f);
+
+    /* Contact has no state at all: pending row cleared, nothing delivered. */
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_NONE, 0);
+    seed_pending(&f, "alice@example.test", "bob@example.test", 1);
+    make_available(&f, f.bob_r1);
+
+    CHECK(roster_handle_xml(&f, f.alice_r1, remove_bob_xml("rpi2"), &res) ==
+          0);
+    CHECK(res.count == 3);
+    if (res.count == 3) {
+        check_roster_result(&res.items[0], &f.conn_alice_r1, "rpi2",
+                            "alice@example.test", "alice@example.test/r1");
+        check_alice_remove_pushes(&res.items[1], &f, "bob@example.test");
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 3);
+    check_pending(&f, "alice@example.test", "bob@example.test", 0);
+    CHECK(pending_count(&f, "alice@example.test") == 0);
+    check_item_state(&f, "bob@example.test", "alice@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    fixture_destroy(&f);
+}
+
+static void test_remove_self(void)
+{
+    fixture f;
+    mdg_out res;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "alice@example.test",
+              XMP_ROSTER_BOTH, 0);
+    seed_pending(&f, "alice@example.test", "alice@example.test", 1);
+
+    CHECK(roster_handle_xml(
+              &f, f.alice_r1,
+              "<iq type='set' id='rms'><query xmlns='jabber:iq:roster'>"
+              "<item jid='alice@example.test' subscription='remove'/>"
+              "</query></iq>",
+              &res) == 0);
+    CHECK(res.count == 3);
+    if (res.count == 3) {
+        check_roster_result(&res.items[0], &f.conn_alice_r1, "rms",
+                            "alice@example.test", "alice@example.test/r1");
+        check_alice_remove_pushes(&res.items[1], &f, "alice@example.test");
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 3);
+    check_item_state(&f, "alice@example.test", "alice@example.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    check_pending(&f, "alice@example.test", "alice@example.test", 0);
+    CHECK(pending_count(&f, "alice@example.test") == 0);
+    fixture_destroy(&f);
+}
+
+static void test_remove_unknown_and_remote(void)
+{
+    fixture f;
+    mdg_out res;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+
+    CHECK(roster_handle_xml(
+              &f, f.alice_r1,
+              "<iq type='set' id='rmu'><query xmlns='jabber:iq:roster'>"
+              "<item jid='ghost@example.test' subscription='remove'/>"
+              "</query></iq>",
+              &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_remove_error(&res.items[0], &f.conn_alice_r1, "cancel",
+                           "item-not-found", "alice@example.test",
+                           "alice@example.test/r1", "rmu",
+                           "ghost@example.test");
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 1);
+    CHECK(roster_item_count(&f, "alice@example.test") == 0);
+
+    seed_item(&f, "alice@example.test", "bob@other.test", XMP_ROSTER_NONE, 0);
+    CHECK(roster_handle_xml(
+              &f, f.alice_r1,
+              "<iq type='set' id='rmr'><query xmlns='jabber:iq:roster'>"
+              "<item jid='bob@other.test' subscription='remove'/>"
+              "</query></iq>",
+              &res) == 0);
+    CHECK(res.count == 3);
+    if (res.count == 3) {
+        check_roster_result(&res.items[0], &f.conn_alice_r1, "rmr",
+                            "alice@example.test", "alice@example.test/r1");
+        check_alice_remove_pushes(&res.items[1], &f, "bob@other.test");
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 3);
+    check_item_state(&f, "alice@example.test", "bob@other.test", 0,
+                     XMP_ROSTER_NONE, 0);
+    fixture_destroy(&f);
+}
+
+static void test_remove_store_failure(void)
+{
+    fixture f;
+    mdg_presence bad;
+    mdg_out res;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_NONE, 0);
+    mdg_presence_init(&bad, NULL, f.auth, f.reg, &f.roster, "example.test");
+    mdg_roster_set_presence(&f.roster, &bad);
+
+    CHECK(roster_handle_xml(&f, f.alice_r1, remove_bob_xml("rmf"), &res) ==
+          0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_remove_error(&res.items[0], &f.conn_alice_r1, "wait",
+                           "internal-server-error", "alice@example.test",
+                           "alice@example.test/r1", "rmf",
+                           "bob@example.test");
+    }
+    mdg_out_free(&res);
+    CHECK(f.roster.push_id == 1);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_NONE, 0);
+    mdg_roster_set_presence(&f.roster, &f.presence);
+    mdg_presence_destroy(&bad);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_outbound_table();
@@ -4780,6 +5376,15 @@ int main(void)
     test_subscription_targets();
     test_budget_rejection();
     test_store_failure_atomicity();
+    test_remove_plain();
+    test_remove_to();
+    test_remove_from();
+    test_remove_both();
+    test_remove_ask();
+    test_remove_pending_in_only();
+    test_remove_self();
+    test_remove_unknown_and_remote();
+    test_remove_store_failure();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

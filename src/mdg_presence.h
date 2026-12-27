@@ -39,6 +39,14 @@ int mdg_presence_handle(mdg_presence *p, const mdg_session *sender,
 int mdg_presence_session_end(mdg_presence *p, const mdg_session *session,
                              mdg_out *out);
 
+/* Roster removal with subscription side effects (spec 3.3.5). Called by
+ * mdg_roster when presence is wired; appends the result IQ, remove pushes and
+ * side-effect notifications to out in emission order. Returns 0 or -1 on
+ * allocation failure. */
+int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
+                               const mdg_session *sender, const sp_node *root,
+                               const char *canonical_contact, mdg_out *out);
+
 typedef struct {
     unsigned char to, from, ask, pending_in;
 } mdg_sub_bits;

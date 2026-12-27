@@ -2,6 +2,7 @@
 
 #include "mdg_jid.h"
 #include "mdg_log.h"
+#include "mdg_presence.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -584,6 +585,10 @@ static int handle_set(mdg_roster *r, const mdg_session *sender,
     }
     contact = parsed.bare;
     if (sub_attr) {
+        if (r->presence != NULL) {
+            return mdg_presence_roster_remove(r->presence, r, sender, root,
+                                              contact, out);
+        }
         return handle_remove(r, sender, root, contact, out);
     }
 
