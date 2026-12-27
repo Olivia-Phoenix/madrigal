@@ -27,6 +27,18 @@ void mdg_presence_init(mdg_presence *p, xmp_persistence *store, xa_db *auth_db,
 void mdg_presence_destroy(mdg_presence *p);
 int mdg_presence_parse_priority(const sp_node *root);
 
+/* Client-originated jabber:client presence from an active session. Appends
+ * stanzas to out in emission order; returns 0 or -1 on allocation failure
+ * (out may hold partial items; caller frees). */
+int mdg_presence_handle(mdg_presence *p, const mdg_session *sender,
+                        const sp_node *root, mdg_out *out);
+
+/* The bound session is being released. Emits the generated unavailable
+ * broadcast/direct to out and drops the session's live state. Idempotent for
+ * an unknown session. */
+int mdg_presence_session_end(mdg_presence *p, const mdg_session *session,
+                             mdg_out *out);
+
 typedef struct {
     unsigned char to, from, ask, pending_in;
 } mdg_sub_bits;

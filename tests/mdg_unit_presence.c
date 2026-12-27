@@ -1,12 +1,18 @@
 #include "mdg_presence.h"
 
+#include "mdg_auth.h"
 #include "mdg_registry.h"
 #include "mdg_roster.h"
+#include "mdg_stanza.h"
 #include "mdg_test_support.h"
+#include "stanza_generator.h"
 #include "stanza_parser.h"
+#include "xmpp_i18n.h"
 #include "xmpp_persistence.h"
 #include "xmpp_persistence_sqlite.h"
+#include "xmpp_platform.h"
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +23,18 @@ static int g_failures = 0;
     do {                                                                      \
         if (!(cond)) {                                                        \
             fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
+            g_failures++;                                                     \
+        }                                                                     \
+    } while (0)
+
+#define CHECK_STR(actual, expected)                                           \
+    do {                                                                      \
+        const char *a_ = (actual);                                            \
+        const char *e_ = (expected);                                          \
+        if (!a_ || strcmp(a_, e_) != 0) {                                     \
+            fprintf(stderr,                                                   \
+                    "FAIL %s:%d: %s == \"%s\", expected \"%s\"\n", __FILE__,  \
+                    __LINE__, #actual, a_ ? a_ : "(null)", e_);               \
             g_failures++;                                                     \
         }                                                                     \
     } while (0)
@@ -372,12 +390,1403 @@ static void test_init_destroy(void)
     mdg_test_remove_dir(dir);
 }
 
+/* ---- live presence fixture and helpers --------------------------------- */
+
+#define STANZAS_NS "urn:ietf:params:xml:ns:xmpp-stanzas"
+
+typedef struct {
+    char dir[MDG_TEST_PATH_MAX];
+    char db_path[MDG_TEST_PATH_MAX];
+    char auth_path[MDG_TEST_PATH_MAX];
+    xmp_persistence *store;
+    xa_db *auth;
+    mdg_registry *reg;
+    mdg_session *alice_r1;
+    mdg_session *alice_r2;
+    mdg_session *bob_r1;
+    mdg_session *carol_r1;
+    int conn_alice_r1;
+    int conn_alice_r2;
+    int conn_bob_r1;
+    int conn_carol_r1;
+    mdg_roster roster;
+    mdg_presence presence;
+} fixture;
+
+static void create_account(fixture *f, const char *jid, int disable)
+{
+    xa_error xa_err;
+    char pw[MDG_RESOURCE_MAX];
+    int64_t now = (int64_t)xp_wall_ms();
+
+    if (xi_opaque_prepare("secret", pw, sizeof pw) != XI_OK) {
+        CHECK(0);
+        return;
+    }
+    xa_error_clear(&xa_err);
+    CHECK(xa_account_create(f->auth, "admin@example.test", jid, NULL, pw, now,
+                            &xa_err) == XA_OK);
+    if (disable) {
+        xa_error_clear(&xa_err);
+        CHECK(xa_account_disable(f->auth, "admin@example.test", jid, now + 1,
+                                 &xa_err) == XA_OK);
+    }
+    memset(pw, 0, sizeof pw);
+}
+
+static void fixture_init(fixture *f)
+{
+    mdg_session *old = NULL;
+    char pw[MDG_RESOURCE_MAX];
+    char err[512];
+    xa_error xa_err;
+    xmp_error xerr;
+
+    memset(f, 0, sizeof *f);
+    if (mdg_test_make_temp_dir(f->dir, sizeof f->dir) != 0) {
+        CHECK(0);
+        return;
+    }
+    if (mdg_test_path_join(f->db_path, sizeof f->db_path, f->dir,
+                           "madrigal.sqlite") != 0 ||
+        mdg_test_path_join(f->auth_path, sizeof f->auth_path, f->dir,
+                           "auth.sqlite") != 0) {
+        CHECK(0);
+        return;
+    }
+    xmp_error_clear(&xerr);
+    if (xmp_sqlite_open(f->db_path, &f->store, &xerr) != XMP_OK ||
+        !f->store) {
+        CHECK(0);
+        return;
+    }
+    err[0] = '\0';
+    if (mdg_auth_open(f->auth_path, &f->auth, err, sizeof err) != 0 ||
+        !f->auth) {
+        CHECK(0);
+        return;
+    }
+    if (xi_opaque_prepare("adminpw", pw, sizeof pw) != XI_OK) {
+        CHECK(0);
+        return;
+    }
+    xa_error_clear(&xa_err);
+    CHECK(xa_bootstrap(f->auth, "admin@example.test", pw,
+                       (int64_t)xp_wall_ms(), &xa_err) == XA_OK);
+    memset(pw, 0, sizeof pw);
+    create_account(f, "alice@example.test", 0);
+    create_account(f, "bob@example.test", 0);
+    create_account(f, "carol@example.test", 0);
+    create_account(f, "dave@example.test", 1);
+
+    f->reg = mdg_registry_create();
+    CHECK(f->reg != NULL);
+    if (!f->reg) {
+        return;
+    }
+    CHECK(mdg_registry_bind(f->reg, "alice", "example.test", "r1",
+                            &f->conn_alice_r1, NULL, NULL, &f->alice_r1,
+                            &old) == MDG_BIND_OK);
+    CHECK(f->alice_r1 != NULL && old == NULL);
+    CHECK(mdg_registry_bind(f->reg, "alice", "example.test", "r2",
+                            &f->conn_alice_r2, NULL, NULL, &f->alice_r2,
+                            &old) == MDG_BIND_OK);
+    CHECK(f->alice_r2 != NULL && old == NULL);
+    CHECK(mdg_registry_bind(f->reg, "bob", "example.test", "r1",
+                            &f->conn_bob_r1, NULL, NULL, &f->bob_r1,
+                            &old) == MDG_BIND_OK);
+    CHECK(f->bob_r1 != NULL && old == NULL);
+    CHECK(mdg_registry_bind(f->reg, "carol", "example.test", "r1",
+                            &f->conn_carol_r1, NULL, NULL, &f->carol_r1,
+                            &old) == MDG_BIND_OK);
+    CHECK(f->carol_r1 != NULL && old == NULL);
+    mdg_session_activate(f->alice_r1);
+    mdg_session_activate(f->alice_r2);
+    mdg_session_activate(f->bob_r1);
+    /* carol/r1 stays reserved unless a test activates it. */
+    mdg_roster_init(&f->roster, f->store, f->reg, "example.test");
+    mdg_presence_init(&f->presence, f->store, f->auth, f->reg, &f->roster,
+                      "example.test");
+}
+
+static void fixture_destroy(fixture *f)
+{
+    mdg_presence_destroy(&f->presence);
+    mdg_registry_destroy(f->reg);
+    mdg_session_free(f->alice_r1);
+    mdg_session_free(f->alice_r2);
+    mdg_session_free(f->bob_r1);
+    mdg_session_free(f->carol_r1);
+    mdg_auth_close(f->auth);
+    if (f->store) {
+        xmp_close(f->store);
+    }
+    if (f->dir[0] != '\0') {
+        mdg_test_remove_dir(f->dir);
+    }
+    memset(f, 0, sizeof *f);
+}
+
+typedef struct {
+    mdg_presence *presence;
+    const mdg_session *sender;
+    mdg_out result;
+    int status;
+    int calls;
+} pres_ctx;
+
+static int pres_cb(void *ud, const sp_event *ev)
+{
+    pres_ctx *ctx = ud;
+
+    if (ev->kind == SP_EV_ERROR) {
+        return 0;
+    }
+    if ((ev->kind == SP_EV_STANZA || ev->kind == SP_EV_OTHER_TOP) &&
+        ev->root) {
+        if (ctx->calls == 0) {
+            ctx->status = mdg_presence_handle(ctx->presence, ctx->sender,
+                                              ev->root, &ctx->result);
+        }
+        ctx->calls++;
+    }
+    return 0;
+}
+
+static int presence_handle_with(mdg_presence *pr, const mdg_session *sender,
+                                const char *xml, mdg_out *out)
+{
+    sp_parser *p;
+    pres_ctx ctx;
+    int ok = 0;
+
+    memset(out, 0, sizeof *out);
+    memset(&ctx, 0, sizeof ctx);
+    ctx.presence = pr;
+    ctx.sender = sender;
+    ctx.status = -1;
+    p = sp_parser_create(pres_cb, &ctx);
+    if (!p) {
+        return -1;
+    }
+    if (sp_parser_feed(p, (const unsigned char *)STREAM_HDR,
+                       strlen(STREAM_HDR)) == SP_FEED_OK &&
+        sp_parser_feed(p, (const unsigned char *)xml, strlen(xml)) ==
+            SP_FEED_OK &&
+        ctx.calls == 1 && ctx.status == 0) {
+        ok = 1;
+    }
+    sp_parser_destroy(p);
+    if (!ok) {
+        mdg_out_free(&ctx.result);
+        return -1;
+    }
+    *out = ctx.result;
+    return 0;
+}
+
+static int presence_handle_xml(fixture *f, const mdg_session *sender,
+                               const char *xml, mdg_out *out)
+{
+    return presence_handle_with(&f->presence, sender, xml, out);
+}
+
+static void seed_item(fixture *f, const char *owner, const char *contact,
+                      xmp_roster_subscription sub, int ask)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_roster_item item;
+
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f->store, &tx, &err) == XMP_OK);
+    if (!tx) {
+        return;
+    }
+    memset(&item, 0, sizeof item);
+    CHECK(xmp_roster_set(tx, owner, contact, NULL, NULL, 0, &item, &err) ==
+          XMP_OK);
+    xmp_roster_item_free(&item);
+    if (sub != XMP_ROSTER_NONE || ask) {
+        CHECK(xmp_roster_set_state(tx, owner, contact, sub,
+                                   ask ? true : false, &err) == XMP_OK);
+    }
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+}
+
+static void seed_pending(fixture *f, const char *owner, const char *contact,
+                         int on)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    bool removed = false;
+
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f->store, &tx, &err) == XMP_OK);
+    if (!tx) {
+        return;
+    }
+    if (on) {
+        CHECK(xmp_roster_pending_add(tx, owner, contact, &err) == XMP_OK);
+    } else {
+        CHECK(xmp_roster_pending_remove(tx, owner, contact, &removed,
+                                        &err) == XMP_OK);
+    }
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+}
+
+static char *serialize_tree(const sg_node *tree)
+{
+    size_t cap = 1024;
+
+    for (;;) {
+        char *buf = malloc(cap);
+        sg_buffer b;
+        sg_status st;
+
+        if (!buf) {
+            return NULL;
+        }
+        b.data = buf;
+        b.len = 0;
+        b.cap = cap;
+        st = sg_other_top(&b, tree);
+        if (st == SG_OK && b.len < cap) {
+            buf[b.len] = '\0';
+            return buf;
+        }
+        free(buf);
+        if (st != SG_OK && st != SG_ENOSPC) {
+            return NULL;
+        }
+        if (cap > ((size_t)1 << 20)) {
+            return NULL;
+        }
+        cap *= 2;
+    }
+}
+
+typedef struct {
+    sp_node *tree;
+    int calls;
+    int status;
+} sp_owned_ctx;
+
+static int sp_owned_cb(void *ud, const sp_event *ev)
+{
+    sp_owned_ctx *ctx = ud;
+
+    if (ev->kind == SP_EV_ERROR) {
+        return 0;
+    }
+    if ((ev->kind == SP_EV_STANZA || ev->kind == SP_EV_OTHER_TOP) &&
+        ev->root) {
+        if (ctx->calls == 0) {
+            if (mdg_sp_clone(ev->root, &ctx->tree) == MDG_SG_OK &&
+                ctx->tree) {
+                ctx->status = 0;
+            } else {
+                ctx->status = -1;
+            }
+        }
+        ctx->calls++;
+    }
+    return 0;
+}
+
+static int parse_sp_owned(const char *xml, sp_node **out)
+{
+    sp_parser *p;
+    sp_owned_ctx ctx;
+    int ok = 0;
+
+    *out = NULL;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.status = -1;
+    p = sp_parser_create(sp_owned_cb, &ctx);
+    if (!p) {
+        return -1;
+    }
+    if (sp_parser_feed(p, (const unsigned char *)STREAM_HDR,
+                       strlen(STREAM_HDR)) == SP_FEED_OK &&
+        sp_parser_feed(p, (const unsigned char *)xml, strlen(xml)) ==
+            SP_FEED_OK &&
+        ctx.calls == 1 && ctx.status == 0 && ctx.tree != NULL) {
+        ok = 1;
+    }
+    sp_parser_destroy(p);
+    if (!ok) {
+        mdg_sp_free(ctx.tree);
+        return -1;
+    }
+    *out = ctx.tree;
+    return 0;
+}
+
+static sp_node *out_tree(const mdg_out_item *it)
+{
+    char *xml;
+    sp_node *tree = NULL;
+
+    if (!it || !it->stanza) {
+        return NULL;
+    }
+    xml = serialize_tree(it->stanza);
+    if (!xml) {
+        return NULL;
+    }
+    if (parse_sp_owned(xml, &tree) != 0) {
+        tree = NULL;
+    }
+    free(xml);
+    return tree;
+}
+
+static const sp_node *child_named(const sp_node *n, const char *local)
+{
+    size_t i;
+
+    if (!n) {
+        return NULL;
+    }
+    for (i = 0; i < n->child_count; i++) {
+        const sp_node *c = &n->children[i];
+
+        if (c->local && strcmp(c->local, local) == 0) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+static const char *child_text(const sp_node *n, const char *local)
+{
+    const sp_node *c = child_named(n, local);
+
+    return c && c->text ? c->text : NULL;
+}
+
+static void check_presence_attrs(const sp_node *t, const char *type,
+                                 const char *from, const char *to,
+                                 const char *id)
+{
+    CHECK(t != NULL);
+    if (!t) {
+        return;
+    }
+    CHECK_STR(t->ns, "jabber:client");
+    CHECK_STR(t->local, "presence");
+    if (type) {
+        CHECK_STR(mdg_sp_attr(t, "type"), type);
+    } else {
+        CHECK(mdg_sp_attr(t, "type") == NULL);
+    }
+    if (from) {
+        CHECK_STR(mdg_sp_attr(t, "from"), from);
+    } else {
+        CHECK(mdg_sp_attr(t, "from") == NULL);
+    }
+    if (to) {
+        CHECK_STR(mdg_sp_attr(t, "to"), to);
+    } else {
+        CHECK(mdg_sp_attr(t, "to") == NULL);
+    }
+    if (id) {
+        CHECK_STR(mdg_sp_attr(t, "id"), id);
+    } else {
+        CHECK(mdg_sp_attr(t, "id") == NULL);
+    }
+}
+
+static void check_error_item(const mdg_out_item *it, const void *conn,
+                             const char *type, const char *condition,
+                             const char *from, const char *to,
+                             const char *id)
+{
+    sp_node *t;
+
+    CHECK(it->conn == conn);
+    t = out_tree(it);
+    CHECK(t != NULL);
+    if (!t) {
+        return;
+    }
+    check_presence_attrs(t, "error", from, to, id);
+    CHECK(t->child_count == 1);
+    if (t->child_count == 1) {
+        const sp_node *e = &t->children[0];
+
+        CHECK_STR(e->ns, "jabber:client");
+        CHECK_STR(e->local, "error");
+        CHECK_STR(mdg_sp_attr(e, "type"), type);
+        CHECK(e->child_count == 1);
+        if (e->child_count == 1) {
+            const sp_node *c = &e->children[0];
+
+            CHECK_STR(c->ns, STANZAS_NS);
+            CHECK_STR(c->local, condition);
+            CHECK(c->child_count == 0);
+        }
+    }
+    mdg_sp_free(t);
+}
+
+static void check_generated_unavailable(const mdg_out_item *it,
+                                        const void *conn, const char *from,
+                                        const char *to)
+{
+    sp_node *t;
+
+    CHECK(it->conn == conn);
+    t = out_tree(it);
+    CHECK(t != NULL);
+    if (!t) {
+        return;
+    }
+    check_presence_attrs(t, "unavailable", from, to, NULL);
+    CHECK(t->child_count == 0);
+    mdg_sp_free(t);
+}
+
+/* Parse + normalize + serialize XML to its normalized byte length. */
+typedef struct {
+    const char *from;
+    sg_node *tree;
+    int calls;
+    int status;
+} norm_ctx;
+
+static int norm_cb(void *ud, const sp_event *ev)
+{
+    norm_ctx *ctx = ud;
+
+    if (ev->kind == SP_EV_ERROR) {
+        return 0;
+    }
+    if ((ev->kind == SP_EV_STANZA || ev->kind == SP_EV_OTHER_TOP) &&
+        ev->root) {
+        if (ctx->calls == 0) {
+            if (mdg_sg_copy_with(ev->root, ctx->from, NULL, &ctx->tree) ==
+                    MDG_SG_OK &&
+                ctx->tree) {
+                ctx->status = 0;
+            } else {
+                ctx->status = -1;
+            }
+        }
+        ctx->calls++;
+    }
+    return 0;
+}
+
+static long normalized_len(const char *from, const char *xml)
+{
+    sp_parser *p;
+    norm_ctx ctx;
+    long len = -1;
+
+    memset(&ctx, 0, sizeof ctx);
+    ctx.from = from;
+    ctx.status = -1;
+    p = sp_parser_create(norm_cb, &ctx);
+    if (!p) {
+        return -1;
+    }
+    if (sp_parser_feed(p, (const unsigned char *)STREAM_HDR,
+                       strlen(STREAM_HDR)) == SP_FEED_OK &&
+        sp_parser_feed(p, (const unsigned char *)xml, strlen(xml)) ==
+            SP_FEED_OK &&
+        ctx.calls == 1 && ctx.status == 0 && ctx.tree) {
+        char *s = serialize_tree(ctx.tree);
+
+        if (s) {
+            len = (long)strlen(s);
+            free(s);
+        }
+    }
+    sp_parser_destroy(p);
+    mdg_sg_free(ctx.tree);
+    return len;
+}
+
+static char *build_status_xml(const char *id, size_t len)
+{
+    static const char suffix[] = "</status></presence>";
+    size_t cap = strlen(id) + len + 64;
+    char *xml = malloc(cap);
+    int n;
+
+    if (!xml) {
+        return NULL;
+    }
+    n = snprintf(xml, cap, "<presence id='%s'><status>", id);
+    if (n < 0 || (size_t)n >= cap || len == 0) {
+        free(xml);
+        return NULL;
+    }
+    memset(xml + n, 'a', len);
+    n += (int)len;
+    if ((size_t)n + sizeof suffix > cap) {
+        free(xml);
+        return NULL;
+    }
+    memcpy(xml + n, suffix, sizeof suffix);
+    return xml;
+}
+
+/* ---- live presence tests ----------------------------------------------- */
+
+static void test_initial_broadcast(void)
+{
+    fixture f;
+    mdg_out res;
+    sp_node *t;
+    int i;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_BOTH, 0);
+    seed_item(&f, "bob@example.test", "alice@example.test",
+              XMP_ROSTER_BOTH, 0);
+    seed_pending(&f, "alice@example.test", "carol@example.test", 1);
+
+    /* bob/r1 initial: only its own echo. */
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><show>away</show></presence>",
+                              &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        CHECK(res.items[0].conn == &f.conn_bob_r1);
+        t = out_tree(&res.items[0]);
+        CHECK(t != NULL);
+        if (t) {
+            check_presence_attrs(t, NULL, "bob@example.test/r1",
+                                 "bob@example.test/r1", NULL);
+            CHECK_STR(child_text(t, "show"), "away");
+            CHECK(t->child_count == 1);
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&res);
+
+    /* alice/r2 initial: bob's stored presence, pending re-delivery, own echo
+     * and broadcast to subscribed contact bob. */
+    CHECK(presence_handle_xml(&f, f.alice_r2,
+                              "<presence><status>r2here</status></presence>",
+                              &res) == 0);
+    CHECK(res.count == 4);
+    if (res.count == 4) {
+        CHECK(res.items[0].conn == &f.conn_alice_r2);
+        t = out_tree(&res.items[0]);
+        if (t) {
+            check_presence_attrs(t, NULL, "bob@example.test/r1",
+                                 "alice@example.test/r2", NULL);
+            CHECK_STR(child_text(t, "show"), "away");
+        }
+        mdg_sp_free(t);
+
+        CHECK(res.items[1].conn == &f.conn_alice_r2);
+        t = out_tree(&res.items[1]);
+        if (t) {
+            check_presence_attrs(t, "subscribe", "carol@example.test",
+                                 "alice@example.test/r2", "mdg-presence-1");
+            CHECK(t->child_count == 0);
+        }
+        mdg_sp_free(t);
+
+        CHECK(res.items[2].conn == &f.conn_alice_r2);
+        t = out_tree(&res.items[2]);
+        if (t) {
+            check_presence_attrs(t, NULL, "alice@example.test/r2",
+                                 "alice@example.test/r2", NULL);
+            CHECK_STR(child_text(t, "status"), "r2here");
+        }
+        mdg_sp_free(t);
+
+        CHECK(res.items[3].conn == &f.conn_bob_r1);
+        t = out_tree(&res.items[3]);
+        if (t) {
+            check_presence_attrs(t, NULL, "alice@example.test/r2",
+                                 "bob@example.test", NULL);
+            CHECK_STR(child_text(t, "status"), "r2here");
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&res);
+
+    /* alice/r1 initial with show/status/priority/extension payload. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence id='p1'><show>chat</show><status>hi</status>"
+              "<priority>5</priority><x:ext xmlns:x='urn:x'/></presence>",
+              &res) == 0);
+    CHECK(res.count == 6);
+    if (res.count == 6) {
+        int saw_r1 = 0;
+        int saw_r2 = 0;
+        int saw_bob = 0;
+
+        /* 1: alice/r2's stored presence to alice/r1. */
+        CHECK(res.items[0].conn == &f.conn_alice_r1);
+        t = out_tree(&res.items[0]);
+        if (t) {
+            check_presence_attrs(t, NULL, "alice@example.test/r2",
+                                 "alice@example.test/r1", NULL);
+            CHECK_STR(child_text(t, "status"), "r2here");
+        }
+        mdg_sp_free(t);
+
+        /* 2: bob/r1's stored presence to alice/r1. */
+        CHECK(res.items[1].conn == &f.conn_alice_r1);
+        t = out_tree(&res.items[1]);
+        if (t) {
+            check_presence_attrs(t, NULL, "bob@example.test/r1",
+                                 "alice@example.test/r1", NULL);
+            CHECK_STR(child_text(t, "show"), "away");
+        }
+        mdg_sp_free(t);
+
+        /* 3: pending carol subscribe to alice/r1. */
+        CHECK(res.items[2].conn == &f.conn_alice_r1);
+        t = out_tree(&res.items[2]);
+        if (t) {
+            check_presence_attrs(t, "subscribe", "carol@example.test",
+                                 "alice@example.test/r1", "mdg-presence-2");
+            CHECK(t->child_count == 0);
+        }
+        mdg_sp_free(t);
+
+        /* 4-6: own echo, copy to alice/r2, copy to bob/r1 as a set. */
+        for (i = 3; i < 6; i++) {
+            const char *to = NULL;
+            const sp_node *ext;
+
+            if (res.items[i].conn == &f.conn_alice_r1) {
+                saw_r1++;
+                to = "alice@example.test/r1";
+            } else if (res.items[i].conn == &f.conn_alice_r2) {
+                saw_r2++;
+                to = "alice@example.test/r2";
+            } else if (res.items[i].conn == &f.conn_bob_r1) {
+                saw_bob++;
+                to = "bob@example.test";
+            } else {
+                CHECK(0);
+                continue;
+            }
+            t = out_tree(&res.items[i]);
+            CHECK(t != NULL);
+            if (t) {
+                check_presence_attrs(t, NULL, "alice@example.test/r1", to,
+                                     "p1");
+                CHECK_STR(child_text(t, "show"), "chat");
+                CHECK_STR(child_text(t, "status"), "hi");
+                CHECK_STR(child_text(t, "priority"), "5");
+                CHECK(t->child_count == 4);
+                ext = child_named(t, "ext");
+                CHECK(ext != NULL);
+                if (ext) {
+                    CHECK_STR(ext->ns, "urn:x");
+                    CHECK_STR(ext->local, "ext");
+                }
+            }
+            mdg_sp_free(t);
+        }
+        CHECK(saw_r1 == 1 && saw_r2 == 1 && saw_bob == 1);
+    }
+    mdg_out_free(&res);
+
+    fixture_destroy(&f);
+}
+
+static void test_subsequent_broadcast(void)
+{
+    fixture f;
+    mdg_out res;
+    sp_node *t;
+    int i;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_BOTH, 0);
+    seed_item(&f, "bob@example.test", "alice@example.test",
+              XMP_ROSTER_BOTH, 0);
+    seed_pending(&f, "alice@example.test", "carol@example.test", 1);
+
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><show>away</show></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.alice_r2,
+                              "<presence><status>r2</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.alice_r1, "<presence/>", &res) == 0);
+    mdg_out_free(&res);
+
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence><show>dnd</show></presence>",
+                              &res) == 0);
+    CHECK(res.count == 3);
+    if (res.count == 3) {
+        CHECK(res.items[2].conn == &f.conn_bob_r1);
+        for (i = 0; i < 3; i++) {
+            const char *to_expected;
+
+            if (res.items[i].conn == &f.conn_alice_r1) {
+                to_expected = "alice@example.test/r1";
+            } else if (res.items[i].conn == &f.conn_alice_r2) {
+                to_expected = "alice@example.test/r2";
+            } else {
+                CHECK(res.items[i].conn == &f.conn_bob_r1);
+                to_expected = "bob@example.test";
+            }
+            t = out_tree(&res.items[i]);
+            if (t) {
+                check_presence_attrs(t, NULL, "alice@example.test/r1",
+                                     to_expected, NULL);
+                CHECK_STR(child_text(t, "show"), "dnd");
+                CHECK(t->child_count == 1);
+            }
+            mdg_sp_free(t);
+        }
+    }
+    mdg_out_free(&res);
+
+    fixture_destroy(&f);
+}
+
+static void test_contact_not_subscribed(void)
+{
+    fixture f;
+    mdg_out res;
+    size_t i;
+    int bob_out = 0;
+
+    /* alice -> bob 'to' only: bob is not subscribed to alice's presence. */
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_TO, 0);
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><show>away</show></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.alice_r1, "<presence id='c1'/>",
+                              &res) == 0);
+    CHECK(res.count == 2);
+    for (i = 0; i < res.count; i++) {
+        if (res.items[i].conn == &f.conn_bob_r1) {
+            bob_out++;
+        }
+    }
+    CHECK(bob_out == 0);
+    mdg_out_free(&res);
+    fixture_destroy(&f);
+
+    /* alice -> bob 'none' and a pending row on bob only: no broadcast. */
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_NONE, 0);
+    seed_pending(&f, "bob@example.test", "alice@example.test", 1);
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><show>away</show></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.alice_r1, "<presence id='c2'/>",
+                              &res) == 0);
+    CHECK(res.count == 1);
+    bob_out = 0;
+    for (i = 0; i < res.count; i++) {
+        if (res.items[i].conn == &f.conn_bob_r1) {
+            bob_out++;
+        }
+    }
+    CHECK(bob_out == 0);
+    mdg_out_free(&res);
+    fixture_destroy(&f);
+}
+
+static void test_unavailable_broadcast(void)
+{
+    fixture f;
+    mdg_out res;
+    sp_node *t;
+    size_t i;
+    int saw_r1 = 0;
+    int saw_r2 = 0;
+    int saw_bob = 0;
+    int saw_carol = 0;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    mdg_session_activate(f.carol_r1);
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_FROM, 0);
+    seed_item(&f, "alice@example.test", "carol@example.test",
+              XMP_ROSTER_FROM, 0);
+
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><show>away</show></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.carol_r1,
+                              "<presence><show>xa</show></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.alice_r2,
+                              "<presence><status>r2</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence><status>here</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='unavailable'><status>bye</status></presence>",
+              &res) == 0);
+    CHECK(res.count == 4);
+    if (res.count == 4) {
+        CHECK(res.items[2].conn == &f.conn_bob_r1);
+        CHECK(res.items[3].conn == &f.conn_carol_r1);
+        for (i = 0; i < res.count; i++) {
+            const char *to_expected = NULL;
+
+            if (res.items[i].conn == &f.conn_alice_r1) {
+                saw_r1++;
+                to_expected = "alice@example.test/r1";
+            } else if (res.items[i].conn == &f.conn_alice_r2) {
+                saw_r2++;
+                to_expected = "alice@example.test/r2";
+            } else if (res.items[i].conn == &f.conn_bob_r1) {
+                saw_bob++;
+                to_expected = "bob@example.test";
+            } else if (res.items[i].conn == &f.conn_carol_r1) {
+                saw_carol++;
+                to_expected = "carol@example.test";
+            } else {
+                CHECK(0);
+                continue;
+            }
+            t = out_tree(&res.items[i]);
+            if (t) {
+                check_presence_attrs(t, "unavailable",
+                                     "alice@example.test/r1", to_expected,
+                                     NULL);
+                CHECK_STR(child_text(t, "status"), "bye");
+                CHECK(t->child_count == 1);
+            }
+            mdg_sp_free(t);
+        }
+        CHECK(saw_r1 == 1 && saw_r2 == 1 && saw_bob == 1 && saw_carol == 1);
+    }
+    mdg_out_free(&res);
+
+    /* Second unavailable emits nothing. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='unavailable'><status>again</status></presence>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+
+    /* A later initial presence is initial again (peers' presence delivered). */
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence><status>back</status></presence>",
+                              &res) == 0);
+    CHECK(res.count == 5);
+    if (res.count == 5) {
+        CHECK(res.items[0].conn == &f.conn_alice_r1);
+        t = out_tree(&res.items[0]);
+        if (t) {
+            check_presence_attrs(t, NULL, "alice@example.test/r2",
+                                 "alice@example.test/r1", NULL);
+            CHECK_STR(child_text(t, "status"), "r2");
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&res);
+
+    fixture_destroy(&f);
+}
+
+static void test_unavailable_not_available(void)
+{
+    fixture f;
+    mdg_out res;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_FROM, 0);
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><show>away</show></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.alice_r2,
+                              "<presence><status>r2</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+
+    /* alice/r1 was never available: no own/contact broadcast. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='unavailable'><status>bye</status></presence>",
+              &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+
+    fixture_destroy(&f);
+}
+
+static void test_session_end(void)
+{
+    fixture f;
+    mdg_out res;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_BOTH, 0);
+    seed_item(&f, "bob@example.test", "alice@example.test",
+              XMP_ROSTER_BOTH, 0);
+
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence><status>a1</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.alice_r2,
+                              "<presence><status>a2</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><status>b1</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, f.alice_r1, &res) == 0);
+    CHECK(res.count == 2);
+    if (res.count == 2) {
+        check_generated_unavailable(&res.items[0], &f.conn_alice_r2,
+                                    "alice@example.test/r1",
+                                    "alice@example.test/r2");
+        check_generated_unavailable(&res.items[1], &f.conn_bob_r1,
+                                    "alice@example.test/r1",
+                                    "bob@example.test");
+    }
+    mdg_out_free(&res);
+
+    /* Idempotent: a second call emits nothing. */
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, f.alice_r1, &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+
+    /* Unknown/never-available session emits nothing. */
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, f.carol_r1, &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+
+    fixture_destroy(&f);
+}
+
+static void test_session_end_supersession(void)
+{
+    fixture f;
+    mdg_out res;
+    mdg_session *repl = NULL;
+    mdg_session *old = NULL;
+    mdg_session *third = NULL;
+    mdg_session *old2 = NULL;
+    int conn_repl = 0;
+    int conn_third = 0;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_BOTH, 0);
+    seed_item(&f, "bob@example.test", "alice@example.test",
+              XMP_ROSTER_BOTH, 0);
+
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence><status>a1</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.alice_r2,
+                              "<presence><status>a2</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><status>b1</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+
+    CHECK(mdg_registry_bind(f.reg, "alice", "example.test", "r1",
+                            &conn_repl, NULL, NULL, &repl, &old) ==
+          MDG_BIND_OK);
+    CHECK(repl != NULL && old == f.alice_r1);
+    if (!repl) {
+        fixture_destroy(&f);
+        return;
+    }
+    mdg_session_activate(repl);
+
+    /* Replacement not yet available: old unavailable goes out to alice/r2
+     * and bob/r1; replacement receives nothing. */
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, old, &res) == 0);
+    CHECK(res.count == 2);
+    if (res.count == 2) {
+        check_generated_unavailable(&res.items[0], &f.conn_alice_r2,
+                                    "alice@example.test/r1",
+                                    "alice@example.test/r2");
+        check_generated_unavailable(&res.items[1], &f.conn_bob_r1,
+                                    "alice@example.test/r1",
+                                    "bob@example.test");
+        CHECK(res.items[0].conn != &conn_repl);
+        CHECK(res.items[1].conn != &conn_repl);
+    }
+    if (res.count >= 1) {
+        CHECK(res.items[0].conn != &conn_repl);
+    }
+    mdg_out_free(&res);
+    mdg_session_free(old);
+    f.alice_r1 = repl;
+
+    /* Make the replacement available. */
+    CHECK(presence_handle_xml(&f, repl,
+                              "<presence><show>chat</show></presence>",
+                              &res) == 0);
+    CHECK(res.count >= 1);
+    mdg_out_free(&res);
+
+    /* Supersede again with a third session already available: the ending
+     * replacement's unavailable is suppressed entirely. */
+    CHECK(mdg_registry_bind(f.reg, "alice", "example.test", "r1",
+                            &conn_third, NULL, NULL, &third, &old2) ==
+          MDG_BIND_OK);
+    CHECK(third != NULL && old2 == repl);
+    if (!third) {
+        fixture_destroy(&f);
+        return;
+    }
+    mdg_session_activate(third);
+    CHECK(presence_handle_xml(&f, third,
+                              "<presence><show>dnd</show></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, repl, &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    mdg_session_free(repl);
+    f.alice_r1 = third;
+
+    fixture_destroy(&f);
+}
+
+static void test_from_rules(void)
+{
+    fixture f;
+    mdg_out res;
+    sp_node *t;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+
+    /* Canonical-equal from with different case is accepted. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence from='ALICE@Example.Test/r1' id='f1'/>", &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        CHECK(res.items[0].conn == &f.conn_alice_r1);
+        t = out_tree(&res.items[0]);
+        if (t) {
+            check_presence_attrs(t, NULL, "alice@example.test/r1",
+                                 "alice@example.test/r1", "f1");
+            CHECK(t->child_count == 0);
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&res);
+
+    /* Bare own JID is not the sender's full JID. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence from='alice@example.test' id='f2'/>", &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "auth",
+                         "not-authorized", "alice@example.test",
+                         "alice@example.test/r1", "f2");
+    }
+    mdg_out_free(&res);
+
+    /* Malformed from. */
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence from='bad@@x' id='f3'/>",
+                              &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "modify",
+                         "jid-malformed", "alice@example.test",
+                         "alice@example.test/r1", "f3");
+    }
+    mdg_out_free(&res);
+
+    /* type='error' is dropped silently. */
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence type='error' id='e1'/>", &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+
+    /* Unknown type -> bad-request, id echoed. */
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence type='bogus' id='f5'/>", &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "modify",
+                         "bad-request", "alice@example.test",
+                         "alice@example.test/r1", "f5");
+    }
+    mdg_out_free(&res);
+
+    /* Unknown type without id: error has no id attribute. */
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence type='bogus'/>", &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "modify",
+                         "bad-request", "alice@example.test",
+                         "alice@example.test/r1", NULL);
+    }
+    mdg_out_free(&res);
+
+    /* from domain case variant accepted too. */
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence from='alice@EXAMPLE.TEST/r1' id='f6'/>", &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        CHECK(res.items[0].conn == &f.conn_alice_r1);
+        t = out_tree(&res.items[0]);
+        if (t) {
+            check_presence_attrs(t, NULL, "alice@example.test/r1",
+                                 "alice@example.test/r1", "f6");
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&res);
+
+    /* NULL arguments are the only -1 returns. */
+    {
+        sp_node dummy;
+
+        memset(&dummy, 0, sizeof dummy);
+        dummy.local = "presence";
+        dummy.ns = "jabber:client";
+        dummy.text = "";
+        memset(&res, 0, sizeof res);
+        CHECK(mdg_presence_handle(NULL, f.alice_r1, &dummy, &res) == -1);
+        CHECK(mdg_presence_handle(&f.presence, NULL, &dummy, &res) == -1);
+        CHECK(mdg_presence_handle(&f.presence, f.alice_r1, NULL, &res) == -1);
+        CHECK(mdg_presence_handle(&f.presence, f.alice_r1, &dummy, NULL) ==
+              -1);
+        CHECK(mdg_presence_session_end(NULL, f.alice_r1, &res) == -1);
+        CHECK(mdg_presence_session_end(&f.presence, NULL, &res) == -1);
+        CHECK(mdg_presence_session_end(&f.presence, f.alice_r1, NULL) == -1);
+        mdg_out_free(&res);
+    }
+
+    fixture_destroy(&f);
+}
+
+static void test_budget_and_store_failure(void)
+{
+    fixture f;
+    mdg_presence bad;
+    mdg_out res;
+    sp_node *t;
+    const char *base = "<presence id='b1'><status>a</status></presence>";
+    long base_len;
+    long over_total = (long)MDG_PRESENCE_XML_MAX + 1;
+    long under_total = (long)MDG_PRESENCE_XML_MAX - 1;
+    char *xml;
+    size_t i;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    /* Peer alice/r2 available so a later initial presence has an extra. */
+    CHECK(presence_handle_xml(&f, f.alice_r2,
+                              "<presence><status>r2</status></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+
+    base_len = normalized_len(f.alice_r1->full, base);
+    CHECK(base_len > 0 && base_len < under_total);
+    if (base_len > 0 && base_len < under_total) {
+        size_t over_len = (size_t)(over_total - base_len + 1);
+
+        xml = build_status_xml("b1", over_len);
+        CHECK(xml != NULL);
+        if (xml) {
+            CHECK(presence_handle_xml(&f, f.alice_r1, xml, &res) == 0);
+            CHECK(res.count == 1);
+            if (res.count == 1) {
+                check_error_item(&res.items[0], &f.conn_alice_r1, "cancel",
+                                 "resource-constraint", "alice@example.test",
+                                 "alice@example.test/r1", "b1");
+            }
+            mdg_out_free(&res);
+            free(xml);
+        }
+    }
+
+    /* Rejected over-budget stanza left the entry unavailable: the next valid
+     * presence is still initial and gets alice/r2's stored presence. */
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence id='ok'><status>ok</status></presence>",
+                              &res) == 0);
+    CHECK(res.count == 3);
+    if (res.count == 3) {
+        CHECK(res.items[0].conn == &f.conn_alice_r1);
+        t = out_tree(&res.items[0]);
+        if (t) {
+            check_presence_attrs(t, NULL, "alice@example.test/r2",
+                                 "alice@example.test/r1", NULL);
+            CHECK_STR(child_text(t, "status"), "r2");
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&res);
+
+    /* Just-under-budget stanza is accepted (subsequent broadcast). */
+    if (base_len > 0 && base_len < under_total) {
+        size_t under_len = (size_t)(under_total - base_len + 1);
+
+        xml = build_status_xml("b0", under_len);
+        CHECK(xml != NULL);
+        if (xml) {
+            CHECK(presence_handle_xml(&f, f.alice_r1, xml, &res) == 0);
+            CHECK(res.count == 2);
+            for (i = 0; i < res.count; i++) {
+                const char *to = (res.items[i].conn == &f.conn_alice_r1)
+                                     ? "alice@example.test/r1"
+                                     : "alice@example.test/r2";
+
+                CHECK(res.items[i].conn == &f.conn_alice_r1 ||
+                      res.items[i].conn == &f.conn_alice_r2);
+                t = out_tree(&res.items[i]);
+                if (t) {
+                    check_presence_attrs(t, NULL, "alice@example.test/r1",
+                                         to, "b0");
+                    CHECK(child_text(t, "status") != NULL &&
+                          strlen(child_text(t, "status")) == under_len);
+                }
+                mdg_sp_free(t);
+            }
+            mdg_out_free(&res);
+            free(xml);
+        }
+    }
+
+    /* Scratch presence with store == NULL: store failure error, no entry. */
+    mdg_presence_init(&bad, NULL, f.auth, f.reg, &f.roster, "example.test");
+    CHECK(presence_handle_with(&bad, f.alice_r1, "<presence/>", &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_error_item(&res.items[0], &f.conn_alice_r1, "wait",
+                         "internal-server-error", "alice@example.test",
+                         "alice@example.test/r1", NULL);
+    }
+    mdg_out_free(&res);
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&bad, f.alice_r1, &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    mdg_presence_destroy(&bad);
+
+    /* Session-end roster-read failure: own-resource only, not contacts. */
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_BOTH, 0);
+    CHECK(presence_handle_xml(&f, f.bob_r1,
+                              "<presence><show>away</show></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    f.presence.store = NULL;
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, f.alice_r1, &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        check_generated_unavailable(&res.items[0], &f.conn_alice_r2,
+                                    "alice@example.test/r1",
+                                    "alice@example.test/r2");
+    }
+    mdg_out_free(&res);
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, f.alice_r1, &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+    f.presence.store = f.store;
+
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_outbound_table();
     test_inbound_table();
     test_priority();
     test_init_destroy();
+    test_initial_broadcast();
+    test_subsequent_broadcast();
+    test_contact_not_subscribed();
+    test_unavailable_broadcast();
+    test_unavailable_not_available();
+    test_session_end();
+    test_session_end_supersession();
+    test_from_rules();
+    test_budget_and_store_failure();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
