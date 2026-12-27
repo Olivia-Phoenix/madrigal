@@ -230,6 +230,47 @@ mdg_session *mdg_registry_find_active(const mdg_registry *r,
     return s;
 }
 
+typedef struct {
+    const char *bare;
+    mdg_session_visit_fn visit;
+    void *ctx;
+} visit_ctx;
+
+static int visit_cb(void *passthrough, void *key, size_t key_len,
+                    void *value, size_t value_len)
+{
+    visit_ctx *vc = passthrough;
+    mdg_session *session = NULL;
+
+    (void)key;
+    (void)key_len;
+    if (!vc || !vc->visit || !value || value_len != sizeof session) {
+        return 0;
+    }
+    memcpy(&session, value, sizeof session);
+    if (!session || !session->active) {
+        return 0;
+    }
+    if (strcmp(session->bare, vc->bare) != 0) {
+        return 0;
+    }
+    return vc->visit(vc->ctx, session);
+}
+
+int mdg_registry_visit_bare(const mdg_registry *r, const char *canonical_bare,
+                            mdg_session_visit_fn visit, void *ctx)
+{
+    visit_ctx vc;
+
+    if (!r || !r->table || !canonical_bare || !visit) {
+        return 0;
+    }
+    vc.bare = canonical_bare;
+    vc.visit = visit;
+    vc.ctx = ctx;
+    return op_hashtable_foreachpair(r->table, &vc, visit_cb);
+}
+
 size_t mdg_registry_count(const mdg_registry *r)
 {
     if (!r || !r->table) {

@@ -561,6 +561,109 @@ static void test_release_and_destroy(void)
     CHECK(mdg_registry_find_active(NULL, "alice@example.test/one") == NULL);
 }
 
+typedef struct {
+    const char *seen[8];
+    int calls;
+    int stop_after;
+} visit_collect;
+
+static int visit_collect_cb(void *ctx, mdg_session *session)
+{
+    visit_collect *c = ctx;
+
+    if (c->calls < 8) {
+        c->seen[c->calls] = session->full;
+    }
+    c->calls++;
+    if (c->stop_after > 0 && c->calls >= c->stop_after) {
+        return 1;
+    }
+    return 0;
+}
+
+static int seen_contains(const visit_collect *c, const char *full)
+{
+    int i;
+
+    for (i = 0; i < c->calls && i < 8; i++) {
+        if (strcmp(c->seen[i], full) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_visit_bare(void)
+{
+    mdg_registry *r = mdg_registry_create();
+    mdg_session *a1 = NULL;
+    mdg_session *a2 = NULL;
+    mdg_session *a3 = NULL;
+    mdg_session *b1 = NULL;
+    mdg_session *old = NULL;
+    int c_a1, c_a2, c_a3, c_b1;
+    visit_collect c;
+
+    CHECK(r != NULL);
+    if (!r) {
+        return;
+    }
+    CHECK(mdg_registry_bind(r, "alice", "example.test", "r1", &c_a1, NULL,
+                            NULL, &a1, &old) == MDG_BIND_OK);
+    CHECK(mdg_registry_bind(r, "alice", "example.test", "r2", &c_a2, NULL,
+                            NULL, &a2, &old) == MDG_BIND_OK);
+    CHECK(mdg_registry_bind(r, "alice", "example.test", "r3", &c_a3, NULL,
+                            NULL, &a3, &old) == MDG_BIND_OK);
+    CHECK(mdg_registry_bind(r, "bob", "example.test", "r1", &c_b1, NULL,
+                            NULL, &b1, &old) == MDG_BIND_OK);
+    CHECK(a1 != NULL && a2 != NULL && a3 != NULL && b1 != NULL);
+    CHECK(old == NULL);
+    mdg_session_activate(a1);
+    mdg_session_activate(a2);
+    mdg_session_activate(b1);
+    /* a3 stays reserved. */
+
+    memset(&c, 0, sizeof c);
+    CHECK(mdg_registry_visit_bare(r, "alice@example.test", visit_collect_cb,
+                                  &c) == 0);
+    CHECK(c.calls == 2);
+    CHECK(seen_contains(&c, "alice@example.test/r1"));
+    CHECK(seen_contains(&c, "alice@example.test/r2"));
+    CHECK(!seen_contains(&c, "alice@example.test/r3"));
+    CHECK(!seen_contains(&c, "bob@example.test/r1"));
+
+    /* A nonzero callback result stops the visit and is returned. */
+    memset(&c, 0, sizeof c);
+    c.stop_after = 1;
+    CHECK(mdg_registry_visit_bare(r, "alice@example.test", visit_collect_cb,
+                                  &c) == 1);
+    CHECK(c.calls == 1);
+    CHECK(strcmp(c.seen[0], "alice@example.test/r1") == 0 ||
+          strcmp(c.seen[0], "alice@example.test/r2") == 0);
+
+    /* Unknown owner: no calls, success. */
+    memset(&c, 0, sizeof c);
+    CHECK(mdg_registry_visit_bare(r, "nobody@example.test", visit_collect_cb,
+                                  &c) == 0);
+    CHECK(c.calls == 0);
+
+    /* NULL arguments return 0 without calling the callback. */
+    memset(&c, 0, sizeof c);
+    CHECK(mdg_registry_visit_bare(NULL, "alice@example.test",
+                                  visit_collect_cb, &c) == 0);
+    CHECK(c.calls == 0);
+    CHECK(mdg_registry_visit_bare(r, NULL, visit_collect_cb, &c) == 0);
+    CHECK(c.calls == 0);
+    CHECK(mdg_registry_visit_bare(r, "alice@example.test", NULL, &c) == 0);
+    CHECK(c.calls == 0);
+
+    mdg_registry_destroy(r);
+    mdg_session_free(a1);
+    mdg_session_free(a2);
+    mdg_session_free(a3);
+    mdg_session_free(b1);
+}
+
 int main(void)
 {
     test_reserve_activate();
@@ -572,6 +675,7 @@ int main(void)
     test_generated_exhaustion();
     test_invalid_requests();
     test_release_and_destroy();
+    test_visit_bare();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

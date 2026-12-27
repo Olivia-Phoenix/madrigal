@@ -57,6 +57,13 @@ void mdg_session_activate(mdg_session *s);
 mdg_session *mdg_registry_find_active(const mdg_registry *r,
                                       const char *canonical_full_jid);
 
+typedef int (*mdg_session_visit_fn)(void *ctx, mdg_session *session);
+/* Visits each active session whose bare equals canonical_bare. Stops and
+ * returns the callback's nonzero result if it returns nonzero; returns 0 when
+ * the visit completes or arguments are NULL/invalid. */
+int mdg_registry_visit_bare(const mdg_registry *r, const char *canonical_bare,
+                            mdg_session_visit_fn visit, void *ctx);
+
 /* Number of registered sessions (reserved + active). */
 size_t mdg_registry_count(const mdg_registry *r);
 
