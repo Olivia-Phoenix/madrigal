@@ -950,6 +950,21 @@ static void test_queue_cap_close(void)
                 }
             }
             if (!closed_by_cap) {
+                uint64_t deadline = xp_io_now_ms(loop2) + 10000;
+
+                while (xp_io_now_ms(loop2) < deadline) {
+                    if (mdg_tc_pump(sender, 1) != 0) {
+                        fprintf(stderr, "FAIL queue cap: sender loop error\n");
+                        g_failures++;
+                        break;
+                    }
+                    if (log_contains_needle("outbound queue")) {
+                        closed_by_cap = 1;
+                        break;
+                    }
+                }
+            }
+            if (!closed_by_cap) {
                 fprintf(stderr,
                         "FAIL queue cap: server did not close the stalled "
                         "non-reading target\n");
@@ -959,6 +974,7 @@ static void test_queue_cap_close(void)
                 int got_after_cap = 0;
 
                 CHECK(log_contains_needle("error mdg_server:"));
+                CHECK(log_contains_needle("outbound queue stalled"));
                 CHECK(mdg_tc_is_ready(sender));
                 /* The server is still healthy and the target session was
                  * removed: a new IQ to it gets service-unavailable. A request
@@ -1186,6 +1202,175 @@ static void test_oversize_stanza_drop(void)
     mdg_test_remove_dir(g_dir);
 }
 
+/* ---- Scenario 8: draining connection hits the drain deadline ---------- */
+
+static void test_drain_timeout(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop1 = NULL;
+    xp_io *loop2 = NULL;
+    mdg_tc *target = NULL;
+    mdg_tc *sender = NULL;
+    mdg_tc *replacement = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    xa_db *db;
+    char payload[7001];
+    char id[32];
+    int i;
+    int cap_hit = 0;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    db = open_db();
+    if (db) {
+        db_bootstrap(db, "admin@example.test", "adminpw");
+        mdg_auth_close(db);
+    }
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop1 = xp_io_create();
+        loop2 = xp_io_create();
+        CHECK(loop1 != NULL && loop2 != NULL);
+        if (loop1 && loop2) {
+            target = new_client(loop1);
+            if (target) {
+                mdg_tc_disable_stream_management(target);
+            }
+            if (target &&
+                client_connect(target, "127.0.0.1", v4, "admin", "adminpw",
+                               "t", "drain target") == 0 &&
+                expect_ready(target, "drain target", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(target),
+                             "admin@example.test/t") == 0);
+                /* loop1 is not pumped again until teardown, so the target
+                 * stops reading while the server keeps sending to it. */
+            }
+            sender = new_client(loop2);
+            if (sender) {
+                mdg_tc_disable_stream_management(sender);
+            }
+            if (sender &&
+                client_connect(sender, "127.0.0.1", v4, "admin", "adminpw",
+                               "s", "drain sender") == 0 &&
+                expect_ready(sender, "drain sender", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(sender),
+                             "admin@example.test/s") == 0);
+            }
+            if (target && sender && mdg_tc_is_ready(target) &&
+                mdg_tc_is_ready(sender)) {
+                memset(payload, 'x', 7000);
+                payload[7000] = '\0';
+                for (i = 1; i <= 1200; i++) {
+                    size_t fwd_before;
+                    int tries;
+
+                    snprintf(id, sizeof id, "d%d", i);
+                    if (send_forward_iq(sender, id,
+                                        "admin@example.test/t", payload) != 0) {
+                        break;
+                    }
+                    /* Pace one request per observed forwarding so the
+                     * target's staging buffer only stays full when its
+                     * 256 KiB outbound queue has actually reached its cap. */
+                    fwd_before = log_count_needle("forwarding stanza");
+                    for (tries = 0; tries < 400; tries++) {
+                        if (mdg_tc_pump(sender, 1) != 0) {
+                            tries = 400;
+                            break;
+                        }
+                        if (log_count_needle("forwarding stanza") >
+                            fwd_before) {
+                            break;
+                        }
+                    }
+                    if (log_contains_needle("cannot send stanza")) {
+                        cap_hit = 1;
+                        break;
+                    }
+                }
+                CHECK(cap_hit);
+                if (cap_hit) {
+                    size_t cap_count;
+                    int refilled = 0;
+
+                    /* Let in-flight ACKs settle and the kernel send buffer
+                     * reach its steady full size, then fill the queue to
+                     * its cap again. At this second cap no ACK can free the
+                     * kernel send buffer (the peer never reads), so the
+                     * connection stays blocked. */
+                    (void)mdg_test_wait_log(g_log, "no such log line", 500);
+                    cap_count = log_count_needle("cannot send stanza");
+                    for (i = 1; i <= 1200 && !refilled; i++) {
+                        size_t fwd_before;
+                        int tries;
+
+                        snprintf(id, sizeof id, "e%d", i);
+                        if (send_forward_iq(sender, id,
+                                            "admin@example.test/t",
+                                            payload) != 0) {
+                            break;
+                        }
+                        fwd_before = log_count_needle("forwarding stanza");
+                        for (tries = 0; tries < 400; tries++) {
+                            if (mdg_tc_pump(sender, 1) != 0) {
+                                tries = 400;
+                                break;
+                            }
+                            if (log_count_needle("forwarding stanza") >
+                                fwd_before) {
+                                break;
+                            }
+                        }
+                        if (log_count_needle("cannot send stanza") >
+                            cap_count) {
+                            refilled = 1;
+                        }
+                    }
+                    CHECK(refilled);
+                    replacement = new_client(loop2);
+                    if (replacement &&
+                        client_connect(replacement, "127.0.0.1", v4,
+                                       "admin", "adminpw", "t",
+                                       "drain replacement") == 0 &&
+                        expect_ready(replacement, "drain replacement",
+                                     5000) == 0) {
+                        /* The target never reads again, so its full outbound
+                         * queue and pending send cannot drain: superseding it
+                         * flushes the close bytes as far as possible and the
+                         * drain deadline must close the connection. */
+                        CHECK(mdg_test_wait_log(g_log,
+                                                "drain deadline reached",
+                                                10000) == 1);
+                        CHECK(mdg_tc_is_ready(sender));
+                        CHECK(send_forward_iq(sender, "drain-after",
+                                              "admin@example.test/t",
+                                              "ping") == 0);
+                        check_forward_iq("drain-after target",
+                                         replacement, "drain-after",
+                                         "admin@example.test/s",
+                                         "admin@example.test/t", "ping");
+                    }
+                }
+            }
+        }
+    }
+    mdg_tc_destroy(replacement);
+    mdg_tc_destroy(sender);
+    mdg_tc_destroy(target);
+    if (loop2) {
+        xp_io_destroy(loop2);
+    }
+    if (loop1) {
+        xp_io_destroy(loop1);
+    }
+    stop_server(&child, "drain timeout scenario");
+    dump_log_if_failed("drain timeout", before);
+    mdg_test_remove_dir(g_dir);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -1198,6 +1383,7 @@ int main(void)
     test_disconnect_cleanup();
     test_graceful_stop();
     test_queue_cap_close();
+    test_drain_timeout();
     test_oversize_stanza_drop();
     xp_io_global_cleanup();
 

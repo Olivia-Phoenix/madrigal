@@ -73,6 +73,7 @@ struct mdg_conn {
     int needs_drive;
     int read_again; /* transport read returned would-block in this drive */
     uint64_t write_blocked_ms; /* nonzero while the out queue is at cap */
+    uint64_t drain_deadline_ms; /* nonzero while draining toward a close */
     xp_timer *timer;
     mdg_timer_node timer_node;
     xa_scram_verifier scram;
@@ -194,21 +195,27 @@ static void mdg_conn_cancel_timer(mdg_conn *c)
     }
 }
 
+static void mdg_conn_arm_drain_deadline(mdg_conn *c)
+{
+    if (c->drain_deadline_ms == 0) {
+        uint64_t now = xp_io_now_ms(c->srv->loop);
+
+        c->drain_deadline_ms =
+            (now != 0 ? now : 1) + MDG_SRV_WRITE_STALL_MS;
+    }
+}
+
 static void mdg_conn_arm_timer(mdg_conn *c)
 {
-    uint64_t now;
-    int ms = -1;
+    uint64_t now = xp_io_now_ms(c->srv->loop);
+    int ms;
 
     if (c->timer) {
         xp_io_timer_cancel(c->srv->loop, c->timer);
         c->timer = NULL;
     }
-    if (!c->xm || c->xm_closed) {
-        return;
-    }
-    ms = xm_next_timeout_ms(c->xm);
-    now = xp_io_now_ms(c->srv->loop);
-    if (c->write_blocked_ms != 0) {
+    ms = (c->xm && !c->xm_closed) ? xm_next_timeout_ms(c->xm) : -1;
+    if (c->drain_deadline_ms == 0 && c->write_blocked_ms != 0) {
         uint64_t elapsed = now > c->write_blocked_ms
                                ? now - c->write_blocked_ms
                                : 0;
@@ -216,6 +223,17 @@ static void mdg_conn_arm_timer(mdg_conn *c)
                            ? 0
                            : MDG_SRV_WRITE_STALL_MS - elapsed;
 
+        if (rem > 0x7fffffffu) {
+            rem = 0x7fffffffu;
+        }
+        if (ms < 0 || (int)rem < ms) {
+            ms = (int)rem;
+        }
+    }
+    if (!c->close_submitted && c->drain_deadline_ms != 0) {
+        uint64_t rem = c->drain_deadline_ms > now
+                           ? c->drain_deadline_ms - now
+                           : 0;
         if (rem > 0x7fffffffu) {
             rem = 0x7fffffffu;
         }
@@ -281,12 +299,20 @@ static void mdg_conn_try_send(mdg_conn *c)
 
 static void mdg_conn_drain_step(mdg_conn *c)
 {
-    if (c->close_submitted || c->send_pending) {
+    if (c->close_submitted) {
+        return;
+    }
+    if (c->send_pending) {
+        mdg_conn_arm_timer(c);
         return;
     }
     if (c->out_len > 0 && c->stream && !c->peer_error) {
         mdg_conn_try_send(c);
-        if (c->send_pending || c->close_submitted) {
+        if (c->close_submitted) {
+            return;
+        }
+        if (c->send_pending) {
+            mdg_conn_arm_timer(c);
             return;
         }
         mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
@@ -369,15 +395,24 @@ static void mdg_conn_finalize_closed(mdg_conn *c)
     mdg_conn_cancel_timer(c);
     mdg_conn_release_session(c);
     c->draining = 1;
+    mdg_conn_arm_drain_deadline(c);
     mdg_conn_drain_step(c);
 }
 
 static void mdg_conn_schedule(mdg_conn *c)
 {
     uint64_t now;
+    xm_state state;
 
     if (!c->xm || c->xm_closed || c->draining || c->close_submitted) {
         return;
+    }
+    state = xm_conn_state(c->xm);
+    if (c->drain_deadline_ms == 0 &&
+        (state == XM_STATE_CLOSING || state == XM_STATE_FAILED)) {
+        /* A close is under way while the library object is still alive;
+         * bound its remaining drain from the moment the close was observed. */
+        mdg_conn_arm_drain_deadline(c);
     }
     if (!c->peer_error) {
         mdg_conn_try_recv(c);
@@ -390,18 +425,20 @@ static void mdg_conn_schedule(mdg_conn *c)
         return;
     }
     now = xp_io_now_ms(c->srv->loop);
-    if (c->out_len < c->out_cap) {
-        c->write_blocked_ms = 0;
-    } else if (c->write_blocked_ms == 0 && c->send_pending) {
-        c->write_blocked_ms = now != 0 ? now : 1;
-    }
-    if (c->write_blocked_ms != 0 && now >= c->write_blocked_ms &&
-        now - c->write_blocked_ms >= MDG_SRV_WRITE_STALL_MS) {
-        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                "outbound queue stalled at %u bytes; closing connection",
-                (unsigned)c->out_cap);
-        mdg_conn_force_close(c, "outbound queue stalled");
-        return;
+    if (c->drain_deadline_ms == 0) {
+        if (c->out_len < c->out_cap) {
+            c->write_blocked_ms = 0;
+        } else if (c->write_blocked_ms == 0 && c->send_pending) {
+            c->write_blocked_ms = now != 0 ? now : 1;
+        }
+        if (c->write_blocked_ms != 0 && now >= c->write_blocked_ms &&
+            now - c->write_blocked_ms >= MDG_SRV_WRITE_STALL_MS) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "outbound queue stalled at %u bytes; closing connection",
+                    (unsigned)c->out_cap);
+            mdg_conn_force_close(c, "outbound queue stalled");
+            return;
+        }
     }
     mdg_conn_arm_timer(c);
 }
@@ -423,24 +460,14 @@ static void mdg_conn_drive(mdg_conn *c, unsigned ready)
     while (c->xm && !c->xm_closed && guard < 256) {
         unsigned want = 0;
         unsigned r = ready | XM_IO_READ;
-        xm_status st;
         xm_state state;
 
         c->read_again = 0;
         guard++;
-        st = xm_drive(c->xm, r, &want);
+        (void)xm_drive(c->xm, r, &want);
         ready = 0;
         if (c->xm_closed || !c->xm) {
             break;
-        }
-        if (st == XM_EBUSY || st == XM_ENOSPC ||
-            (c->out_len >= c->out_cap && (want & XM_IO_WRITE) != 0)) {
-            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                    "connection output exceeds %u-byte outbound queue; "
-                    "closing connection",
-                    (unsigned)c->out_cap);
-            mdg_conn_force_close(c, "outbound queue full");
-            return;
         }
         /* Keep driving while the transport or the TLS layer may still hold
          * data: read_again is set only once a transport read would block. */
@@ -1019,7 +1046,21 @@ static void mdg_server_on_timer(mdg_server *srv, const xp_io_completion *cpl)
         mdg_conn *c = (mdg_conn *)tn->owner;
 
         c->timer = NULL;
-        if (!c->close_submitted && c->xm && !c->xm_closed) {
+        if (c->close_submitted) {
+            return;
+        }
+        if (c->drain_deadline_ms != 0) {
+            uint64_t now = xp_io_now_ms(srv->loop);
+            if (now >= c->drain_deadline_ms) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "drain deadline reached; closing connection");
+                mdg_conn_submit_close(c);
+            } else if (c->draining) {
+                mdg_conn_drain_step(c);
+            } else if (c->xm && !c->xm_closed) {
+                mdg_conn_drive(c, 0);
+            }
+        } else if (c->xm && !c->xm_closed) {
             mdg_conn_drive(c, 0);
         }
     } else if (tn->kind == MDG_TIMER_DRAIN) {
