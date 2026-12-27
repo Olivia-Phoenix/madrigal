@@ -802,8 +802,8 @@ static sp_node *expect_roster_result(mdg_tc *tc, const char *label,
 static void roster_get_expect_empty(mdg_tc *tc, const char *label,
                                     int timeout_ms, const char *id)
 {
-    char full_cap[512];
-    char bare[256];
+    char full_cap[MDG_JID_MAX];
+    char bare[MDG_JID_MAX];
     const sp_node *q = NULL;
     sp_node *s;
 
@@ -822,8 +822,8 @@ static void roster_get_expect_item(mdg_tc *tc, const char *label,
                                    const char *jid, const char *sub,
                                    const char *ask)
 {
-    char full_cap[512];
-    char bare[256];
+    char full_cap[MDG_JID_MAX];
+    char bare[MDG_JID_MAX];
     const sp_node *q = NULL;
     sp_node *s;
 
@@ -1473,6 +1473,10 @@ static void test_directed_and_probe(void)
                 expect_no_stanza(b1, "b1 not reached by full unavailable",
                                  150);
 
+                /* Directed presence produces no own echo/own copy on the
+                 * sender. */
+                expect_no_stanza(a1, "alice no own copy after directed", 150);
+
                 /* alice disconnects: remaining bare directed target gets an
                  * unavailable on both resources. */
                 CHECK(mdg_tc_close(a1) == 0);
@@ -2042,7 +2046,7 @@ static void test_supersession(void)
                     }
                     expect_no_stanza(
                         b1, "no stale unavailable after replacement available",
-                        300);
+                        500);
 
                     /* Replacement's subsequent update reaches bob. */
                     send_presence(new_a, "new alice dnd", NULL, NULL, NULL,
@@ -2177,6 +2181,7 @@ static void test_restart_persistence(void)
         loop = NULL;
     }
     stop_server(&child, "restart first stop");
+    dump_log_if_failed("presence restart (first run)", before);
 
     /* Restart with the same config and databases. */
     if (start_server(&child, &v4, &v6) == 0) {
