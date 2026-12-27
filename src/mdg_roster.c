@@ -549,8 +549,6 @@ static int handle_set(mdg_roster *r, const mdg_session *sender,
     xmp_roster_item stored;
     xmp_roster_items items;
     xmp_status st;
-    sg_node *item_node;
-    sg_node *query_node;
     sg_node *result;
     int fits;
 
@@ -660,15 +658,7 @@ static int handle_set(mdg_roster *r, const mdg_session *sender,
                                "internal-server-error", "roster set failed");
     }
 
-    item_node = calloc(1, sizeof *item_node);
-    if (!item_node || fill_item_node(item_node, &stored) != 0) {
-        mdg_sg_free(item_node);
-        xmp_rollback(tx);
-        xmp_roster_item_free(&stored);
-        return -1;
-    }
-    fits = mdg_sg_measure(item_node, MDG_ROSTER_ITEM_XML_MAX);
-    mdg_sg_free(item_node);
+    fits = mdg_roster_measure_item(&stored);
     if (fits != 1) {
         if (fits == 0) {
             xmp_rollback(tx);
@@ -695,16 +685,7 @@ static int handle_set(mdg_roster *r, const mdg_session *sender,
         return fail_with_error(out, sender, root, "wait",
                                "internal-server-error", "roster list failed");
     }
-    query_node = calloc(1, sizeof *query_node);
-    if (!query_node || fill_query_node(query_node, &items) != 0) {
-        mdg_sg_free(query_node);
-        xmp_roster_items_free(&items);
-        xmp_rollback(tx);
-        xmp_roster_item_free(&stored);
-        return -1;
-    }
-    fits = mdg_sg_measure(query_node, MDG_ROSTER_QUERY_XML_MAX);
-    mdg_sg_free(query_node);
+    fits = mdg_roster_measure_query(&items);
     xmp_roster_items_free(&items);
     if (fits != 1) {
         if (fits == 0) {
@@ -767,6 +748,74 @@ void mdg_roster_init(mdg_roster *r, xmp_persistence *store,
     r->registry = registry;
     r->local_domain = local_domain;
     r->push_id = 1;
+    r->presence = NULL;
+}
+
+void mdg_roster_set_presence(mdg_roster *r, mdg_presence *p)
+{
+    if (!r) {
+        return;
+    }
+    r->presence = p;
+}
+
+sg_node *mdg_roster_build_result(const char *id, const char *from,
+                                 const char *to,
+                                 const xmp_roster_items *items)
+{
+    return build_result_iq(id, from, to, items);
+}
+
+int mdg_roster_push_item(mdg_roster *r, const mdg_session *owner,
+                         const xmp_roster_item *item,
+                         const char *remove_contact, mdg_out *out)
+{
+    if (!r || !owner || !out || (!item && !remove_contact)) {
+        return -1;
+    }
+    return push_to_owner_resources(r, owner, item, remove_contact, out);
+}
+
+int mdg_roster_measure_item(const xmp_roster_item *item)
+{
+    sg_node *node;
+    int fits;
+
+    if (!item) {
+        return -1;
+    }
+    node = calloc(1, sizeof *node);
+    if (!node) {
+        return -1;
+    }
+    if (fill_item_node(node, item) != 0) {
+        mdg_sg_free(node);
+        return -1;
+    }
+    fits = mdg_sg_measure(node, MDG_ROSTER_ITEM_XML_MAX);
+    mdg_sg_free(node);
+    return fits;
+}
+
+int mdg_roster_measure_query(const xmp_roster_items *items)
+{
+    sg_node *node;
+    int fits;
+
+    if (!items) {
+        return -1;
+    }
+    node = calloc(1, sizeof *node);
+    if (!node) {
+        return -1;
+    }
+    if (fill_query_node(node, items) != 0) {
+        mdg_sg_free(node);
+        return -1;
+    }
+    fits = mdg_sg_measure(node, MDG_ROSTER_QUERY_XML_MAX);
+    mdg_sg_free(node);
+    return fits;
 }
 
 int mdg_roster_handle(mdg_roster *r, const mdg_session *sender,

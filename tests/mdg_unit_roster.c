@@ -1496,6 +1496,208 @@ static void test_budgets(void)
     fixture_destroy(&f);
 }
 
+static void test_measure_helpers(void)
+{
+    char small_jid[] = "bob@example.test";
+    xmp_roster_item small;
+    xmp_roster_item big;
+    xmp_roster_item five[5];
+    xmp_roster_items query;
+    static char big_name[1025];
+    static char big_groups[64][1025];
+    char *big_group_ptrs[64];
+    static char name5[1025];
+    static char groups5[5][6][1001];
+    char *group5_ptrs[5][6];
+    static char jids[5][32];
+    int i;
+    int j;
+
+    memset(&small, 0, sizeof small);
+    small.jid = small_jid;
+    small.subscription = XMP_ROSTER_NONE;
+    CHECK(mdg_roster_measure_item(&small) == 1);
+
+    memset(big_name, 'x', 1024);
+    big_name[1024] = '\0';
+    for (j = 0; j < 64; j++) {
+        memset(big_groups[j], 'a' + (j % 26), 1024);
+        big_groups[j][1024] = '\0';
+        big_group_ptrs[j] = big_groups[j];
+    }
+    memset(&big, 0, sizeof big);
+    big.jid = small_jid;
+    big.name = big_name;
+    big.groups = big_group_ptrs;
+    big.group_count = 64;
+    big.subscription = XMP_ROSTER_NONE;
+    CHECK(mdg_roster_measure_item(&big) == 0);
+
+    memset(&query, 0, sizeof query);
+    query.items = &small;
+    query.count = 1;
+    CHECK(mdg_roster_measure_query(&query) == 1);
+
+    memset(name5, 'n', 1024);
+    name5[1024] = '\0';
+    memset(five, 0, sizeof five);
+    for (i = 0; i < 5; i++) {
+        snprintf(jids[i], sizeof jids[i], "u%d@example.test", i);
+        for (j = 0; j < 6; j++) {
+            memset(groups5[i][j], 'a' + j, 1000);
+            groups5[i][j][1000] = '\0';
+            group5_ptrs[i][j] = groups5[i][j];
+        }
+        five[i].jid = jids[i];
+        five[i].name = name5;
+        five[i].groups = group5_ptrs[i];
+        five[i].group_count = 6;
+        five[i].subscription = XMP_ROSTER_NONE;
+        CHECK(mdg_roster_measure_item(&five[i]) == 1);
+    }
+    memset(&query, 0, sizeof query);
+    query.items = five;
+    query.count = 5;
+    CHECK(mdg_roster_measure_query(&query) == 0);
+
+    CHECK(mdg_roster_measure_item(NULL) == -1);
+    CHECK(mdg_roster_measure_query(NULL) == -1);
+}
+
+static void test_exported_push_and_result(void)
+{
+    fixture f;
+    mdg_out out;
+    parsed_action p;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_roster_item stored;
+    const char *groups[1] = { "Friends" };
+    sg_node *result;
+    mdg_out res;
+    int i;
+    int saw_r1 = 0;
+    int saw_r2 = 0;
+    int saw_id1 = 0;
+    int saw_id2 = 0;
+
+    fixture_init(&f);
+    if (!f.store || !f.reg) {
+        return;
+    }
+    CHECK(f.roster.presence == NULL);
+
+    xmp_error_clear(&err);
+    memset(&stored, 0, sizeof stored);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK);
+    if (tx) {
+        CHECK(xmp_roster_set(tx, "alice@example.test", "bob@example.test",
+                             "Bob", groups, 1, &stored, &err) == XMP_OK);
+        CHECK(xmp_commit(tx, &err) == XMP_OK);
+    }
+
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_roster_push_item(&f.roster, f.alice_r1, &stored, NULL,
+                               &out) == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        for (i = 0; i < 2; i++) {
+            const sg_node *q;
+            const char *id;
+
+            CHECK(out.items[i].conn == &f.conn_alice_r1 ||
+                  out.items[i].conn == &f.conn_alice_r2);
+            if (out.items[i].conn == &f.conn_alice_r1) {
+                saw_r1 = 1;
+            } else {
+                saw_r2 = 1;
+            }
+            CHECK(parse_action(&out.items[i], &p) == 0);
+            if (p.tree) {
+                check_iq_common(p.tree, "set", "alice@example.test",
+                                out.items[i].conn == &f.conn_alice_r1
+                                    ? "alice@example.test/r1"
+                                    : "alice@example.test/r2");
+                id = sg_attr_val(p.tree, "id");
+                CHECK(id != NULL);
+                if (id) {
+                    if (strcmp(id, "mdg-roster-push-1") == 0) {
+                        saw_id1++;
+                    } else if (strcmp(id, "mdg-roster-push-2") == 0) {
+                        saw_id2++;
+                    }
+                }
+                CHECK(p.tree->child_count == 1);
+                if (p.tree->child_count == 1) {
+                    q = &p.tree->children[0];
+                    CHECK_STR(q->ns, ROSTER_NS);
+                    CHECK_STR(q->local, "query");
+                    CHECK(q->attr_count == 0);
+                    CHECK(q->child_count == 1);
+                    if (q->child_count == 1) {
+                        check_item(&q->children[0], "bob@example.test",
+                                   "Bob", "none", NULL, groups, 1);
+                    }
+                }
+            }
+            parsed_action_free(&p);
+        }
+    }
+    CHECK(saw_r1 && saw_r2);
+    CHECK(saw_id1 == 1 && saw_id2 == 1);
+    mdg_out_free(&out);
+
+    result = mdg_roster_build_result("r", "a@b", "a@b/r", NULL);
+    CHECK(result != NULL);
+    if (result) {
+        const sg_node *q;
+
+        check_iq_full(result, "result", "r", "a@b", "a@b/r");
+        CHECK(result->child_count == 1);
+        if (result->child_count == 1) {
+            q = &result->children[0];
+            CHECK_STR(q->ns, ROSTER_NS);
+            CHECK_STR(q->local, "query");
+            CHECK(q->attr_count == 0);
+            CHECK(q->child_count == 0);
+        }
+        mdg_sg_free(result);
+    }
+
+    mdg_roster_set_presence(&f.roster, NULL);
+    CHECK(f.roster.presence == NULL);
+    CHECK(handle_xml(&f.roster, f.alice_r1,
+                     "<iq type='get' id='g1'>"
+                     "<query xmlns='jabber:iq:roster'/></iq>",
+                     &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        CHECK(res.items[0].conn == &f.conn_alice_r1);
+        CHECK(parse_action(&res.items[0], &p) == 0);
+        if (p.tree) {
+            const sg_node *q;
+
+            check_iq_full(p.tree, "result", "g1", "alice@example.test",
+                          "alice@example.test/r1");
+            CHECK(p.tree->child_count == 1);
+            if (p.tree->child_count == 1) {
+                q = &p.tree->children[0];
+                CHECK_STR(q->local, "query");
+                CHECK(q->child_count == 1);
+                if (q->child_count == 1) {
+                    check_item(&q->children[0], "bob@example.test", "Bob",
+                               "none", NULL, groups, 1);
+                }
+            }
+        }
+        parsed_action_free(&p);
+    }
+    mdg_out_free(&res);
+
+    xmp_roster_item_free(&stored);
+    fixture_destroy(&f);
+}
+
 static void test_invalid_args(void)
 {
     fixture f;
@@ -1551,6 +1753,8 @@ int main(void)
     test_validation_errors();
     test_remote_domain();
     test_budgets();
+    test_measure_helpers();
+    test_exported_push_and_result();
     test_invalid_args();
 
     if (g_failures != 0) {
