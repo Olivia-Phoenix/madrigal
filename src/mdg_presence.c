@@ -444,22 +444,41 @@ static int visit_append_root_cb(void *ud, mdg_session *s)
     return 0;
 }
 
-/* Deduplicated recipient session set for broadcasts and session end. */
+/* Deduplicated recipient session set for broadcasts and session end. The
+   `to` JID text is copied into list-owned chunks: callers pass pointers into
+   stack-local parsed JIDs and loop-reused buffers, so borrowing is not safe. */
+#define RECIPIENT_CHUNK_CAP 4096u
+#define RECIPIENT_INLINE_CAP 512u
+
+typedef struct recipient_chunk {
+    struct recipient_chunk *next;
+    size_t used;
+    char data[RECIPIENT_CHUNK_CAP];
+} recipient_chunk;
+
 typedef struct {
     mdg_session *session;
-    char to[MDG_JID_MAX];
+    const char *to;
 } recipient;
 
 typedef struct {
     recipient *items;
     size_t count;
     size_t cap;
+    char inline_data[RECIPIENT_INLINE_CAP];
+    size_t inline_used;
+    recipient_chunk *chunks;
 } recipient_list;
 
 static void recipient_list_free(recipient_list *list)
 {
     if (!list) {
         return;
+    }
+    while (list->chunks) {
+        recipient_chunk *next = list->chunks->next;
+        free(list->chunks);
+        list->chunks = next;
     }
     free(list->items);
     memset(list, 0, sizeof *list);
@@ -471,18 +490,20 @@ static int recipient_list_add(recipient_list *list, mdg_session *session,
     size_t i;
     size_t need;
     recipient *grown;
+    recipient_chunk *chunk;
+    char *copy;
 
     if (!list || !session || !to) {
-        return -1;
-    }
-    need = strlen(to) + 1;
-    if (need > sizeof list->items[0].to) {
         return -1;
     }
     for (i = 0; i < list->count; i++) {
         if (list->items[i].session == session) {
             return 0; /* keep the first (own/contact) entry's to */
         }
+    }
+    need = strlen(to) + 1;
+    if (need > RECIPIENT_CHUNK_CAP) {
+        return -1;
     }
     if (list->count == list->cap) {
         size_t ncap = list->cap ? list->cap * 2 : 8;
@@ -497,8 +518,26 @@ static int recipient_list_add(recipient_list *list, mdg_session *session,
         list->items = grown;
         list->cap = ncap;
     }
+    if (list->inline_used + need <= sizeof list->inline_data) {
+        copy = list->inline_data + list->inline_used;
+        list->inline_used += need;
+    } else {
+        chunk = list->chunks;
+        if (!chunk || chunk->used + need > sizeof chunk->data) {
+            chunk = (recipient_chunk *)malloc(sizeof *chunk);
+            if (!chunk) {
+                return -1;
+            }
+            chunk->next = list->chunks;
+            chunk->used = 0;
+            list->chunks = chunk;
+        }
+        copy = chunk->data + chunk->used;
+        chunk->used += need;
+    }
+    memcpy(copy, to, need);
     list->items[list->count].session = session;
-    memcpy(list->items[list->count].to, to, need);
+    list->items[list->count].to = copy;
     list->count++;
     return 0;
 }

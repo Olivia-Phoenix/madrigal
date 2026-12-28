@@ -201,4 +201,22 @@ if(MDG_BUILD_BENCHMARKS)
     add_executable(bench_registry bench/bench_registry.c)
     target_link_libraries(bench_registry PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable)
     mdg_enable_warnings(bench_registry)
+
+    if(NOT MSVC)
+        add_executable(bench_recipient_list bench/bench_recipient_list.c)
+        get_filename_component(_mdg_ws "${XMPP_CONNECTION_DIR}/.." ABSOLUTE)
+        target_include_directories(bench_recipient_list PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${XMPP_CONNECTION_DIR}/include
+            ${XMPP_AUTH_DIR}/include
+            ${XMPP_PLATFORM_DIR}/include
+            ${XMPP_PERSISTENCE_DIR}/include
+            ${XMPP_I18N_DIR}/include
+            ${OP_HASHTABLE_DIR}/include
+            ${_mdg_ws}/StanzaParser/include
+            ${_mdg_ws}/StanzaGenerator/include)
+        target_compile_options(bench_recipient_list PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(bench_recipient_list PRIVATE -Wl,--gc-sections)
+        mdg_enable_warnings(bench_recipient_list)
+    endif()
 endif()

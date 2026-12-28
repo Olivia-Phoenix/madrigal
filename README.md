@@ -141,7 +141,10 @@ cmake --build --preset linux-release --target bench_registry
 ```
 
 It measures bare-JID visits (single account, multi-resource account and a
-100-contact broadcast), full-JID lookups, and session bind/release.
+100-contact broadcast), full-JID lookups, and session bind/release. On
+GCC/Clang builds, `-DMDG_BUILD_BENCHMARKS=ON` also builds
+`bench_recipient_list`, a microbenchmark for the presence recipient-list
+helpers (`--target-ms` is the only option).
 
 ## Configuration
 

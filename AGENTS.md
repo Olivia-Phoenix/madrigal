@@ -44,7 +44,9 @@ are linked PRIVATE.
   `mdg_test_support.[ch]`, `certs/` fixtures for `example.test` with test-only
   keys). Test-only `mdg_test_template.[ch]` builds seeded auth / migrated
   persistence SQLite templates once per process and copies them per fixture.
-  `bench/bench_registry.c` is the black-box registry benchmark (built only with
+  `bench/bench_registry.c` is the black-box registry benchmark and
+  `bench/bench_recipient_list.c` is a GCC/Clang-only microbenchmark of the
+  presence `recipient_list` helpers (both built only with
   `-DMDG_BUILD_BENCHMARKS=ON`, not registered with CTest).
 - **Presets/options:** `linux-debug`, `linux-release` (asserts on), `linux-asan`,
   `linux-tsan` and `win-debug`; no
