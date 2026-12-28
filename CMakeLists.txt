@@ -12,6 +12,7 @@ else()
     set(MDG_DEFAULT_BUILD_TESTS OFF)
 endif()
 option(MDG_BUILD_TESTS "Build the test suite" ${MDG_DEFAULT_BUILD_TESTS})
+option(MDG_BUILD_BENCHMARKS "Build benchmark harnesses" OFF)
 
 set(XMPP_CONNECTION_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../XmppConnection"
     CACHE PATH "Path to the XmppConnection source tree")
@@ -194,4 +195,10 @@ if(MDG_BUILD_TESTS)
         MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
     mdg_enable_warnings(test_mdg_message_it)
     add_test(NAME mdg_message_it COMMAND test_mdg_message_it)
+endif()
+
+if(MDG_BUILD_BENCHMARKS)
+    add_executable(bench_registry bench/bench_registry.c)
+    target_link_libraries(bench_registry PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable)
+    mdg_enable_warnings(bench_registry)
 endif()
