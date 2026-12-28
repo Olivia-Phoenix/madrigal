@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MDG_MAM_COMPONENT "mdg_mam"
 #define MDG_MAM_CLIENT_NS "jabber:client"
@@ -140,6 +141,36 @@ static sg_node *iq_new(const char *type, const char *id, const char *from,
     return iq;
 }
 
+/* ---- timestamps --------------------------------------------------------- */
+
+static int mam_format_timestamp(int64_t ms, char out[21])
+{
+    time_t t = (time_t)(ms / 1000);
+    struct tm tm;
+    int n;
+
+    memset(&tm, 0, sizeof tm);
+#ifdef _WIN32
+    if (gmtime_s(&tm, &t) != 0) {
+        return -1;
+    }
+#else
+    if (gmtime_r(&t, &tm) == NULL) {
+        return -1;
+    }
+#endif
+    if (tm.tm_year + 1900 < 0 || tm.tm_year + 1900 > 9999) {
+        return -1;
+    }
+    n = snprintf(out, 21, "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+                 tm.tm_min, tm.tm_sec);
+    if (n < 0 || n != 20) {
+        return -1;
+    }
+    return 0;
+}
+
 /* ---- errors and logging ------------------------------------------------- */
 
 static const char *error_id(const sp_node *root)
@@ -238,6 +269,86 @@ static sg_node *build_fin_iq(const char *id, const char *from, const char *to,
         return NULL;
     }
     return iq;
+}
+
+static int mam_build_result_message(const char *archive,
+                                    const char *requester_full,
+                                    const char *queryid,
+                                    const xmp_archived_message *row,
+                                    sg_node **out)
+{
+    sg_node *msg = node_new(MDG_MAM_CLIENT_NS, "message");
+    sg_node *result = NULL;
+    sg_node *fwd = NULL;
+    sg_node *delay = NULL;
+    char stamp[21];
+
+    *out = NULL;
+    if (!msg) {
+        return -1;
+    }
+    if (node_add_attr(msg, "from", archive) != 0 ||
+        node_add_attr(msg, "to", requester_full) != 0) {
+        goto fail;
+    }
+    result = node_new(MDG_MAM_NS, "result");
+    if (!result) {
+        goto fail;
+    }
+    if (node_add_attr(result, "id", row->uid) != 0 ||
+        (queryid && node_add_attr(result, "queryid", queryid) != 0)) {
+        goto fail;
+    }
+    fwd = node_new(MDG_MAM_FORWARD_NS, "forwarded");
+    if (!fwd) {
+        goto fail;
+    }
+    if (mam_format_timestamp(row->ts, stamp) != 0) {
+        goto fail;
+    }
+    delay = node_new(MDG_MAM_DELAY_NS, "delay");
+    if (!delay || node_add_attr(delay, "stamp", stamp) != 0) {
+        goto fail;
+    }
+    if (node_add_child(fwd, delay) != 0) {
+        goto fail;
+    }
+    delay = NULL;
+    if (row->stanza.data && row->stanza.len > 0) {
+        sp_node *sp = NULL;
+        sg_node *inner = NULL;
+
+        if (mdg_sp_parse_stanza(row->stanza.data, row->stanza.len, &sp) !=
+                MDG_SG_OK ||
+            !sp) {
+            goto fail;
+        }
+        if (mdg_sg_from_sp(sp, NULL, &inner) != MDG_SG_OK || !inner) {
+            mdg_sp_free(sp);
+            goto fail;
+        }
+        mdg_sp_free(sp);
+        if (node_add_child(fwd, inner) != 0) {
+            mdg_sg_free(inner);
+            goto fail;
+        }
+    }
+    if (node_add_child(result, fwd) != 0) {
+        goto fail;
+    }
+    fwd = NULL;
+    if (node_add_child(msg, result) != 0) {
+        goto fail;
+    }
+    result = NULL;
+    *out = msg;
+    return 0;
+fail:
+    mdg_sg_free(delay);
+    mdg_sg_free(fwd);
+    mdg_sg_free(result);
+    mdg_sg_free(msg);
+    return -1;
 }
 
 /* ---- query parsing ------------------------------------------------------ */
@@ -763,7 +874,7 @@ static int mam_parse_query(const sp_node *query, mam_query_spec *s)
 
 static int handle_query_set(mdg_mam *m, const mdg_session *sender,
                             const sp_node *root, const sp_node *query,
-                            mdg_out *out)
+                            const char *queryid, mdg_out *out)
 {
     xmp_txn *tx = NULL;
     xmp_error err;
@@ -771,15 +882,25 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
     xmp_archive_page page;
     xmp_status st;
     mam_query_spec spec;
-    sg_node *iq;
-    int rc;
+    sg_node **nodes = NULL;
+    size_t *lens = NULL;
+    sg_node *iq = NULL;
+    size_t i;
+    size_t start = 0;
+    size_t end = 0;
+    bool backward;
+    bool flip;
+    bool build_failed = false;
 
     memset(&page, 0, sizeof page);
+    memset(&spec, 0, sizeof spec);
     if (mam_parse_query(query, &spec) != 0) {
         mam_spec_free(&spec);
         return fail_with_error(out, sender, root, "modify", "bad-request",
                                "mam query malformed");
     }
+    backward = spec.rsm_before != NULL || spec.rsm_last_page;
+    flip = spec.flip_page;
     memset(&q, 0, sizeof q);
     q.with_jid = spec.has_with ? spec.with_buf : NULL;
     q.has_start = spec.has_start;
@@ -818,23 +939,125 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
                                "internal-server-error", "mam page failed");
     }
 
-    iq = build_fin_iq(error_id(root), sender->bare, sender->full, NULL,
-                      page.complete, page.has_items ? page.first_uid : NULL,
-                      page.has_items ? page.last_uid : NULL);
-    xmp_archive_page_free(&page);
-    if (!iq) {
+    if (page.count > 0) {
+        nodes = calloc(page.count, sizeof *nodes);
+        lens = calloc(page.count, sizeof *lens);
+        if (!nodes || !lens) {
+            build_failed = true;
+        } else {
+            for (i = 0; i < page.count; i++) {
+                char *bytes = NULL;
+                size_t blen = 0;
+
+                if (mam_build_result_message(sender->bare, sender->full,
+                                             queryid, &page.items[i],
+                                             &nodes[i]) != 0 ||
+                    mdg_sg_serialize(nodes[i], &bytes, &blen) != MDG_SG_OK) {
+                    free(bytes);
+                    build_failed = true;
+                    break;
+                }
+                free(bytes);
+                lens[i] = blen;
+            }
+        }
+    }
+
+    if (!build_failed) {
+        if (backward) {
+            size_t total = 0;
+
+            i = page.count;
+            while (i > 0) {
+                if (i == page.count ||
+                    total + lens[i - 1] <= MDG_MAM_RESPONSE_XML_MAX) {
+                    total += lens[i - 1];
+                    i--;
+                } else {
+                    break;
+                }
+            }
+            start = i;
+            end = page.count;
+        } else {
+            size_t total = 0;
+
+            i = 0;
+            while (i < page.count) {
+                if (i == 0 ||
+                    total + lens[i] <= MDG_MAM_RESPONSE_XML_MAX) {
+                    total += lens[i];
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            start = 0;
+            end = i;
+        }
+        iq = build_fin_iq(error_id(root), sender->bare, sender->full, queryid,
+                          page.complete && (end - start) == page.count,
+                          end > start ? page.items[start].uid : NULL,
+                          end > start ? page.items[end - 1].uid : NULL);
+        if (!iq) {
+            build_failed = true;
+        }
+    }
+
+    if (build_failed) {
+        for (i = 0; i < page.count; i++) {
+            mdg_sg_free(nodes ? nodes[i] : NULL);
+        }
+        free(nodes);
+        free(lens);
+        xmp_archive_page_free(&page);
+        return fail_with_error(out, sender, root, "wait",
+                               "internal-server-error",
+                               "mam response build failed");
+    }
+
+    {
+        size_t emitted = 0;
+        size_t total = end - start;
+
+        while (emitted < total) {
+            size_t idx = flip ? end - 1 - emitted : start + emitted;
+            sg_node *node = nodes[idx];
+
+            nodes[idx] = NULL;
+            if (mdg_out_add(out, sender->conn, node) != 0) {
+                mdg_sg_free(node);
+                build_failed = true;
+                break;
+            }
+            emitted++;
+        }
+    }
+    if (build_failed) {
+        for (i = 0; i < page.count; i++) {
+            mdg_sg_free(nodes ? nodes[i] : NULL);
+        }
+        free(nodes);
+        free(lens);
+        mdg_sg_free(iq);
+        xmp_archive_page_free(&page);
         mdg_out_free(out);
         return -1;
     }
+    for (i = 0; i < page.count; i++) {
+        mdg_sg_free(nodes ? nodes[i] : NULL);
+    }
+    free(nodes);
+    free(lens);
+    xmp_archive_page_free(&page);
     if (mdg_out_add(out, sender->conn, iq) != 0) {
         mdg_sg_free(iq);
         mdg_out_free(out);
         return -1;
     }
-    rc = 0;
     mdg_log(MDG_LOG_DEBUG, MDG_MAM_COMPONENT, "serving mam query for %s",
             sender->full);
-    return rc;
+    return 0;
 }
 
 void mdg_mam_init(mdg_mam *m, xmp_persistence *store)
@@ -871,6 +1094,7 @@ int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
     const sp_node *child;
     const char *cns;
     const char *clocal;
+    const char *queryid = NULL;
     int is_query;
     int is_meta;
 
@@ -919,6 +1143,7 @@ int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
             if (is_query && strcmp(a->local, "queryid") == 0 &&
                 !seen_queryid) {
                 seen_queryid = 1;
+                queryid = a->value ? a->value : "";
             } else if (is_query && strcmp(a->local, "node") == 0 &&
                        !seen_node) {
                 seen_node = 1;
@@ -951,5 +1176,5 @@ int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
         return fail_with_error(out, sender, root, "modify", "bad-request",
                                "mam query get unsupported");
     }
-    return handle_query_set(m, sender, root, child, out);
+    return handle_query_set(m, sender, root, child, queryid, out);
 }

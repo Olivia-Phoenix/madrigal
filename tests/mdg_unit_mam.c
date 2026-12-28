@@ -467,6 +467,87 @@ static void expect_fin(const mdg_out *out, const mdg_session *sender,
     }
 }
 
+static long serialized_len(const sg_node *node)
+{
+    size_t cap = 1024;
+
+    for (;;) {
+        char *buf = malloc(cap);
+        sg_buffer b;
+        sg_status st;
+
+        if (!buf) {
+            return -1;
+        }
+        b.data = buf;
+        b.len = 0;
+        b.cap = cap;
+        st = sg_other_top(&b, node);
+        free(buf);
+        if (st == SG_OK && b.len < cap) {
+            return (long)b.len;
+        }
+        if (st != SG_OK && st != SG_ENOSPC) {
+            return -1;
+        }
+        if (cap > ((size_t)1 << 20)) {
+            return -1;
+        }
+        cap *= 2;
+    }
+}
+
+static const char *result_id(const mdg_out_item *it)
+{
+    const sg_node *root;
+    const sg_node *res;
+
+    if (!it || !it->stanza) {
+        return NULL;
+    }
+    root = it->stanza;
+    if (!root->local || strcmp(root->local, "message") != 0) {
+        return NULL;
+    }
+    res = sg_child(root, MDG_MAM_NS, "result");
+    return res ? sg_attr_val(res, "id") : NULL;
+}
+
+static int append_raw_row(fixture *f, const char *archive, const char *uid,
+                          int64_t ts, const char *with_jid,
+                          const char *stanza, bool offline)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_new_message msg;
+    xmp_append_result res;
+
+    memset(&msg, 0, sizeof msg);
+    memset(&res, 0, sizeof res);
+    msg.kind = XMP_KIND_CHAT;
+    msg.with_jid = with_jid;
+    msg.ts = ts;
+    msg.stanza.data = (const uint8_t *)stanza;
+    msg.stanza.len = stanza ? strlen(stanza) : 0;
+    msg.body = "hello";
+    msg.offline = offline;
+    xmp_error_clear(&err);
+    if (xmp_write_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_append(tx, archive, uid, &msg, &res, &err) != XMP_OK ||
+        !res.stored) {
+        xmp_rollback(tx);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_commit(tx, &err) != XMP_OK) {
+        return -1;
+    }
+    return 0;
+}
+
 /* ---- tests -------------------------------------------------------------- */
 
 static void test_is_request_and_dispatch_validation(void)
@@ -947,10 +1028,9 @@ static void test_default_and_clamped_max(void)
     static char uids[1001][XMP_UID_BUF];
     static seed_row rows[1001];
     char u50[XMP_UID_BUF];
-    char u1000[XMP_UID_BUF];
-    char u1001[XMP_UID_BUF];
     char inner[256];
     size_t i;
+    int k;
 
     if (fixture_init(&f) != 0) {
         return;
@@ -963,24 +1043,421 @@ static void test_default_and_clamped_max(void)
         rows[i].ts = 1700000000000LL + (int64_t)i * 1000;
     }
     test_uid(u50, 50);
-    test_uid(u1000, 1000);
-    test_uid(u1001, 1001);
     CHECK(seed_rows(&f, &carols, "carol@example.test", rows, 1001) == 0);
 
     /* default limit 50 */
     CHECK(run_query(&f, &carols, "d1", "", &out) == 0);
+    CHECK(out.count == 51);
     expect_fin(&out, &carols, "d1", U1, u50, 0);
     mdg_out_free(&out);
-    /* max=5000 clamps to 1000 */
+    /* max=5000 is accepted: a larger page than the default, cut by the
+     * 48 KiB response cap before the store's 1000 limit matters */
     CHECK(run_query(&f, &carols, "d2",
                     RSM_OPEN "<max>5000</max>" RSM_CLOSE, &out) == 0);
-    expect_fin(&out, &carols, "d2", U1, u1000, 0);
+    k = (int)out.count - 1;
+    CHECK(k > 50 && k < 1001);
+    if (k > 50 && k < 1001) {
+        expect_fin(&out, &carols, "d2", U1, uids[k - 1], 0);
+    }
     mdg_out_free(&out);
-    /* remaining row completes */
+    /* paging continues after the emitted prefix */
+    if (k > 50 && k < 1001) {
+        snprintf(inner, sizeof inner,
+                 RSM_OPEN "<max>5000</max><after>%s</after>" RSM_CLOSE,
+                 uids[k - 1]);
+        CHECK(run_query(&f, &carols, "d3", inner, &out) == 0);
+        CHECK(out.count >= 2);
+        if (out.count >= 2) {
+            CHECK_STR(result_id(&out.items[0]), uids[k]);
+        }
+        mdg_out_free(&out);
+    }
+
+    fixture_destroy(&f);
+}
+
+static void test_result_messages_shape(void)
+{
+    fixture f;
+    mdg_out out;
+    mdg_session daves;
+    int conn_dave = 0;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    bool redacted = false;
+    static const seed_row rows[] = {
+        {U1, "carol@example.test", 1700000000000LL},
+        {U2, "carol@example.test", 1700000001000LL},
+    };
+    const sg_node *msg;
+    const sg_node *res;
+    const sg_node *fwd;
+    const sg_node *delay;
+    const sg_node *inner;
+    const sg_node *body;
+    const sg_node *sid;
+    const sg_node *fin;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    make_session(&daves, "dave", "example.test", "r1", &conn_dave);
+    CHECK(seed_rows(&f, &daves, "dave@example.test", rows, 2) == 0);
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx != NULL);
+    if (tx) {
+        xmp_error_clear(&err);
+        CHECK(xmp_redact(tx, "dave@example.test", U2, &redacted, &err) ==
+              XMP_OK);
+        CHECK(redacted);
+        xmp_error_clear(&err);
+        CHECK(xmp_commit(tx, &err) == XMP_OK);
+    }
+
+    CHECK(handle_xml(&f.mam, &daves,
+                     "<iq type='set' id='m1'>"
+                     "<query xmlns='urn:xmpp:mam:2' queryid='q-1'>" RSM_OPEN
+                     "<max>10</max>" RSM_CLOSE "</query></iq>",
+                     &out) == 0);
+    CHECK(out.count == 3);
+    if (out.count == 3) {
+        CHECK(out.items[0].conn == &conn_dave);
+        msg = out.items[0].stanza;
+        CHECK_STR(msg->ns, "jabber:client");
+        CHECK_STR(msg->local, "message");
+        CHECK_STR(sg_attr_val(msg, "from"), "dave@example.test");
+        CHECK_STR(sg_attr_val(msg, "to"), "dave@example.test/r1");
+        CHECK(sg_attr_val(msg, "type") == NULL);
+        CHECK(sg_attr_val(msg, "id") == NULL);
+        CHECK(msg->attr_count == 2);
+        CHECK(msg->child_count == 1);
+        res = sg_child(msg, MDG_MAM_NS, "result");
+        CHECK(res != NULL);
+        if (res) {
+            CHECK_STR(sg_attr_val(res, "queryid"), "q-1");
+            CHECK_STR(sg_attr_val(res, "id"), U1);
+            CHECK(res->child_count == 1);
+            fwd = sg_child(res, "urn:xmpp:forward:0", "forwarded");
+            CHECK(fwd != NULL);
+            if (fwd) {
+                CHECK(fwd->child_count == 2);
+                CHECK_STR(fwd->children[0].ns, "urn:xmpp:delay");
+                delay = sg_child(fwd, "urn:xmpp:delay", "delay");
+                CHECK(delay != NULL);
+                CHECK_STR(sg_attr_val(delay, "stamp"),
+                          "2023-11-14T22:13:20Z");
+                inner = sg_child(fwd, "jabber:client", "message");
+                CHECK(inner != NULL);
+                if (inner) {
+                    CHECK_STR(sg_attr_val(inner, "from"),
+                              "carol@example.test");
+                    CHECK_STR(sg_attr_val(inner, "to"),
+                              "dave@example.test/r1");
+                    CHECK_STR(sg_attr_val(inner, "type"), "chat");
+                    CHECK_STR(sg_attr_val(inner, "id"), U1);
+                    body = sg_child(inner, "jabber:client", "body");
+                    CHECK(body != NULL);
+                    CHECK_STR(body ? body->text : NULL, "hello " U1);
+                    sid = sg_child(inner, "urn:xmpp:sid:0", "stanza-id");
+                    CHECK(sid != NULL);
+                    CHECK_STR(sid ? sg_attr_val(sid, "id") : NULL, U1);
+                    CHECK_STR(sid ? sg_attr_val(sid, "by") : NULL,
+                              "dave@example.test");
+                }
+            }
+        }
+        /* redacted row: forwarded has delay only */
+        msg = out.items[1].stanza;
+        res = sg_child(msg, MDG_MAM_NS, "result");
+        CHECK(res != NULL);
+        if (res) {
+            CHECK_STR(sg_attr_val(res, "queryid"), "q-1");
+            CHECK_STR(sg_attr_val(res, "id"), U2);
+            fwd = sg_child(res, "urn:xmpp:forward:0", "forwarded");
+            CHECK(fwd != NULL);
+            if (fwd) {
+                CHECK(fwd->child_count == 1);
+                delay = sg_child(fwd, "urn:xmpp:delay", "delay");
+                CHECK(delay != NULL);
+                CHECK_STR(sg_attr_val(delay, "stamp"),
+                          "2023-11-14T22:13:21Z");
+                CHECK(sg_child(fwd, "jabber:client", "message") == NULL);
+            }
+        }
+        expect_fin(&out, &daves, "m1", U1, U2, 1);
+        fin = sg_child(out.items[2].stanza, MDG_MAM_NS, "fin");
+        CHECK(fin != NULL);
+        CHECK_STR(fin ? sg_attr_val(fin, "queryid") : NULL, "q-1");
+    }
+    mdg_out_free(&out);
+
+    /* query without queryid: no queryid attribute anywhere */
+    CHECK(handle_xml(&f.mam, &daves,
+                     "<iq type='set' id='m2'>"
+                     "<query xmlns='urn:xmpp:mam:2'>" RSM_OPEN
+                     "<max>10</max>" RSM_CLOSE "</query></iq>",
+                     &out) == 0);
+    CHECK(out.count == 3);
+    if (out.count == 3) {
+        res = sg_child(out.items[0].stanza, MDG_MAM_NS, "result");
+        CHECK(res != NULL && sg_attr_val(res, "queryid") == NULL);
+        res = sg_child(out.items[1].stanza, MDG_MAM_NS, "result");
+        CHECK(res != NULL && sg_attr_val(res, "queryid") == NULL);
+        expect_fin(&out, &daves, "m2", U1, U2, 1);
+        fin = sg_child(out.items[2].stanza, MDG_MAM_NS, "fin");
+        CHECK(fin != NULL && sg_attr_val(fin, "queryid") == NULL);
+    }
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
+static void test_corrupt_blob_fails_whole_response(void)
+{
+    fixture f;
+    mdg_out out;
+    mdg_session eves;
+    int conn_eve = 0;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    make_session(&eves, "eve", "example.test", "r1", &conn_eve);
+    CHECK(append_raw_row(&f, "eve@example.test", U1, 1700000000000LL,
+                         "bob@example.test", "not xml", false) == 0);
+    CHECK(query_one(&f, &eves, "c1", NULL, NULL, 10, &out) == 0);
+    expect_iq_error(&out, &eves, "wait", "internal-server-error", "c1", 1);
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
+static void test_flip_page_and_complete(void)
+{
+    fixture f;
+    mdg_out out;
+    static const seed_row alice_rows[] = {
+        {U1, "bob@example.test", 1700000001000LL},
+        {U2, "carol@example.test", 1700000002000LL},
+        {U3, "bob@example.test", 1700000003000LL},
+        {U4, "bob@example.test", 1700000004000LL},
+        {U5, "bob@example.test", 1700000005000LL},
+        {U6, "bob@example.test", 1700000006000LL},
+    };
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(seed_rows(&f, &f.alice_r1, "alice@example.test", alice_rows, 6) ==
+          0);
+
+    CHECK(run_query(&f, &f.alice_r1, "fl1",
+                    RSM_OPEN "<max>2</max>" RSM_CLOSE "<flip-page/>",
+                    &out) == 0);
+    CHECK(out.count == 3);
+    if (out.count == 3) {
+        CHECK_STR(result_id(&out.items[0]), U2);
+        CHECK_STR(result_id(&out.items[1]), U1);
+        expect_fin(&out, &f.alice_r1, "fl1", U1, U2, 0);
+    }
+    mdg_out_free(&out);
+
+    CHECK(run_query(&f, &f.alice_r1, "fl2",
+                    RSM_OPEN "<max>2</max>" RSM_CLOSE, &out) == 0);
+    CHECK(out.count == 3);
+    if (out.count == 3) {
+        CHECK_STR(result_id(&out.items[0]), U1);
+        CHECK_STR(result_id(&out.items[1]), U2);
+        expect_fin(&out, &f.alice_r1, "fl2", U1, U2, 0);
+    }
+    mdg_out_free(&out);
+
+    CHECK(run_query(&f, &f.alice_r1, "fl3",
+                    RSM_OPEN "<max>10</max>" RSM_CLOSE, &out) == 0);
+    CHECK(out.count == 7);
+    if (out.count == 7) {
+        CHECK_STR(result_id(&out.items[0]), U1);
+        CHECK_STR(result_id(&out.items[1]), U2);
+        CHECK_STR(result_id(&out.items[2]), U3);
+        CHECK_STR(result_id(&out.items[3]), U4);
+        CHECK_STR(result_id(&out.items[4]), U5);
+        CHECK_STR(result_id(&out.items[5]), U6);
+        expect_fin(&out, &f.alice_r1, "fl3", U1, U6, 1);
+    }
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
+static void test_byte_cap_forward_and_backward(void)
+{
+    fixture f;
+    mdg_out out;
+    mdg_session bigs;
+    int conn_big = 0;
+    char uids[20][XMP_UID_BUF];
+    char inner[1024];
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    size_t i;
+    size_t sum;
+    size_t sum2;
+    long next_len;
+    int k;
+    int m;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    make_session(&bigs, "big", "example.test", "r1", &conn_big);
+    for (i = 0; i < 20; i++) {
+        test_uid(uids[i], (unsigned)(101 + i));
+    }
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx != NULL);
+    if (!tx) {
+        fixture_destroy(&f);
+        return;
+    }
+    for (i = 0; i < 20; i++) {
+        char padding[4001];
+        char stanza[4600];
+        xmp_new_message msg;
+        xmp_append_result res;
+        int len;
+
+        memset(padding, 'a', 4000);
+        padding[4000] = '\0';
+        len = snprintf(stanza, sizeof stanza,
+                       "<message xmlns='jabber:client' "
+                       "from='bob@example.test' to='big@example.test/r1' "
+                       "type='chat' id='%s'><body>%s</body>"
+                       "<stanza-id xmlns='urn:xmpp:sid:0' id='%s' "
+                       "by='big@example.test'/></message>",
+                       uids[i], padding, uids[i]);
+        CHECK(len > 0 && (size_t)len < sizeof stanza);
+        memset(&msg, 0, sizeof msg);
+        memset(&res, 0, sizeof res);
+        msg.kind = XMP_KIND_CHAT;
+        msg.with_jid = "bob@example.test";
+        msg.ts = 1700000000000LL + (int64_t)i * 1000;
+        msg.stanza.data = (const uint8_t *)stanza;
+        msg.stanza.len = (size_t)len;
+        msg.offline = false;
+        xmp_error_clear(&err);
+        CHECK(xmp_append(tx, "big@example.test", uids[i], &msg, &res, &err) ==
+                  XMP_OK &&
+              res.stored);
+    }
+    xmp_error_clear(&err);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+
+    /* forward: prefix fits under the cap */
+    snprintf(inner, sizeof inner, RSM_OPEN "<max>20</max>" RSM_CLOSE);
+    CHECK(run_query(&f, &bigs, "bc1", inner, &out) == 0);
+    k = (int)out.count - 1;
+    CHECK(k >= 1 && k < 20);
+    sum = 0;
+    for (i = 0; i < (size_t)k; i++) {
+        long len = serialized_len(out.items[i].stanza);
+
+        CHECK(len > 0);
+        sum += (size_t)len;
+        CHECK_STR(result_id(&out.items[i]), uids[i]);
+    }
+    CHECK(sum <= MDG_MAM_RESPONSE_XML_MAX);
+    expect_fin(&out, &bigs, "bc1", uids[0], uids[k - 1], 0);
+    mdg_out_free(&out);
+
+    /* next result exists and would exceed the cap */
+    CHECK(k < 20);
+    if (k < 20) {
+        snprintf(inner, sizeof inner,
+                 FORM_OPEN "<field var='ids'><value>%s</value></field>"
+                 FORM_CLOSE,
+                 uids[k]);
+        CHECK(run_query(&f, &bigs, "bc2", inner, &out) == 0);
+        CHECK(out.count == 2);
+        if (out.count == 2) {
+            next_len = serialized_len(out.items[0].stanza);
+            CHECK(next_len > 0);
+            CHECK(sum + (size_t)next_len > MDG_MAM_RESPONSE_XML_MAX);
+            expect_fin(&out, &bigs, "bc2", uids[k], uids[k], 1);
+        }
+        mdg_out_free(&out);
+
+        /* after = last emitted continues contiguously */
+        snprintf(inner, sizeof inner,
+                 RSM_OPEN "<max>20</max><after>%s</after>" RSM_CLOSE,
+                 uids[k - 1]);
+        CHECK(run_query(&f, &bigs, "bc3", inner, &out) == 0);
+        CHECK(out.count >= 2);
+        if (out.count >= 2) {
+            CHECK_STR(result_id(&out.items[0]), uids[k]);
+        }
+        mdg_out_free(&out);
+    }
+
+    /* backwards last page: keep the newest suffix */
+    snprintf(inner, sizeof inner, RSM_OPEN "<max>20</max><before/>" RSM_CLOSE);
+    CHECK(run_query(&f, &bigs, "bc4", inner, &out) == 0);
+    m = (int)out.count - 1;
+    CHECK(m >= 1 && m < 20);
+    if (m >= 1 && m < 20) {
+        sum2 = 0;
+        for (i = 0; i < (size_t)m; i++) {
+            long len = serialized_len(out.items[i].stanza);
+
+            CHECK(len > 0);
+            sum2 += (size_t)len;
+            CHECK_STR(result_id(&out.items[i]), uids[20 - (size_t)m + i]);
+        }
+        CHECK(sum2 <= MDG_MAM_RESPONSE_XML_MAX);
+        expect_fin(&out, &bigs, "bc4", uids[20 - (size_t)m], uids[19], 0);
+    }
+    mdg_out_free(&out);
+    if (m >= 1 && m < 20) {
+        snprintf(inner, sizeof inner,
+                 FORM_OPEN "<field var='ids'><value>%s</value></field>"
+                 FORM_CLOSE,
+                 uids[19 - (size_t)m]);
+        CHECK(run_query(&f, &bigs, "bc5", inner, &out) == 0);
+        CHECK(out.count == 2);
+        if (out.count == 2) {
+            next_len = serialized_len(out.items[0].stanza);
+            CHECK(next_len > 0);
+            CHECK(sum2 + (size_t)next_len > MDG_MAM_RESPONSE_XML_MAX);
+        }
+        mdg_out_free(&out);
+    }
+
+    /* backwards with cursor: suffix adjacent to the cursor */
     snprintf(inner, sizeof inner,
-             RSM_OPEN "<max>5000</max><after>%s</after>" RSM_CLOSE, u1000);
-    CHECK(run_query(&f, &carols, "d3", inner, &out) == 0);
-    expect_fin(&out, &carols, "d3", u1001, u1001, 1);
+             RSM_OPEN "<max>20</max><before>%s</before>" RSM_CLOSE, uids[19]);
+    CHECK(run_query(&f, &bigs, "bc6", inner, &out) == 0);
+    m = (int)out.count - 1;
+    CHECK(m >= 1 && m < 19);
+    if (m >= 1 && m < 19) {
+        for (i = 0; i < (size_t)m; i++) {
+            CHECK_STR(result_id(&out.items[i]), uids[19 - (size_t)m + i]);
+        }
+        expect_fin(&out, &bigs, "bc6", uids[19 - (size_t)m], uids[18], 0);
+    }
+    mdg_out_free(&out);
+
+    /* a small matching set completes */
+    snprintf(inner, sizeof inner,
+             FORM_OPEN "<field var='after-id'><value>%s</value></field>"
+             FORM_CLOSE RSM_OPEN "<max>20</max>" RSM_CLOSE,
+             uids[14]);
+    CHECK(run_query(&f, &bigs, "bc7", inner, &out) == 0);
+    CHECK(out.count == 6);
+    if (out.count == 6) {
+        for (i = 0; i < 5; i++) {
+            CHECK_STR(result_id(&out.items[i]), uids[15 + i]);
+        }
+        expect_fin(&out, &bigs, "bc7", uids[15], uids[19], 1);
+    }
     mdg_out_free(&out);
 
     fixture_destroy(&f);
@@ -993,6 +1470,10 @@ int main(void)
     test_filters_errors();
     test_rsm_and_query_errors();
     test_default_and_clamped_max();
+    test_result_messages_shape();
+    test_corrupt_blob_fails_whole_response();
+    test_flip_page_and_complete();
+    test_byte_cap_forward_and_backward();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
