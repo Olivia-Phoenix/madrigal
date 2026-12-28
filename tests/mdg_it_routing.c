@@ -3,6 +3,7 @@
 #include "mdg_stanza.h"
 #include "mdg_test_client.h"
 #include "mdg_test_support.h"
+#include "mdg_test_template.h"
 #include "xmpp_auth_sqlite.h"
 #include "xmpp_i18n.h"
 #include "xmpp_platform.h"
@@ -28,14 +29,6 @@ static char g_madrigal_db[MDG_TEST_PATH_MAX];
 static char g_log[MDG_TEST_PATH_MAX];
 
 /* ---- server harness (same pattern as mdg_it_server.c) ------------------ */
-
-static void prepare_password(const char *in, char *out, size_t cap)
-{
-    if (xi_opaque_prepare(in, out, cap) != XI_OK) {
-        fprintf(stderr, "cannot prepare password\n");
-        exit(2);
-    }
-}
 
 static int setup_dir(const char *domain)
 {
@@ -87,47 +80,38 @@ static int setup_dir(const char *domain)
     return 0;
 }
 
-static xa_db *open_db(void)
-{
-    xa_db *db = NULL;
-    char err[512];
-
-    if (mdg_auth_open(g_db, &db, err, sizeof err) != 0) {
-        fprintf(stderr, "FAIL: cannot open auth db: %s\n", err);
-        g_failures++;
-        return NULL;
-    }
-    return db;
-}
-
-static void db_bootstrap(xa_db *db, const char *jid, const char *password)
+static int seed_bootstrap(xa_db *db, const char *jid, const char *password)
 {
     char pw[MDG_RESOURCE_MAX];
     xa_error err;
+    int rc = -1;
 
-    prepare_password(password, pw, sizeof pw);
-    xa_error_clear(&err);
-    if (xa_bootstrap(db, jid, pw, (int64_t)xp_wall_ms(), &err) != XA_OK) {
-        fprintf(stderr, "FAIL: bootstrap %s: %s\n", jid, err.detail);
-        g_failures++;
+    if (xi_opaque_prepare(password, pw, sizeof pw) == XI_OK) {
+        xa_error_clear(&err);
+        if (xa_bootstrap(db, jid, pw, (int64_t)xp_wall_ms(), &err) == XA_OK) {
+            rc = 0;
+        }
     }
     memset(pw, 0, sizeof pw);
+    return rc;
 }
 
-static void db_account_create(xa_db *db, const char *actor, const char *jid,
-                              const char *password)
+static int seed_account_create(xa_db *db, const char *actor, const char *jid,
+                               const char *password)
 {
     char pw[MDG_RESOURCE_MAX];
     xa_error err;
+    int rc = -1;
 
-    prepare_password(password, pw, sizeof pw);
-    xa_error_clear(&err);
-    if (xa_account_create(db, actor, jid, NULL, pw, (int64_t)xp_wall_ms(),
-                          &err) != XA_OK) {
-        fprintf(stderr, "FAIL: account create %s: %s\n", jid, err.detail);
-        g_failures++;
+    if (xi_opaque_prepare(password, pw, sizeof pw) == XI_OK) {
+        xa_error_clear(&err);
+        if (xa_account_create(db, actor, jid, NULL, pw,
+                              (int64_t)xp_wall_ms(), &err) == XA_OK) {
+            rc = 0;
+        }
     }
     memset(pw, 0, sizeof pw);
+    return rc;
 }
 
 static void dump_log_if_failed(const char *label, int before)
@@ -260,17 +244,24 @@ static int expect_ready(mdg_tc *tc, const char *label, int timeout_ms)
     return 0;
 }
 
+static int seed_routing_it_accounts(xa_db *db, void *ctx)
+{
+    (void)ctx;
+    if (seed_bootstrap(db, "admin@example.test", "adminpw") != 0 ||
+        seed_account_create(db, "admin@example.test", "alice@example.test",
+                            "alicepw") != 0) {
+        return -1;
+    }
+    return 0;
+}
+
 static void setup_accounts(void)
 {
-    xa_db *db = open_db();
-
-    if (!db) {
-        return;
+    if (mdg_test_template_auth_copy("routing-it", g_db,
+                                    seed_routing_it_accounts, NULL) != 0) {
+        fprintf(stderr, "FAIL: cannot seed auth db\n");
+        g_failures++;
     }
-    db_bootstrap(db, "admin@example.test", "adminpw");
-    db_account_create(db, "admin@example.test", "alice@example.test",
-                      "alicepw");
-    mdg_auth_close(db);
 }
 
 /* ---- stanza building and assertions ------------------------------------ */

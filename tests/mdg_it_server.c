@@ -2,6 +2,7 @@
 #include "mdg_settings.h"
 #include "mdg_test_client.h"
 #include "mdg_test_support.h"
+#include "mdg_test_template.h"
 #include "xmpp_auth_sqlite.h"
 #include "xmpp_i18n.h"
 #include "xmpp_platform.h"
@@ -25,14 +26,6 @@ static char g_cfg[MDG_TEST_PATH_MAX];
 static char g_db[MDG_TEST_PATH_MAX];
 static char g_madrigal_db[MDG_TEST_PATH_MAX];
 static char g_log[MDG_TEST_PATH_MAX];
-
-static void prepare_password(const char *in, char *out, size_t cap)
-{
-    if (xi_opaque_prepare(in, out, cap) != XI_OK) {
-        fprintf(stderr, "cannot prepare password\n");
-        exit(2);
-    }
-}
 
 static int setup_dir(const char *domain)
 {
@@ -84,57 +77,83 @@ static int setup_dir(const char *domain)
     return 0;
 }
 
-static xa_db *open_db(void)
-{
-    xa_db *db = NULL;
-    char err[512];
-
-    if (mdg_auth_open(g_db, &db, err, sizeof err) != 0) {
-        fprintf(stderr, "FAIL: cannot open auth db: %s\n", err);
-        g_failures++;
-        return NULL;
-    }
-    return db;
-}
-
-static void db_bootstrap(xa_db *db, const char *jid, const char *password)
+static int seed_bootstrap(xa_db *db, const char *jid, const char *password)
 {
     char pw[MDG_RESOURCE_MAX];
     xa_error err;
+    int rc = -1;
 
-    prepare_password(password, pw, sizeof pw);
-    xa_error_clear(&err);
-    if (xa_bootstrap(db, jid, pw, (int64_t)xp_wall_ms(), &err) != XA_OK) {
-        fprintf(stderr, "FAIL: bootstrap %s: %s\n", jid, err.detail);
-        g_failures++;
+    if (xi_opaque_prepare(password, pw, sizeof pw) == XI_OK) {
+        xa_error_clear(&err);
+        if (xa_bootstrap(db, jid, pw, (int64_t)xp_wall_ms(), &err) == XA_OK) {
+            rc = 0;
+        }
     }
     memset(pw, 0, sizeof pw);
+    return rc;
 }
 
-static void db_account_create(xa_db *db, const char *actor, const char *jid,
-                              const char *password)
+static int seed_account_create(xa_db *db, const char *actor, const char *jid,
+                               const char *password)
 {
     char pw[MDG_RESOURCE_MAX];
     xa_error err;
+    int rc = -1;
 
-    prepare_password(password, pw, sizeof pw);
-    xa_error_clear(&err);
-    if (xa_account_create(db, actor, jid, NULL, pw, (int64_t)xp_wall_ms(),
-                          &err) != XA_OK) {
-        fprintf(stderr, "FAIL: account create %s: %s\n", jid, err.detail);
-        g_failures++;
+    if (xi_opaque_prepare(password, pw, sizeof pw) == XI_OK) {
+        xa_error_clear(&err);
+        if (xa_account_create(db, actor, jid, NULL, pw,
+                              (int64_t)xp_wall_ms(), &err) == XA_OK) {
+            rc = 0;
+        }
     }
     memset(pw, 0, sizeof pw);
+    return rc;
 }
 
-static void db_account_disable(xa_db *db, const char *actor, const char *jid)
+static int seed_server_it_admin(xa_db *db, void *ctx)
+{
+    (void)ctx;
+    if (seed_bootstrap(db, "admin@example.test", "adminpw") != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int seed_server_it_other(xa_db *db, void *ctx)
+{
+    (void)ctx;
+    if (seed_bootstrap(db, "admin@other.test", "adminpw") != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int seed_server_it_dual(xa_db *db, void *ctx)
 {
     xa_error err;
 
+    (void)ctx;
+    if (seed_bootstrap(db, "admin@example.test", "adminpw") != 0 ||
+        seed_account_create(db, "admin@example.test", "user@example.test",
+                            "userpw") != 0 ||
+        seed_account_create(db, "admin@example.test", "disabled@example.test",
+                            "dispw") != 0) {
+        return -1;
+    }
     xa_error_clear(&err);
-    if (xa_account_disable(db, actor, jid, (int64_t)xp_wall_ms(), &err) !=
-        XA_OK) {
-        fprintf(stderr, "FAIL: account disable %s: %s\n", jid, err.detail);
+    if (xa_account_disable(db, "admin@example.test", "disabled@example.test",
+                           (int64_t)xp_wall_ms(), &err) != XA_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+static void setup_admin(void)
+{
+    if (mdg_test_template_auth_copy("server-it-admin", g_db,
+                                    seed_server_it_admin, NULL) != 0) {
+        fprintf(stderr, "FAIL: cannot seed auth db\n");
         g_failures++;
     }
 }
@@ -420,7 +439,6 @@ static void test_startup_refusals(void)
     mdg_test_process_result res;
     const char *argv_cfg[] = { MDG_BINARY, "--config", g_cfg, NULL };
     const char *argv_run[] = { MDG_BINARY, "run", "--config", g_cfg, NULL };
-    xa_db *db;
 
     /* Fresh database without bootstrap. */
     if (setup_dir("example.test") == 0) {
@@ -452,10 +470,10 @@ static void test_startup_refusals(void)
 
     /* Default domain mismatch. */
     if (setup_dir("example.test") == 0) {
-        db = open_db();
-        if (db) {
-            db_bootstrap(db, "admin@other.test", "adminpw");
-            mdg_auth_close(db);
+        if (mdg_test_template_auth_copy("server-it-other", g_db,
+                                        seed_server_it_other, NULL) != 0) {
+            fprintf(stderr, "FAIL: cannot seed auth db\n");
+            g_failures++;
         }
         if (mdg_test_run(argv_run, NULL, &res) != 0) {
             fprintf(stderr, "FAIL domain mismatch: cannot run server\n");
@@ -505,21 +523,15 @@ static void test_dual_stack_and_auth(void)
     mdg_tc *disabled = NULL;
     unsigned v4 = 0;
     unsigned v6 = 0;
-    xa_db *db;
 
     memset(&child, 0, sizeof child);
     if (setup_dir("example.test") != 0) {
         return;
     }
-    db = open_db();
-    if (db) {
-        db_bootstrap(db, "admin@example.test", "adminpw");
-        db_account_create(db, "admin@example.test", "user@example.test",
-                          "userpw");
-        db_account_create(db, "admin@example.test", "disabled@example.test",
-                          "dispw");
-        db_account_disable(db, "admin@example.test", "disabled@example.test");
-        mdg_auth_close(db);
+    if (mdg_test_template_auth_copy("server-it-auth", g_db,
+                                    seed_server_it_dual, NULL) != 0) {
+        fprintf(stderr, "FAIL: cannot seed auth db\n");
+        g_failures++;
     }
     if (start_server(&child, &v4, &v6) == 0) {
         loop = xp_io_create();
@@ -664,7 +676,6 @@ static void test_bind_rules(void)
     mdg_tc *repl = NULL;
     unsigned v4 = 0;
     unsigned v6 = 0;
-    xa_db *db;
     char long_res[1101];
 
     memset(&child, 0, sizeof child);
@@ -674,11 +685,7 @@ static void test_bind_rules(void)
     if (setup_dir("example.test") != 0) {
         return;
     }
-    db = open_db();
-    if (db) {
-        db_bootstrap(db, "admin@example.test", "adminpw");
-        mdg_auth_close(db);
-    }
+    setup_admin();
     if (start_server(&child, &v4, &v6) == 0) {
         loop = xp_io_create();
         CHECK(loop != NULL);
@@ -777,18 +784,13 @@ static void test_disconnect_cleanup(void)
     mdg_tc *b = NULL;
     unsigned v4 = 0;
     unsigned v6 = 0;
-    xa_db *db;
     char *log = NULL;
 
     memset(&child, 0, sizeof child);
     if (setup_dir("example.test") != 0) {
         return;
     }
-    db = open_db();
-    if (db) {
-        db_bootstrap(db, "admin@example.test", "adminpw");
-        mdg_auth_close(db);
-    }
+    setup_admin();
     if (start_server(&child, &v4, &v6) == 0) {
         loop = xp_io_create();
         CHECK(loop != NULL);
@@ -836,7 +838,6 @@ static void test_graceful_stop(void)
     mdg_tc *a = NULL;
     unsigned v4 = 0;
     unsigned v6 = 0;
-    xa_db *db;
     int code = -1;
     int wr = 0;
     char *log = NULL;
@@ -845,11 +846,7 @@ static void test_graceful_stop(void)
     if (setup_dir("example.test") != 0) {
         return;
     }
-    db = open_db();
-    if (db) {
-        db_bootstrap(db, "admin@example.test", "adminpw");
-        mdg_auth_close(db);
-    }
+    setup_admin();
     if (start_server(&child, &v4, &v6) == 0) {
         loop = xp_io_create();
         CHECK(loop != NULL);
@@ -905,7 +902,6 @@ static void test_queue_cap_close(void)
     mdg_tc *sender = NULL;
     unsigned v4 = 0;
     unsigned v6 = 0;
-    xa_db *db;
     char payload[7001];
     char id[32];
     int i;
@@ -915,11 +911,7 @@ static void test_queue_cap_close(void)
     if (setup_dir("example.test") != 0) {
         return;
     }
-    db = open_db();
-    if (db) {
-        db_bootstrap(db, "admin@example.test", "adminpw");
-        mdg_auth_close(db);
-    }
+    setup_admin();
     if (start_server(&child, &v4, &v6) == 0) {
         loop1 = xp_io_create();
         loop2 = xp_io_create();
@@ -1146,7 +1138,6 @@ static void test_oversize_stanza_drop(void)
     mdg_tc *sender = NULL;
     unsigned v4 = 0;
     unsigned v6 = 0;
-    xa_db *db;
     char *payload = NULL;
     sp_node *s = NULL;
     int tries;
@@ -1156,11 +1147,7 @@ static void test_oversize_stanza_drop(void)
     if (setup_dir("example.test") != 0) {
         return;
     }
-    db = open_db();
-    if (db) {
-        db_bootstrap(db, "admin@example.test", "adminpw");
-        mdg_auth_close(db);
-    }
+    setup_admin();
     if (start_server(&child, &v4, &v6) == 0) {
         loop = xp_io_create();
         CHECK(loop != NULL);
@@ -1295,7 +1282,6 @@ static void test_drain_timeout(void)
     mdg_tc *replacement = NULL;
     unsigned v4 = 0;
     unsigned v6 = 0;
-    xa_db *db;
     char payload[7001];
     char id[32];
     int i;
@@ -1305,11 +1291,7 @@ static void test_drain_timeout(void)
     if (setup_dir("example.test") != 0) {
         return;
     }
-    db = open_db();
-    if (db) {
-        db_bootstrap(db, "admin@example.test", "adminpw");
-        mdg_auth_close(db);
-    }
+    setup_admin();
     if (start_server(&child, &v4, &v6) == 0) {
         loop1 = xp_io_create();
         loop2 = xp_io_create();
@@ -1456,16 +1438,11 @@ static void test_run_timeout(void)
     int before = g_failures;
     const char *argv_run[] = { MDG_BINARY, "run", "--config", g_cfg, NULL };
     mdg_test_process_result res;
-    xa_db *db;
 
     if (setup_dir("example.test") != 0) {
         return;
     }
-    db = open_db();
-    if (db) {
-        db_bootstrap(db, "admin@example.test", "adminpw");
-        mdg_auth_close(db);
-    }
+    setup_admin();
     if (mdg_test_run_timeout(argv_run, NULL, 600, &res) != -1) {
         fprintf(stderr, "FAIL run timeout: expected -1\n");
         g_failures++;

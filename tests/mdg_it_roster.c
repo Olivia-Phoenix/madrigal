@@ -4,6 +4,7 @@
 #include "mdg_stanza.h"
 #include "mdg_test_client.h"
 #include "mdg_test_support.h"
+#include "mdg_test_template.h"
 #include "stanza_generator.h"
 #include "stanza_parser.h"
 #include "xmpp_auth_sqlite.h"
@@ -34,14 +35,6 @@ static char g_madrigal_db[MDG_TEST_PATH_MAX];
 static char g_log[MDG_TEST_PATH_MAX];
 
 /* ---- server harness (same pattern as mdg_it_routing.c) ------------------ */
-
-static void prepare_password(const char *in, char *out, size_t cap)
-{
-    if (xi_opaque_prepare(in, out, cap) != XI_OK) {
-        fprintf(stderr, "cannot prepare password\n");
-        exit(2);
-    }
-}
 
 static int setup_dir(const char *domain)
 {
@@ -93,42 +86,32 @@ static int setup_dir(const char *domain)
     return 0;
 }
 
-static xa_db *open_db(void)
-{
-    xa_db *db = NULL;
-    char err[512];
-
-    if (mdg_auth_open(g_db, &db, err, sizeof err) != 0) {
-        fprintf(stderr, "FAIL: cannot open auth db: %s\n", err);
-        g_failures++;
-        return NULL;
-    }
-    return db;
-}
-
-static void db_bootstrap(xa_db *db, const char *jid, const char *password)
+static int seed_roster_it_admin(xa_db *db, void *ctx)
 {
     char pw[MDG_RESOURCE_MAX];
     xa_error err;
 
-    prepare_password(password, pw, sizeof pw);
+    (void)ctx;
+    if (xi_opaque_prepare("adminpw", pw, sizeof pw) != XI_OK) {
+        return -1;
+    }
     xa_error_clear(&err);
-    if (xa_bootstrap(db, jid, pw, (int64_t)xp_wall_ms(), &err) != XA_OK) {
-        fprintf(stderr, "FAIL: bootstrap %s: %s\n", jid, err.detail);
-        g_failures++;
+    if (xa_bootstrap(db, "admin@example.test", pw, (int64_t)xp_wall_ms(),
+                     &err) != XA_OK) {
+        memset(pw, 0, sizeof pw);
+        return -1;
     }
     memset(pw, 0, sizeof pw);
+    return 0;
 }
 
 static void setup_admin(void)
 {
-    xa_db *db = open_db();
-
-    if (!db) {
-        return;
+    if (mdg_test_template_auth_copy("roster-it", g_db, seed_roster_it_admin,
+                                    NULL) != 0) {
+        fprintf(stderr, "FAIL: cannot seed auth db\n");
+        g_failures++;
     }
-    db_bootstrap(db, "admin@example.test", "adminpw");
-    mdg_auth_close(db);
 }
 
 static void dump_log_if_failed(const char *label, int before)

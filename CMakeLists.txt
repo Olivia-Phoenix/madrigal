@@ -137,23 +137,28 @@ if(MDG_BUILD_TESTS)
     mdg_enable_warnings(test_mdg_router)
     add_test(NAME mdg_router COMMAND test_mdg_router)
 
-    add_executable(test_mdg_server_it tests/mdg_it_server.c tests/mdg_test_client.c tests/mdg_test_support.c)
-    target_link_libraries(test_mdg_server_it PRIVATE madrigal_core xmppconnection xmpp_auth xmpp_platform xmpp_i18n op_hashtable)
+    add_executable(test_mdg_server_it tests/mdg_it_server.c tests/mdg_test_client.c
+        tests/mdg_test_support.c tests/mdg_test_template.c)
+    target_link_libraries(test_mdg_server_it PRIVATE madrigal_core xmppconnection
+        xmpp_auth xmpp_persistence xmpp_platform xmpp_i18n op_hashtable)
     target_compile_definitions(test_mdg_server_it PRIVATE
         MDG_BINARY="$<TARGET_FILE:madrigald>"
         MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
     mdg_enable_warnings(test_mdg_server_it)
     add_test(NAME mdg_server_it COMMAND test_mdg_server_it)
 
-    add_executable(test_mdg_it_routing tests/mdg_it_routing.c tests/mdg_test_client.c tests/mdg_test_support.c)
-    target_link_libraries(test_mdg_it_routing PRIVATE madrigal_core xmppconnection xmpp_auth xmpp_platform xmpp_i18n op_hashtable)
+    add_executable(test_mdg_it_routing tests/mdg_it_routing.c tests/mdg_test_client.c
+        tests/mdg_test_support.c tests/mdg_test_template.c)
+    target_link_libraries(test_mdg_it_routing PRIVATE madrigal_core xmppconnection
+        xmpp_auth xmpp_persistence xmpp_platform xmpp_i18n op_hashtable)
     target_compile_definitions(test_mdg_it_routing PRIVATE
         MDG_BINARY="$<TARGET_FILE:madrigald>"
         MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
     mdg_enable_warnings(test_mdg_it_routing)
     add_test(NAME mdg_routing_it COMMAND test_mdg_it_routing)
 
-    add_executable(test_mdg_roster_it tests/mdg_it_roster.c tests/mdg_test_client.c tests/mdg_test_support.c)
+    add_executable(test_mdg_roster_it tests/mdg_it_roster.c tests/mdg_test_client.c
+        tests/mdg_test_support.c tests/mdg_test_template.c)
     target_link_libraries(test_mdg_roster_it PRIVATE madrigal_core xmpp_persistence
         xmppconnection xmpp_auth xmpp_platform xmpp_i18n op_hashtable)
     target_compile_definitions(test_mdg_roster_it PRIVATE
@@ -162,7 +167,8 @@ if(MDG_BUILD_TESTS)
     mdg_enable_warnings(test_mdg_roster_it)
     add_test(NAME mdg_roster_it COMMAND test_mdg_roster_it)
 
-    add_executable(test_mdg_presence_it tests/mdg_it_presence.c tests/mdg_test_client.c tests/mdg_test_support.c)
+    add_executable(test_mdg_presence_it tests/mdg_it_presence.c tests/mdg_test_client.c
+        tests/mdg_test_support.c tests/mdg_test_template.c)
     target_link_libraries(test_mdg_presence_it PRIVATE madrigal_core xmpp_persistence
         xmppconnection xmpp_auth xmpp_platform xmpp_i18n op_hashtable)
     target_compile_definitions(test_mdg_presence_it PRIVATE
