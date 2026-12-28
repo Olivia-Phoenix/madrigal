@@ -438,7 +438,7 @@ static int64_t days_from_civil(int y, unsigned m, unsigned d)
 static int mam_parse_datetime(const char *text, int64_t *out_ms)
 {
     unsigned year, mon, day, hour, min, sec;
-    unsigned fh, fm;
+    unsigned fh = 0, fm = 0;
     int64_t days, ms;
     int frac_ms = 0;
     int sign = 0;

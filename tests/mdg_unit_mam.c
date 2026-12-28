@@ -1300,11 +1300,11 @@ static void test_byte_cap_forward_and_backward(void)
     xmp_txn *tx = NULL;
     xmp_error err;
     size_t i;
-    size_t sum;
-    size_t sum2;
-    long next_len;
-    int k;
-    int m;
+    size_t sum = 0;
+    size_t sum2 = 0;
+    long next_len = 0;
+    int k = 0;
+    int m = 0;
 
     if (fixture_init(&f) != 0) {
         return;

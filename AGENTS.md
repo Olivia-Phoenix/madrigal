@@ -39,6 +39,11 @@ are linked PRIVATE.
   `mdg_registry_visit_bare`),
   `mdg_roster.[ch]` (roster IQ handler, exported result/push/budget helpers,
   serialized-size budgets, removal delegation),
+  `mdg_mam.[ch]` (XEP-0313 MAM handler for the requester's own archive:
+  `query` search with `jabber:x:data` filters + RSM + `flip-page`, form
+  discovery and archive-metadata `get`s, `<result>`/`<forwarded>`/`<delay>`
+  messages and `<fin>`, 48 KiB response cap with paging-aware truncation;
+  dispatched before roster for `urn:xmpp:mam:2` `query`/`metadata` children),
   `mdg_presence.[ch]` (RAM-only per-session presence state, RFC 6121 presence
   rules and Appendix A subscription transitions, pending re-delivery, removal
   side effects, directed target list with geometric vector growth and a hashed
@@ -79,10 +84,10 @@ are linked PRIVATE.
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
   `run-tests.ps1` (`madrigal` is the last runner item).
-- **Tests (15):** `mdg_settings`, `mdg_auth`, `mdg_cli_it`, `mdg_jid`,
+- **Tests (17):** `mdg_settings`, `mdg_auth`, `mdg_cli_it`, `mdg_jid`,
   `mdg_stanza`, `mdg_registry`, `mdg_roster`, `mdg_presence`, `mdg_message`,
-  `mdg_router`, `mdg_server_it`, `mdg_routing_it`, `mdg_roster_it`,
-  `mdg_presence_it`, `mdg_message_it`.
+  `mdg_router`, `mdg_mam`, `mdg_server_it`, `mdg_routing_it`, `mdg_roster_it`,
+  `mdg_presence_it`, `mdg_message_it`, `mdg_mam_it`.
   Integration tests spawn `madrigald` over loopback with temp auth +
   `madrigal_db` databases and the cert fixtures.
 - **Config (`key = value`, `--config PATH` required, no default paths):**
@@ -310,6 +315,37 @@ are linked PRIVATE.
   `YYYY-MM-DDTHH:MM:SS.mmmZ <level> <component>: <message>` on stdout (rejects
   at info, successful changes/pushes at debug, store/budget failures at
   error); fatal startup errors go to stderr and exit 1.
+  MAM (XEP-0313, requester's own bare-JID archive; server-addressed IQ with a
+  single child `query` or `metadata` in `urn:xmpp:mam:2` is dispatched to
+  `mdg_mam_handle` before the roster fallback; a MAM child plus extra IQ
+  children -> `modify`/`bad-request`, `node` attr -> `cancel`/`item-not-found`,
+  other attrs/children -> `bad-request`): `iq set` with `query` searches via
+  `xmp_page` (read txn closed before building): optional `jabber:x:data`
+  `submit` form (required hidden `FORM_TYPE`=`urn:xmpp:mam:2`; fields `with`
+  bare JID only, `start`/`end` XEP-0082 DateTime as UTC ms with `end`
+  inclusive mapped to the store's exclusive bound as `+1 ms`, `after-id`,
+  `before-id`, `ids` multi-value; unknown/duplicate field,
+  `include-groupchat`, malformed values -> `bad-request`; `field/@type`
+  ignored), optional RSM `set` (`max` digits clamped to 1000, default 50;
+  `after`; `before` UID or empty last page; after+before -> `bad-request`),
+  optional empty `<flip-page/>`; `xmp_page` `XMP_NOT_FOUND`/malformed UID ->
+  `cancel`/`item-not-found`, other failures -> `wait`/`internal-server-error`.
+  Each emitted row is a `<message from=<archive bare> to=<requester full>>`
+  (no type/id) with `<result id=<uid> [queryid]><forwarded><delay stamp/>`
+  plus the stored message (omitted for redacted rows); corrupt stored blob or
+  build/allocation failure -> one `wait`/`internal-server-error` with nothing
+  else emitted. Total result-message XML per response is capped at
+  `MDG_MAM_RESPONSE_XML_MAX` (49152): forward queries emit the longest fitting
+  prefix, backward (`before`/last-page) queries the longest fitting suffix;
+  `complete='true'` only when the whole matching page was emitted; fin RSM
+  `set` carries `<first>`/`<last>` of the emitted rows or is empty; no
+  `count`/`index`; `queryid` echoed verbatim on results and fin. `iq get` with
+  empty `query` returns the discovery form (`with`, `start`, `end`,
+  `before-id`, `after-id`, `ids` with open xdata-validate); `iq get` with empty
+  `metadata` returns empty `<metadata/>` or `<start>`/`<end>` from
+  `xmp_bounds` (id + UTC seconds timestamp); `set` `metadata` and `get` query
+  with children/`queryid` or metadata attrs/children -> `bad-request`. Pending
+  offline rows appear as ordinary rows.
   SIGINT/SIGTERM or Windows console control triggers graceful stop (drain to
   close completions within 2 s, destroy server, close persistence store and auth
   DB, exit 0). Limits: localpart/domain/resource/path 1024, JID 3073; roster
@@ -335,9 +371,12 @@ are linked PRIVATE.
   flows, now implemented; plan `../Research/2026-12-27-madrigal-presence-plan.md`);
   `../Research/2026-12-27-madrigal-messaging-design.md` (1:1 messaging,
   archiving and offline archive, now implemented; plan
-  `../Research/2026-12-27-madrigal-messaging-plan.md`).
-  Still later: MAM (messaging and offline archive now implemented), MUC, S2S,
-  disco, virtual hosting, EXTERNAL/mTLS,
+  `../Research/2026-12-27-madrigal-messaging-plan.md`);
+  `../Research/2026-12-28-madrigal-mam-design.md` (XEP-0313 MAM query, form
+  discovery and archive metadata, now implemented; plan
+  `../Research/2026-12-28-madrigal-mam-plan.md`).
+  Still later: MAM preferences and `include-groupchat`/disco advertisement,
+  MUC, S2S, disco, virtual hosting, EXTERNAL/mTLS,
   self-registration, config-in-DB, SM resumption, roster versioning,
   pre-approval, offline presence, worker pool, io_uring/IOCP backends,
   client/admin tool, fuzzing, packaging, policy enforcement.
