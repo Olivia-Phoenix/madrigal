@@ -1143,6 +1143,34 @@ static void test_out_list(void)
         CHECK(strstr(buf, "id=\"o3\"") != NULL);
         mdg_sg_free(spare);
     }
+
+    /* Growth beyond the initial capacity preserves insertion order. */
+    {
+        enum { MANY = 20 };
+        sg_node *many[MANY];
+        size_t i;
+
+        memset(many, 0, sizeof many);
+        memset(&out, 0, sizeof out);
+        for (i = 0; i < MANY; i++) {
+            char id[16];
+
+            snprintf(id, sizeof id, "g%zu", i);
+            CHECK(mdg_sg_presence_new("unavailable", id, "a@b/r", "c@d",
+                                      &many[i]) == MDG_SG_OK);
+            CHECK(many[i] != NULL);
+            if (!many[i]) {
+                break;
+            }
+            CHECK(mdg_out_add(&out, &many[i], many[i]) == 0);
+        }
+        CHECK(out.count == MANY);
+        for (i = 0; i < out.count; i++) {
+            CHECK(out.items[i].conn == &many[i]);
+            CHECK(out.items[i].stanza == many[i]);
+        }
+        mdg_out_free(&out);
+    }
 }
 
 /* ---- message, serialization, blob, child helpers ---------------------- */

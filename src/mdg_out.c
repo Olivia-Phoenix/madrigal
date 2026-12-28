@@ -9,18 +9,23 @@
 int mdg_out_add(mdg_out *out, void *conn, sg_node *stanza)
 {
     mdg_out_item *grown;
+    size_t ncap;
 
     if (!out) {
         return -1;
     }
-    if (out->count >= SIZE_MAX / sizeof *grown) {
-        return -1;
+    if (out->count == out->cap) {
+        ncap = out->cap ? out->cap * 2 : 8;
+        if (ncap < out->cap || ncap > SIZE_MAX / sizeof *grown) {
+            return -1;
+        }
+        grown = realloc(out->items, ncap * sizeof *grown);
+        if (!grown) {
+            return -1;
+        }
+        out->items = grown;
+        out->cap = ncap;
     }
-    grown = realloc(out->items, (out->count + 1) * sizeof *grown);
-    if (!grown) {
-        return -1;
-    }
-    out->items = grown;
     out->items[out->count].conn = conn;
     out->items[out->count].stanza = stanza;
     out->count++;

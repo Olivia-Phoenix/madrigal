@@ -90,7 +90,7 @@ asserts on), `linux-asan` (ASan+UBSan), `linux-tsan` (TSan) and `win-debug`
 `-Werror` / `/WX` through `MDG_WARNINGS_AS_ERRORS`; other options are
 `MDG_WARNINGS` (ON), `MDG_BUILD_TESTS` (ON at top level) and
 `MDG_BUILD_BENCHMARKS` (OFF; builds the optional `bench_registry` harness and,
-on GCC/Clang, `bench_recipient_list`).
+on GCC/Clang, `bench_recipient_list` and `bench_out`).
 
 From the repository root (WSL):
 
@@ -145,7 +145,8 @@ It measures bare-JID visits (single account, multi-resource account and a
 100-contact broadcast), full-JID lookups, and session bind/release. On
 GCC/Clang builds, `-DMDG_BUILD_BENCHMARKS=ON` also builds
 `bench_recipient_list`, a microbenchmark for the presence recipient-list
-helpers (`--target-ms` is the only option).
+helpers, and `bench_out`, a microbenchmark for the `mdg_out` append list
+(`--target-ms` is the only option for either).
 
 ## Configuration
 

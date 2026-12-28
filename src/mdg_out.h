@@ -15,6 +15,7 @@ typedef struct {
 typedef struct {
     mdg_out_item *items;
     size_t count;
+    size_t cap;
 } mdg_out;
 
 /* Appends stanza for conn to out. Returns 0 on success. On failure (-1, NULL

@@ -34,7 +34,7 @@ are linked PRIVATE.
   serialize/parse, direct-child removal, `stanza-id`/`delay` append helpers,
   serialized-size check),
   `mdg_out.[ch]` (ordered `{conn, sg_node}` output list shared by server
-  handlers), `mdg_registry.[ch]` (session reserve/commit/
+  handlers, geometric capacity growth), `mdg_registry.[ch]` (session reserve/commit/
   cancel/release/supersede over `op_hashtable`, plus a bare-JID index for
   `mdg_registry_visit_bare`),
   `mdg_roster.[ch]` (roster IQ handler, exported result/push/budget helpers,
@@ -53,10 +53,11 @@ are linked PRIVATE.
   `mdg_test_support.[ch]`, `certs/` fixtures for `example.test` with test-only
   keys). Test-only `mdg_test_template.[ch]` builds seeded auth / migrated
   persistence SQLite templates once per process and copies them per fixture.
-  `bench/bench_registry.c` is the black-box registry benchmark and
-  `bench/bench_recipient_list.c` is a GCC/Clang-only microbenchmark of the
-  presence `recipient_list` helpers (both built only with
-  `-DMDG_BUILD_BENCHMARKS=ON`, not registered with CTest).
+  `bench/bench_registry.c` is the black-box registry benchmark;
+  `bench/bench_recipient_list.c` and `bench/bench_out.c` are GCC/Clang-only
+  microbenchmarks of the presence `recipient_list` helpers and the `mdg_out`
+  append list (all built only with `-DMDG_BUILD_BENCHMARKS=ON`, not registered
+  with CTest).
 - **Presets/options:** `linux-debug`, `linux-release` (asserts on), `linux-asan`,
   `linux-tsan` and `win-debug`; no
   `linux-fuzz`. All presets set `MDG_WARNINGS_AS_ERRORS=ON`; `MDG_WARNINGS` and
