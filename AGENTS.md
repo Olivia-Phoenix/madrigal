@@ -5,7 +5,8 @@ C11 + CMake XMPP chat server (binary `madrigald`, core static library
 all commits on `main`. Built on `XmppConnection`, `xmpp-auth`, `xmpp-platform`
 (proactor), `xmpp-i18n`, `xmpp-persistence`, `op_hashtable` and transitively
 `xmpp-sqlite`/`xmpp-crypto`/Stanza libs; current slices are the c2s skeleton,
-the RFC 6121 roster store/IQ slice and local presence/subscription flows.
+the RFC 6121 roster store/IQ slice, local presence/subscription flows and local
+1:1 messaging with a durable offline archive.
 Sibling subprojects are added with
 `XM_BUILD_TESTS`/`XM_BUILD_FUZZERS`/`XA_BUILD_TESTS`/`XP_BUILD_TESTS`/
 `XMP_BUILD_TESTS` OFF via `XMPP_CONNECTION_DIR`, `XMPP_AUTH_DIR`,
@@ -20,7 +21,9 @@ are linked PRIVATE.
   `mdg_cli.[ch]` (run/bootstrap/account subcommands and CLI account ops),
   `mdg_jid.[ch]` (canonical JIDs, resource validation/generation),
   `mdg_stanza.[ch]` (`sp_node`->`sg_node`
-  conversion, deep clones, presence/IQ error builders, serialized-size check),
+  conversion, deep clones, presence/IQ/message error builders, stored-stanza
+  serialize/parse, direct-child removal, `stanza-id`/`delay` append helpers,
+  serialized-size check),
   `mdg_out.[ch]` (ordered `{conn, sg_node}` output list shared by server
   handlers), `mdg_registry.[ch]` (session reserve/commit/
   cancel/release/supersede over `op_hashtable`, `mdg_registry_visit_bare`),
@@ -28,10 +31,14 @@ are linked PRIVATE.
   serialized-size budgets, removal delegation),
   `mdg_presence.[ch]` (RAM-only per-session presence state, RFC 6121 presence
   rules and Appendix A subscription transitions, pending re-delivery, removal
-  side effects), `mdg_router.[ch]` (pure IQ routing/error rules,
+  side effects, read-only target/status queries `mdg_presence_bare_targets`
+  (MOST/ALL) and `mdg_presence_session_status`),
+  `mdg_message.[ch]` (message validation, RFC 6121 §8.5 routing, two-account
+  archiving in one write transaction, offline store and bounded offline
+  delivery step), `mdg_router.[ch]` (pure IQ routing/error rules,
   `MDG_ROUTE_SERVER`), `mdg_server.[ch]` (listeners, connections, transport
-  glue, presence/roster dispatch, session-end presence, drain/shutdown, 64 KiB
-  `MDG_SRV_XM_OUT_CAP` staging). Tests in `tests/`
+  glue, message/presence/roster dispatch, session-end presence, bounded
+  offline drain, drain/shutdown, 64 KiB `MDG_SRV_XM_OUT_CAP` staging). Tests in `tests/`
   (`mdg_unit_*.c`, `mdg_it_*.c`, `mdg_test_client.[ch]`,
   `mdg_test_support.[ch]`, `certs/` fixtures for `example.test` with test-only
   keys). Test-only `mdg_test_template.[ch]` builds seeded auth / migrated
@@ -44,15 +51,16 @@ are linked PRIVATE.
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
   `run-tests.ps1` (`madrigal` is the last runner item).
-- **Tests (13):** `mdg_settings`, `mdg_auth`, `mdg_cli_it`, `mdg_jid`,
-  `mdg_stanza`, `mdg_registry`, `mdg_roster`, `mdg_presence`, `mdg_router`,
-  `mdg_server_it`, `mdg_routing_it`, `mdg_roster_it`, `mdg_presence_it`.
+- **Tests (15):** `mdg_settings`, `mdg_auth`, `mdg_cli_it`, `mdg_jid`,
+  `mdg_stanza`, `mdg_registry`, `mdg_roster`, `mdg_presence`, `mdg_message`,
+  `mdg_router`, `mdg_server_it`, `mdg_routing_it`, `mdg_roster_it`,
+  `mdg_presence_it`, `mdg_message_it`.
   Integration tests spawn `madrigald` over loopback with temp auth +
   `madrigal_db` databases and the cert fixtures.
 - **Config (`key = value`, `--config PATH` required, no default paths):**
   required `domain` and `auth_db`; the server also requires `cert`, `key`, `ca`
   and `madrigal_db` (persistence DB path opened via `xmp_sqlite_open`, schema
-  v3); optional `listen` (default `*:5222`; forms `PORT`, `*:PORT`, `HOST:PORT`,
+  v4); optional `listen` (default `*:5222`; forms `PORT`, `*:PORT`, `HOST:PORT`,
   `[IPv6]:PORT`; port 0 allowed), `crl`, `log_level`
   (`error|warn|info|debug`, default `info`). `#`/`;` full-line comments,
   lowercase keys; unknown/duplicate keys and missing required values are errors;
@@ -87,8 +95,9 @@ are linked PRIVATE.
   attempts, never supersede); a requested-resource conflict supersedes the old
   session. Registry reserves in bind, activates on `XM_EV_READY`, releases on
   close/supersede. SM enabled at Connection defaults with `sm_resume = 0`.
-  Router: `message` dropped and debug-logged; `jabber:client` presence is
-  dispatched to `mdg_presence_handle` before the router, which stays IQ-only;
+  Router: `jabber:client` `message` is dispatched to `mdg_message_handle` and
+  `jabber:client` presence to `mdg_presence_handle` before the router, which
+  stays IQ-only;
   `get`/`set` with
   absent/empty `to` or `to` canonicalizing to the sender's own bare local JID
   -> `MDG_ROUTE_SERVER` (`server_no_to`/`server_own_bare`); `get`/`set` to other
@@ -142,6 +151,68 @@ are linked PRIVATE.
   notifications/pushes in spec order; remote/non-account/self contacts get
   only result + remove pushes. Policy enforcement (`msg.roster`,
   `limit.roster_size`, `ceiling.roster_size`) remains inert.
+  Messages (bound `jabber:client` message): client `from`, when present, must
+  parse (`modify`/`jid-malformed`) and equal the bound full JID
+  (`auth`/`not-authorized`); `type` is `normal`, `chat`, `groupchat`,
+  `headline` or `error` (absent/empty/unknown treated as `normal`, attribute
+  never rewritten); absent/empty `to` means the sender's own bare JID,
+  malformed `to` -> `modify`/`jid-malformed`, non-local domain ->
+  `cancel`/`remote-server-not-found`, local domain-only `to` is a nonexistent
+  account. The normalized stanza (`from` = sender full JID, `to` = canonical
+  addressed JID) must serialize within `MDG_MESSAGE_XML_MAX` (32768 bytes
+  before server additions), else `cancel`/`resource-constraint`. The target
+  account must be active (`xa_account_exists`; self skips the lookup);
+  missing/disabled or domain-only target -> `normal`/`chat`/`groupchat`
+  answered `cancel`/`service-unavailable`, `headline`/`error` silently
+  dropped; lookup failure -> `wait`/`internal-server-error`. Errors are
+  `<message type='error'>` to the sender's full JID, echo a non-empty id, no
+  payload echo; `from` is the raw non-empty `to` for routing outcomes
+  (remote, oversize, missing account, groupchat, store failure) and the
+  sender's bare JID for validation outcomes (bad `from`, malformed `to`).
+  Routing (RFC 6121 §8.5): candidates are available resources with
+  non-negative priority; `most` is the highest-priority candidates including
+  ties. Bare target: `normal`/`chat` -> `most`, else body-bearing messages
+  are stored offline (body-less silently dropped); `groupchat` ->
+  `cancel`/`service-unavailable`; `headline` -> every candidate, else silent;
+  `error` -> silent. Full target: an exact active bound session receives any
+  type/priority/presence state; full `chat` with no exact match falls back to
+  the bare rules (`most`, else offline); full
+  `normal`/`groupchat`/`headline`/`error` without a match are silently
+  dropped. No resource receives more than one copy. Body-bearing means at
+  least one direct `<body>` child (`jabber:client` or unqualified); the
+  extracted body is the first body's text (NULL when empty), all bodies and
+  other children are preserved. Delivered or offline-stored body-bearing
+  `normal`/`chat` messages are archived before emission in one write
+  transaction: sender row (skipped for a self-message) and recipient row (one
+  row for self), `kind = chat`, sender row `with_jid` = recipient bare,
+  recipient row `with_jid` = sender bare, recipient row `offline` = true iff
+  stored offline, `ts` = `xp_wall_ms()` milliseconds. Each blob is the
+  normalized stanza with every client `stanza-id` (`urn:xmpp:sid:0`) stripped
+  and `<stanza-id xmlns='urn:xmpp:sid:0' id='<uid>' by='<owner bare>'/>`
+  appended last; the wire copy carries the recipient's stanza-id (self: the
+  single row's), byte-identical to its stored blob. Body-less `normal`/`chat`
+  and `headline`/`error`/`groupchat` deliveries have no archive row or
+  stanza-id. Store/uid/commit failure rolls back, logs, and answers
+  `wait`/`internal-server-error` with nothing emitted. An offline decision
+  emits nothing now (the stanza is archived with the recipient row flagged
+  `offline`); when a bound session's presence transitions from unavailable to
+  available with priority >= 0, the server sets `offline_drain` on the
+  connection and drives it. Each schedule pass drains while
+  `xm_out_pending(c->xm) + c->out_len < MDG_SRV_OFFLINE_LOW_WATER` (16 KiB):
+  before each batch it re-checks that the session is still available with
+  non-negative priority (else clears `offline_drain`, leaving unclaimed rows
+  pending), then `mdg_message_offline_step` claims in archive (`seq`) order at
+  most `MDG_SRV_OFFLINE_BATCH_ITEMS` (16) rows / `MDG_SRV_OFFLINE_BATCH_BYTES`
+  (24576 bytes, 24 KiB) of stored stanza bytes via `xmp_offline_take`
+  (clearing `offline` in the claim transaction before emission, at-most-once)
+  and commits before building output. Each delivered copy is the stored blob
+  parsed back with `<delay xmlns='urn:xmpp:delay' from='<domain>'
+  stamp='YYYY-MM-DDTHH:MM:SSZ'/>` appended last (UTC whole seconds, stored ms
+  / 1000); the stored stanza-id and `from`/`to` stay intact; corrupt blobs are
+  logged and skipped. `offline_drain` clears when no pending rows remain, on
+  release/close/supersede/unavailable/negative priority, or on store failure
+  (transaction rolled back, rows stay pending for the next availability
+  transition); live messages may interleave with later batches.
   Presence (bound `jabber:client` presence): types available (no `type`),
   `unavailable`, `subscribe`/`subscribed`/`unsubscribe`/`unsubscribed`,
   `probe`; `error` dropped silently, other types `bad-request`; client `from`
@@ -214,16 +285,25 @@ are linked PRIVATE.
   name/group raw max 1024 bytes, groups max 64, serialized item max 8192 bytes,
   roster query max 32768 bytes; presence max serialized stanza 32768 bytes
   (`MDG_PRESENCE_XML_MAX`), directed targets max `directed_max` per resource
-  (default `MDG_PRESENCE_DIRECTED_MAX` 1024); staging buffers `MDG_SRV_IN_CAP`
+  (default `MDG_PRESENCE_DIRECTED_MAX` 1024); message max normalized stanza
+  32768 bytes (`MDG_MESSAGE_XML_MAX`, before fixed server stanza-id/delay
+  additions), offline drain low water 16 KiB (`MDG_SRV_OFFLINE_LOW_WATER`
+  16384), batch 16 items (`MDG_SRV_OFFLINE_BATCH_ITEMS`) and 24 KiB of stored
+  stanza bytes (`MDG_SRV_OFFLINE_BATCH_BYTES` 24576); staging buffers
+  `MDG_SRV_IN_CAP`
   16 KiB, `MDG_SRV_OUT_CAP` 256 KiB, `MDG_SRV_XM_OUT_CAP` 64 KiB
   (`mdg_conn_deliver` drops and error-logs a stanza that still does not fit
   instead of closing the recipient).
 - **Roadmap/reference:** `../Research/2026-12-26-madrigal-skeleton-design.md`
   (base behavior spec and §11 roadmap); `../Research/2026-12-26-madrigal-roster-design.md`
-  (roster store schema v3 + roster IQ slice);
+  (roster store + roster IQ slice);
   `../Research/2026-12-27-madrigal-presence-design.md` (presence/subscription
-  flows, now implemented; plan `../Research/2026-12-27-madrigal-presence-plan.md`).
-  Still later: messaging/MAM, MUC, S2S, disco, virtual hosting, EXTERNAL/mTLS,
+  flows, now implemented; plan `../Research/2026-12-27-madrigal-presence-plan.md`);
+  `../Research/2026-12-27-madrigal-messaging-design.md` (1:1 messaging,
+  archiving and offline archive, now implemented; plan
+  `../Research/2026-12-27-madrigal-messaging-plan.md`).
+  Still later: MAM (messaging and offline archive now implemented), MUC, S2S,
+  disco, virtual hosting, EXTERNAL/mTLS,
   self-registration, config-in-DB, SM resumption, roster versioning,
   pre-approval, offline presence, worker pool, io_uring/IOCP backends,
   client/admin tool, fuzzing, packaging, policy enforcement.
