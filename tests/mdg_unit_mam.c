@@ -1463,6 +1463,236 @@ static void test_byte_cap_forward_and_backward(void)
     fixture_destroy(&f);
 }
 
+static int has_descendant_named(const sg_node *n, const char *local)
+{
+    size_t i;
+
+    if (!n) {
+        return 0;
+    }
+    for (i = 0; i < n->child_count; i++) {
+        const sg_node *c = &n->children[i];
+
+        if (c->local && strcmp(c->local, local) == 0) {
+            return 1;
+        }
+        if (has_descendant_named(c, local)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_form_discovery(void)
+{
+    fixture f;
+    mdg_out out;
+    const sg_node *root;
+    const sg_node *query;
+    const sg_node *x;
+    static const char *const vars[] = {
+        "FORM_TYPE", "with", "start", "end", "before-id", "after-id", "ids",
+    };
+    static const char *const types[] = {
+        "hidden", "jid-single", "text-single", "text-single",
+        "text-single", "text-single", "list-multi",
+    };
+    size_t i;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='f1'>"
+                     "<query xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        CHECK(out.items[0].conn == &f.conn_alice_r1);
+        root = out.items[0].stanza;
+        check_iq_full(root, "result", "f1", "alice@example.test",
+                      "alice@example.test/r1");
+        CHECK(root && root->child_count == 1);
+        query = sg_child(root, MDG_MAM_NS, "query");
+        CHECK(query != NULL);
+        if (query) {
+            CHECK(query->child_count == 1);
+            x = sg_child(query, "jabber:x:data", "x");
+            CHECK(x != NULL);
+            if (x) {
+                CHECK_STR(sg_attr_val(x, "type"), "form");
+                CHECK(x->child_count == 7);
+                for (i = 0; i < 7 && i < x->child_count; i++) {
+                    const sg_node *field = &x->children[i];
+
+                    CHECK_STR(field->ns, "jabber:x:data");
+                    CHECK_STR(field->local, "field");
+                    CHECK_STR(sg_attr_val(field, "var"), vars[i]);
+                    CHECK_STR(sg_attr_val(field, "type"), types[i]);
+                }
+                if (x->child_count == 7) {
+                    const sg_node *ft = &x->children[0];
+                    const sg_node *val =
+                        sg_child(ft, "jabber:x:data", "value");
+
+                    CHECK(val != NULL);
+                    CHECK_STR(val ? val->text : NULL,
+                              "urn:xmpp:mam:2");
+                    CHECK(sg_child(&x->children[6], "jabber:x:data",
+                                   "validate") == NULL);
+                    {
+                        const sg_node *idsf = &x->children[6];
+                        const sg_node *validate =
+                            sg_child(idsf,
+                                     "http://jabber.org/protocol/"
+                                     "xdata-validate",
+                                     "validate");
+
+                        CHECK(validate != NULL);
+                        if (validate) {
+                            CHECK_STR(sg_attr_val(validate, "datatype"),
+                                      "xs:string");
+                            CHECK(sg_child(validate,
+                                           "http://jabber.org/protocol/"
+                                           "xdata-validate",
+                                           "open") != NULL);
+                        }
+                    }
+                }
+                CHECK(!has_descendant_named(x, "required"));
+            }
+        }
+    }
+    mdg_out_free(&out);
+
+    /* get query with queryid -> bad-request */
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='f2'>"
+                     "<query xmlns='urn:xmpp:mam:2' queryid='x'/></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "f2", 1);
+    mdg_out_free(&out);
+
+    /* get query with a form or RSM child -> bad-request */
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='f3'>"
+                     "<query xmlns='urn:xmpp:mam:2'>" FORM_OPEN FORM_CLOSE
+                     "</query></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "f3", 1);
+    mdg_out_free(&out);
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='f4'>"
+                     "<query xmlns='urn:xmpp:mam:2'>" RSM_OPEN "<max>5</max>"
+                     RSM_CLOSE "</query></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "f4", 1);
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
+static void test_metadata(void)
+{
+    fixture f;
+    mdg_out out;
+    mdg_session eves;
+    int conn_eve = 0;
+    const sg_node *root;
+    const sg_node *md;
+    const sg_node *start;
+    const sg_node *end;
+    static const seed_row alice_rows[] = {
+        {U1, "bob@example.test", 1700000001000LL},
+        {U2, "carol@example.test", 1700000002000LL},
+        {U3, "bob@example.test", 1700000003000LL},
+        {U4, "bob@example.test", 1700000004000LL},
+        {U5, "bob@example.test", 1700000005000LL},
+        {U6, "bob@example.test", 1700000006000LL},
+    };
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    make_session(&eves, "eve", "example.test", "r1", &conn_eve);
+    CHECK(seed_rows(&f, &f.alice_r1, "alice@example.test", alice_rows, 6) ==
+          0);
+
+    /* empty archive -> empty metadata */
+    CHECK(handle_xml(&f.mam, &eves,
+                     "<iq type='get' id='md1'>"
+                     "<metadata xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        CHECK(out.items[0].conn == &conn_eve);
+        root = out.items[0].stanza;
+        check_iq_full(root, "result", "md1", "eve@example.test",
+                      "eve@example.test/r1");
+        CHECK(root && root->child_count == 1);
+        md = sg_child(root, MDG_MAM_NS, "metadata");
+        CHECK(md != NULL);
+        CHECK(md && md->attr_count == 0 && md->child_count == 0);
+    }
+    mdg_out_free(&out);
+
+    /* non-empty archive -> start/end */
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='md5'>"
+                     "<metadata xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        root = out.items[0].stanza;
+        check_iq_full(root, "result", "md5", "alice@example.test",
+                      "alice@example.test/r1");
+        CHECK(root && root->child_count == 1);
+        md = sg_child(root, MDG_MAM_NS, "metadata");
+        CHECK(md != NULL);
+        if (md) {
+            CHECK(md->attr_count == 0);
+            CHECK(md->child_count == 2);
+            start = sg_child(md, MDG_MAM_NS, "start");
+            end = sg_child(md, MDG_MAM_NS, "end");
+            CHECK(start != NULL);
+            CHECK(end != NULL);
+            CHECK_STR(start ? sg_attr_val(start, "id") : NULL, U1);
+            CHECK_STR(start ? sg_attr_val(start, "timestamp") : NULL,
+                      "2023-11-14T22:13:21Z");
+            CHECK_STR(end ? sg_attr_val(end, "id") : NULL, U6);
+            CHECK_STR(end ? sg_attr_val(end, "timestamp") : NULL,
+                      "2023-11-14T22:13:26Z");
+            CHECK(start && start->child_count == 0);
+            CHECK(end && end->child_count == 0);
+        }
+    }
+    mdg_out_free(&out);
+
+    /* malformed metadata */
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='md2'>"
+                     "<metadata xmlns='urn:xmpp:mam:2' foo='1'/></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "md2", 1);
+    mdg_out_free(&out);
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='md3'>"
+                     "<metadata xmlns='urn:xmpp:mam:2'><start/></metadata>"
+                     "</iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "md3", 1);
+    mdg_out_free(&out);
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='set' id='md4'>"
+                     "<metadata xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "md4", 1);
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_is_request_and_dispatch_validation();
@@ -1474,6 +1704,8 @@ int main(void)
     test_corrupt_blob_fails_whole_response();
     test_flip_page_and_complete();
     test_byte_cap_forward_and_backward();
+    test_form_discovery();
+    test_metadata();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

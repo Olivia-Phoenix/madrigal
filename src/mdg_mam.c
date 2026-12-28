@@ -21,6 +21,7 @@
 #define MDG_MAM_FORWARD_NS "urn:xmpp:forward:0"
 #define MDG_MAM_DELAY_NS "urn:xmpp:delay"
 #define MDG_MAM_DATA_NS "jabber:x:data"
+#define MDG_MAM_XDATA_VALIDATE_NS "http://jabber.org/protocol/xdata-validate"
 
 /* ---- sg_node builders (all strings heap-owned; freed by mdg_sg_free) ---- */
 
@@ -1060,6 +1061,224 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
     return 0;
 }
 
+static int add_form_field(sg_node *x, const char *var, const char *type)
+{
+    sg_node *field = node_new(MDG_MAM_DATA_NS, "field");
+
+    if (!field) {
+        return -1;
+    }
+    if (node_add_attr(field, "var", var) != 0 ||
+        node_add_attr(field, "type", type) != 0) {
+        mdg_sg_free(field);
+        return -1;
+    }
+    if (node_add_child(x, field) != 0) {
+        mdg_sg_free(field);
+        return -1;
+    }
+    return 0;
+}
+
+static sg_node *build_form_discovery_iq(const char *id, const char *from,
+                                        const char *to)
+{
+    sg_node *iq;
+    sg_node *query = NULL;
+    sg_node *x = NULL;
+    sg_node *validate = NULL;
+    sg_node *open = NULL;
+    sg_node *ft;
+    sg_node *idsf;
+
+    iq = iq_new("result", id, from, to);
+    if (!iq) {
+        return NULL;
+    }
+    query = node_new(MDG_MAM_NS, "query");
+    x = node_new(MDG_MAM_DATA_NS, "x");
+    if (!query || !x) {
+        goto fail;
+    }
+    if (node_add_attr(x, "type", "form") != 0 ||
+        add_form_field(x, "FORM_TYPE", "hidden") != 0) {
+        goto fail;
+    }
+    ft = (sg_node *)&x->children[x->child_count - 1];
+    if (node_add_text_child(ft, MDG_MAM_DATA_NS, "value", MDG_MAM_NS) != 0) {
+        goto fail;
+    }
+    if (add_form_field(x, "with", "jid-single") != 0 ||
+        add_form_field(x, "start", "text-single") != 0 ||
+        add_form_field(x, "end", "text-single") != 0 ||
+        add_form_field(x, "before-id", "text-single") != 0 ||
+        add_form_field(x, "after-id", "text-single") != 0 ||
+        add_form_field(x, "ids", "list-multi") != 0) {
+        goto fail;
+    }
+    idsf = (sg_node *)&x->children[x->child_count - 1];
+    validate = node_new(MDG_MAM_XDATA_VALIDATE_NS, "validate");
+    if (!validate ||
+        node_add_attr(validate, "datatype", "xs:string") != 0) {
+        goto fail;
+    }
+    open = node_new(MDG_MAM_XDATA_VALIDATE_NS, "open");
+    if (!open) {
+        goto fail;
+    }
+    if (node_add_child(validate, open) != 0) {
+        goto fail;
+    }
+    open = NULL;
+    if (node_add_child(idsf, validate) != 0) {
+        goto fail;
+    }
+    validate = NULL;
+    if (node_add_child(query, x) != 0) {
+        goto fail;
+    }
+    x = NULL;
+    if (node_add_child(iq, query) != 0) {
+        goto fail;
+    }
+    return iq;
+fail:
+    mdg_sg_free(open);
+    mdg_sg_free(validate);
+    mdg_sg_free(x);
+    mdg_sg_free(query);
+    mdg_sg_free(iq);
+    return NULL;
+}
+
+static sg_node *build_metadata_iq(const char *id, const char *from,
+                                  const char *to,
+                                  const xmp_archive_bounds *b,
+                                  bool has_bounds)
+{
+    sg_node *iq;
+    sg_node *md = NULL;
+    sg_node *start = NULL;
+    sg_node *end = NULL;
+    char s_ts[21];
+    char e_ts[21];
+
+    iq = iq_new("result", id, from, to);
+    if (!iq) {
+        return NULL;
+    }
+    md = node_new(MDG_MAM_NS, "metadata");
+    if (!md) {
+        goto fail;
+    }
+    if (has_bounds) {
+        if (mam_format_timestamp(b->first_ts, s_ts) != 0 ||
+            mam_format_timestamp(b->last_ts, e_ts) != 0) {
+            goto fail;
+        }
+        start = node_new(MDG_MAM_NS, "start");
+        if (!start || node_add_attr(start, "id", b->first_uid) != 0 ||
+            node_add_attr(start, "timestamp", s_ts) != 0) {
+            goto fail;
+        }
+        end = node_new(MDG_MAM_NS, "end");
+        if (!end || node_add_attr(end, "id", b->last_uid) != 0 ||
+            node_add_attr(end, "timestamp", e_ts) != 0) {
+            goto fail;
+        }
+        if (node_add_child(md, start) != 0) {
+            goto fail;
+        }
+        start = NULL;
+        if (node_add_child(md, end) != 0) {
+            goto fail;
+        }
+        end = NULL;
+    }
+    if (node_add_child(iq, md) != 0) {
+        goto fail;
+    }
+    md = NULL;
+    return iq;
+fail:
+    mdg_sg_free(start);
+    mdg_sg_free(end);
+    mdg_sg_free(md);
+    mdg_sg_free(iq);
+    return NULL;
+}
+
+static int handle_query_get(const mdg_session *sender, const sp_node *root,
+                            const sp_node *query, mdg_out *out)
+{
+    sg_node *iq;
+
+    if (mdg_sp_attr(query, "queryid") != NULL || query->child_count > 0) {
+        return fail_with_error(out, sender, root, "modify", "bad-request",
+                               "mam query get malformed");
+    }
+    iq = build_form_discovery_iq(error_id(root), sender->bare, sender->full);
+    if (!iq) {
+        mdg_out_free(out);
+        return -1;
+    }
+    if (mdg_out_add(out, sender->conn, iq) != 0) {
+        mdg_sg_free(iq);
+        mdg_out_free(out);
+        return -1;
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_MAM_COMPONENT,
+            "serving mam form discovery for %s", sender->full);
+    return 0;
+}
+
+static int handle_metadata_get(mdg_mam *m, const mdg_session *sender,
+                               const sp_node *root, const sp_node *metadata,
+                               mdg_out *out)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_status st;
+    xmp_archive_bounds bounds;
+    bool has_bounds = false;
+    sg_node *iq;
+
+    if (metadata->child_count > 0) {
+        return fail_with_error(out, sender, root, "modify", "bad-request",
+                               "mam metadata has children");
+    }
+    memset(&bounds, 0, sizeof bounds);
+    xmp_error_clear(&err);
+    st = xmp_read_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        log_store_error("read begin", st);
+        return fail_with_error(out, sender, root, "wait",
+                               "internal-server-error", "mam read failed");
+    }
+    st = xmp_bounds(tx, sender->bare, &bounds, &has_bounds, &err);
+    xmp_rollback(tx);
+    if (st != XMP_OK) {
+        log_store_error("bounds", st);
+        return fail_with_error(out, sender, root, "wait",
+                               "internal-server-error", "mam bounds failed");
+    }
+    iq = build_metadata_iq(error_id(root), sender->bare, sender->full,
+                           &bounds, has_bounds);
+    if (!iq) {
+        return fail_with_error(out, sender, root, "wait",
+                               "internal-server-error",
+                               "mam metadata build failed");
+    }
+    if (mdg_out_add(out, sender->conn, iq) != 0) {
+        mdg_sg_free(iq);
+        mdg_out_free(out);
+        return -1;
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_MAM_COMPONENT,
+            "serving mam metadata for %s", sender->full);
+    return 0;
+}
+
 void mdg_mam_init(mdg_mam *m, xmp_persistence *store)
 {
     if (!m) {
@@ -1169,12 +1388,10 @@ int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
             return fail_with_error(out, sender, root, "modify", "bad-request",
                                    "mam metadata set");
         }
-        return fail_with_error(out, sender, root, "modify", "bad-request",
-                               "mam metadata get unsupported");
+        return handle_metadata_get(m, sender, root, child, out);
     }
     if (strcmp(type, "get") == 0) {
-        return fail_with_error(out, sender, root, "modify", "bad-request",
-                               "mam query get unsupported");
+        return handle_query_get(sender, root, child, out);
     }
     return handle_query_set(m, sender, root, child, queryid, out);
 }
