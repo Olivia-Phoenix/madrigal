@@ -56,6 +56,27 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
                                const mdg_session *sender, const sp_node *root,
                                const char *canonical_contact, mdg_out *out);
 
+/* Read-only live presence queries. */
+enum { MDG_PRESENCE_TARGET_MOST = 0, MDG_PRESENCE_TARGET_ALL = 1 };
+typedef int (*mdg_presence_target_fn)(void *ctx, mdg_session *session);
+
+/* Visits active sessions of canonical_bare that are available and have a
+ * non-negative priority: ALL visits every such resource; MOST visits only
+ * those whose priority equals the highest such priority among the account's
+ * available resources. Visit order is unspecified. Stops and returns the
+ * callback's nonzero result; returns 0 on completion or invalid/NULL args. */
+int mdg_presence_bare_targets(const mdg_presence *p,
+                              const char *canonical_bare, int mode,
+                              mdg_presence_target_fn visit, void *ctx);
+
+/* Reports the live state of a bound session's entry: *available = 1 iff it
+ * has sent an available presence, *priority = its parsed priority (0 when no
+ * entry). Returns 1 when an entry exists, 0 otherwise. NULL p/session returns
+ * 0 and leaves outputs zeroed (out params may be NULL). */
+int mdg_presence_session_status(const mdg_presence *p,
+                                const mdg_session *session, int *available,
+                                int *priority);
+
 typedef struct {
     unsigned char to, from, ask, pending_in;
 } mdg_sub_bits;

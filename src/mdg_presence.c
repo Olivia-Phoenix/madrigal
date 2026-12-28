@@ -548,6 +548,123 @@ static int collect_bare_available(mdg_presence *p, const char *bare,
     return ctx.status;
 }
 
+/* ---- read-only target and status queries ------------------------------- */
+
+typedef struct {
+    const mdg_presence *p;
+    mdg_presence_target_fn visit;
+    void *visit_ctx;
+    int max_priority;
+    int called;
+    int result;
+} target_visit_ctx;
+
+static int target_all_cb(void *ud, mdg_session *s)
+{
+    target_visit_ctx *tc = ud;
+    mdg_presence_entry *e = entry_lookup(tc->p, s);
+    int rv;
+
+    if (!e || !e->available || e->priority < 0) {
+        return 0;
+    }
+    rv = tc->visit(tc->visit_ctx, s);
+    tc->called++;
+    if (rv) {
+        tc->result = rv;
+        return rv;
+    }
+    return 0;
+}
+
+static int target_max_cb(void *ud, mdg_session *s)
+{
+    target_visit_ctx *tc = ud;
+    mdg_presence_entry *e = entry_lookup(tc->p, s);
+
+    if (e && e->available && e->priority >= 0 &&
+        e->priority > tc->max_priority) {
+        tc->max_priority = e->priority;
+    }
+    return 0;
+}
+
+static int target_most_cb(void *ud, mdg_session *s)
+{
+    target_visit_ctx *tc = ud;
+    mdg_presence_entry *e = entry_lookup(tc->p, s);
+    int rv;
+
+    if (!e || !e->available || e->priority < 0 ||
+        e->priority != tc->max_priority) {
+        return 0;
+    }
+    rv = tc->visit(tc->visit_ctx, s);
+    tc->called++;
+    if (rv) {
+        tc->result = rv;
+        return rv;
+    }
+    return 0;
+}
+
+int mdg_presence_bare_targets(const mdg_presence *p,
+                              const char *canonical_bare, int mode,
+                              mdg_presence_target_fn visit, void *ctx)
+{
+    target_visit_ctx tc;
+
+    if (!p || !canonical_bare || !visit) {
+        return 0;
+    }
+    if (mode != MDG_PRESENCE_TARGET_MOST && mode != MDG_PRESENCE_TARGET_ALL) {
+        return 0;
+    }
+    memset(&tc, 0, sizeof tc);
+    tc.p = p;
+    tc.visit = visit;
+    tc.visit_ctx = ctx;
+    if (mode == MDG_PRESENCE_TARGET_ALL) {
+        (void)mdg_registry_visit_bare(p->registry, canonical_bare,
+                                      target_all_cb, &tc);
+        return tc.called ? tc.result : 0;
+    }
+    tc.max_priority = -1;
+    (void)mdg_registry_visit_bare(p->registry, canonical_bare,
+                                  target_max_cb, &tc);
+    (void)mdg_registry_visit_bare(p->registry, canonical_bare,
+                                  target_most_cb, &tc);
+    return tc.called ? tc.result : 0;
+}
+
+int mdg_presence_session_status(const mdg_presence *p,
+                                const mdg_session *session, int *available,
+                                int *priority)
+{
+    mdg_presence_entry *e;
+
+    if (available) {
+        *available = 0;
+    }
+    if (priority) {
+        *priority = 0;
+    }
+    if (!p || !session) {
+        return 0;
+    }
+    e = entry_lookup(p, session);
+    if (!e) {
+        return 0;
+    }
+    if (available) {
+        *available = e->available ? 1 : 0;
+    }
+    if (priority) {
+        *priority = e->priority;
+    }
+    return 1;
+}
+
 static int contact_local_jid(mdg_presence *p, const char *contact_jid,
                              mdg_jid *out_jid)
 {

@@ -5497,6 +5497,168 @@ static void test_remove_store_failure(void)
     fixture_destroy(&f);
 }
 
+/* ---- bare target and session status queries ---------------------------- */
+
+typedef struct {
+    mdg_session *seen[4];
+    size_t count;
+    int ret;
+} target_ctx;
+
+static int target_collect_cb(void *ctx, mdg_session *session)
+{
+    target_ctx *t = ctx;
+
+    if (t->count < sizeof t->seen / sizeof t->seen[0]) {
+        t->seen[t->count] = session;
+    }
+    t->count++;
+    return t->ret;
+}
+
+static int collect_targets(const fixture *f, const char *bare, int mode,
+                           target_ctx *out)
+{
+    memset(out, 0, sizeof *out);
+    return mdg_presence_bare_targets(&f->presence, bare, mode,
+                                     target_collect_cb, out);
+}
+
+static int target_contains(const target_ctx *t, const mdg_session *session)
+{
+    size_t i;
+
+    for (i = 0; i < t->count && i < sizeof t->seen / sizeof t->seen[0]; i++) {
+        if (t->seen[i] == session) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_bare_targets_and_status(void)
+{
+    fixture f;
+    mdg_out res;
+    target_ctx t;
+    int av = 77;
+    int pr = 77;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+
+    CHECK(mdg_presence_session_status(&f.presence, f.alice_r1, &av, &pr) == 0);
+    CHECK(av == 0 && pr == 0);
+    CHECK(collect_targets(&f, "alice@example.test", MDG_PRESENCE_TARGET_ALL,
+                          &t) == 0);
+    CHECK(t.count == 0);
+    CHECK(collect_targets(&f, "alice@example.test", MDG_PRESENCE_TARGET_MOST,
+                          &t) == 0);
+    CHECK(t.count == 0);
+
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence><priority>5</priority></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.alice_r2,
+                              "<presence><priority>10</priority></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+
+    CHECK(collect_targets(&f, "alice@example.test", MDG_PRESENCE_TARGET_ALL,
+                          &t) == 0);
+    CHECK(t.count == 2);
+    CHECK(target_contains(&t, f.alice_r1));
+    CHECK(target_contains(&t, f.alice_r2));
+    CHECK(collect_targets(&f, "alice@example.test", MDG_PRESENCE_TARGET_MOST,
+                          &t) == 0);
+    CHECK(t.count == 1 && t.seen[0] == f.alice_r2);
+    CHECK(collect_targets(&f, "bob@example.test", MDG_PRESENCE_TARGET_ALL,
+                          &t) == 0);
+    CHECK(t.count == 0);
+    CHECK(collect_targets(&f, "bob@example.test", MDG_PRESENCE_TARGET_MOST,
+                          &t) == 0);
+    CHECK(t.count == 0);
+    av = pr = -1;
+    CHECK(mdg_presence_session_status(&f.presence, f.alice_r2, &av, &pr) == 1);
+    CHECK(av == 1 && pr == 10);
+    CHECK(mdg_presence_session_status(&f.presence, f.alice_r2, NULL, NULL) ==
+          1);
+    av = pr = 9;
+    CHECK(mdg_presence_session_status(NULL, f.alice_r2, &av, &pr) == 0);
+    CHECK(av == 0 && pr == 0);
+    av = pr = 9;
+    CHECK(mdg_presence_session_status(&f.presence, NULL, &av, &pr) == 0);
+    CHECK(av == 0 && pr == 0);
+
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence><priority>10</priority></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(collect_targets(&f, "alice@example.test", MDG_PRESENCE_TARGET_MOST,
+                          &t) == 0);
+    CHECK(t.count == 2);
+    CHECK(target_contains(&t, f.alice_r1));
+    CHECK(target_contains(&t, f.alice_r2));
+
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence><priority>-1</priority></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    CHECK(collect_targets(&f, "alice@example.test", MDG_PRESENCE_TARGET_MOST,
+                          &t) == 0);
+    CHECK(t.count == 1 && t.seen[0] == f.alice_r2);
+    CHECK(collect_targets(&f, "alice@example.test", MDG_PRESENCE_TARGET_ALL,
+                          &t) == 0);
+    CHECK(t.count == 1 && t.seen[0] == f.alice_r2);
+
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence type='unavailable'/>", &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.alice_r2,
+                              "<presence type='unavailable'/>", &res) == 0);
+    mdg_out_free(&res);
+    CHECK(collect_targets(&f, "alice@example.test", MDG_PRESENCE_TARGET_ALL,
+                          &t) == 0);
+    CHECK(t.count == 0);
+    CHECK(collect_targets(&f, "alice@example.test", MDG_PRESENCE_TARGET_MOST,
+                          &t) == 0);
+    CHECK(t.count == 0);
+    av = pr = -1;
+    CHECK(mdg_presence_session_status(&f.presence, f.alice_r1, &av, &pr) == 1);
+    CHECK(av == 0 && pr == 0);
+
+    CHECK(presence_handle_xml(&f, f.alice_r1,
+                              "<presence><priority>5</priority></presence>",
+                              &res) == 0);
+    mdg_out_free(&res);
+    memset(&t, 0, sizeof t);
+    t.ret = 7;
+    CHECK(mdg_presence_bare_targets(&f.presence, "alice@example.test",
+                                    MDG_PRESENCE_TARGET_ALL,
+                                    target_collect_cb, &t) == 7);
+    memset(&t, 0, sizeof t);
+    CHECK(mdg_presence_bare_targets(NULL, "alice@example.test",
+                                    MDG_PRESENCE_TARGET_ALL,
+                                    target_collect_cb, &t) == 0);
+    CHECK(t.count == 0);
+    CHECK(mdg_presence_bare_targets(&f.presence, NULL,
+                                    MDG_PRESENCE_TARGET_ALL,
+                                    target_collect_cb, &t) == 0);
+    CHECK(t.count == 0);
+    CHECK(mdg_presence_bare_targets(&f.presence, "alice@example.test",
+                                    MDG_PRESENCE_TARGET_ALL, NULL, &t) == 0);
+    CHECK(t.count == 0);
+    CHECK(mdg_presence_bare_targets(&f.presence, "alice@example.test", 99,
+                                    target_collect_cb, &t) == 0);
+    CHECK(t.count == 0);
+
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_outbound_table();
@@ -5540,6 +5702,7 @@ int main(void)
     test_remove_self();
     test_remove_unknown_and_remote();
     test_remove_store_failure();
+    test_bare_targets_and_status();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
