@@ -1864,7 +1864,8 @@ static void test_errors_and_health(void)
                 CHECK(mdg_tc_is_ready(a1));
                 CHECK(!mdg_tc_had_error(a1));
 
-                /* message is still dropped silently. */
+                /* Body-bearing chat to an account with no available resource
+                 * is stored offline: delivered nowhere, no error to sender. */
                 send_message(a1, "message to admin", "admin@example.test");
                 expect_no_stanza(admin1, "message dropped at target", 250);
                 expect_no_stanza(a1, "message dropped at sender", 100);
