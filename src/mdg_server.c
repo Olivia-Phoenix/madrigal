@@ -39,6 +39,7 @@
 #define MDG_SRV_IN_INIT 4096u
 #define MDG_SRV_OUT_INIT 4096u
 #define MDG_SRV_XM_OUT_CAP (64u * 1024u)
+#define MDG_SRV_XM_OUT_INIT 4096u
 #define MDG_SRV_OFFLINE_LOW_WATER 16384u
 #define MDG_SRV_OFFLINE_BATCH_ITEMS 16u
 #define MDG_SRV_OFFLINE_BATCH_BYTES 24576u
@@ -382,6 +383,44 @@ static int mdg_conn_out_append(mdg_conn *c, const unsigned char *buf, size_t n)
     memcpy(chunk->data + chunk->len, buf, n);
     chunk->len += n;
     c->out_len += n;
+    return 0;
+}
+
+/* Grows the XmppConnection output staging buffer geometrically up to
+ * MDG_SRV_XM_OUT_CAP, preserving the bytes already pending. */
+static int mdg_conn_xm_out_grow(mdg_conn *c)
+{
+    size_t ncap;
+    size_t pending;
+    char *grown;
+    xm_status st;
+
+    if (!c || !c->xm || c->xm_out_cap >= MDG_SRV_XM_OUT_CAP) {
+        return -1;
+    }
+    ncap = c->xm_out_cap ? c->xm_out_cap * 2 : MDG_SRV_XM_OUT_INIT;
+    if (ncap < c->xm_out_cap || ncap > MDG_SRV_XM_OUT_CAP) {
+        ncap = MDG_SRV_XM_OUT_CAP;
+    }
+    pending = xm_out_pending(c->xm);
+    if (pending > ncap) {
+        return -1;
+    }
+    grown = (char *)malloc(ncap);
+    if (!grown) {
+        return -1;
+    }
+    if (pending > 0) {
+        memcpy(grown, c->xm_out, pending);
+    }
+    st = xm_out_set_buffer(c->xm, grown, ncap);
+    if (st != XM_OK) {
+        free(grown);
+        return -1;
+    }
+    free(c->xm_out);
+    c->xm_out = grown;
+    c->xm_out_cap = ncap;
     return 0;
 }
 
@@ -947,17 +986,32 @@ static void mdg_conn_deliver(mdg_conn *target, const sg_node *stanza)
                 "dropping stanza for closed connection");
         return;
     }
-    st = xm_send_stanza(target->xm, stanza);
-    if (st == XM_OK) {
-        target->needs_drive = 1;
-    } else {
-        /* XM_ENOSPC/XM_EBUSY mean the stanza did not fit the library's
-         * staging buffer (or the output queue is backed up); drop just this
-         * stanza. The queue-cap and stall watchdogs handle real overload, so
-         * a sender cannot disconnect a recipient with one large stanza. */
-        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                "cannot send stanza (%d); dropping stanza", (int)st);
+    for (;;) {
+        size_t pending = xm_out_pending(target->xm);
+
+        st = xm_send_stanza(target->xm, stanza);
+        if (st == XM_OK) {
+            target->needs_drive = 1;
+            return;
+        }
+        /* ENOSPC (empty buffer too small) and EBUSY with pending bytes can
+         * mean the staging buffer needs to grow; SM unacked-limit EBUSY on an
+         * empty buffer cannot be fixed by growing. */
+        if ((st != XM_EBUSY && st != XM_ENOSPC) ||
+            (st == XM_EBUSY && pending == 0) ||
+            target->xm_out_cap >= MDG_SRV_XM_OUT_CAP) {
+            break;
+        }
+        if (mdg_conn_xm_out_grow(target) != 0) {
+            break;
+        }
     }
+    /* XM_ENOSPC/XM_EBUSY mean the stanza did not fit the library's staging
+     * buffer (or the output queue is backed up); drop just this stanza. The
+     * queue-cap and stall watchdogs handle real overload, so a sender cannot
+     * disconnect a recipient with one large stanza. */
+    mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+            "cannot send stanza (%d); dropping stanza", (int)st);
 }
 
 static void mdg_conn_event(void *user, const xm_event *ev)
@@ -1206,7 +1260,7 @@ static mdg_conn *mdg_conn_create(mdg_server *srv, xp_stream *stream)
     }
     c->srv = srv;
     c->stream = stream;
-    c->xm_out_cap = MDG_SRV_XM_OUT_CAP;
+    c->xm_out_cap = MDG_SRV_XM_OUT_INIT;
     c->xm_out = (char *)malloc(c->xm_out_cap);
     if (!c->xm_out) {
         free(c);

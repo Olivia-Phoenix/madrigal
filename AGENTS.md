@@ -50,9 +50,9 @@ are linked PRIVATE.
   delivery step), `mdg_router.[ch]` (pure IQ routing/error rules,
   `MDG_ROUTE_SERVER`), `mdg_server.[ch]` (listeners, connections, transport
   glue, message/presence/roster dispatch, session-end presence, bounded
-  offline drain, drain/shutdown, 64 KiB `MDG_SRV_XM_OUT_CAP` staging; receive
-  buffer grows from 4 KiB to 16 KiB on demand and the output queue allocates
-  chunks on demand up to 256 KiB total). Tests in `tests/`
+  offline drain, drain/shutdown, XmppConnection staging that grows from 4 KiB
+  to 64 KiB on demand; receive buffer grows from 4 KiB to 16 KiB on demand and
+  the output queue allocates chunks on demand up to 256 KiB total). Tests in `tests/`
   (`mdg_unit_*.c`, `mdg_it_*.c`, `mdg_test_client.[ch]`,
   `mdg_test_support.[ch]`, `certs/` fixtures for `example.test` with test-only
   keys). Test-only `mdg_test_template.[ch]` builds seeded auth / migrated
@@ -315,9 +315,10 @@ are linked PRIVATE.
   at `MDG_SRV_IN_INIT` 4 KiB and grows on demand toward `MDG_SRV_IN_CAP`
   16 KiB; output is a chunked queue allocated on demand from
   `MDG_SRV_OUT_INIT` 4 KiB chunks up to `MDG_SRV_OUT_CAP` 256 KiB total
-  (the in-flight send pins only its own chunk), with a fixed 64 KiB
-  `MDG_SRV_XM_OUT_CAP` staging buffer (`mdg_conn_deliver` drops and error-logs
-  a stanza that still does not fit instead of closing the recipient).
+  (the in-flight send pins only its own chunk), and XmppConnection staging
+  starts at `MDG_SRV_XM_OUT_INIT` 4 KiB and grows on demand up to the 64 KiB
+  `MDG_SRV_XM_OUT_CAP` ceiling (`mdg_conn_deliver` drops and error-logs a
+  stanza that still does not fit instead of closing the recipient).
 - **Roadmap/reference:** `../Research/2026-12-26-madrigal-skeleton-design.md`
   (base behavior spec and §11 roadmap); `../Research/2026-12-26-madrigal-roster-design.md`
   (roster store + roster IQ slice);
