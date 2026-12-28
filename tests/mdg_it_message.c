@@ -1057,6 +1057,194 @@ static sp_node *parse_blob(const char *label, const xmp_archived_message *row)
     return t;
 }
 
+/* ---- Seeded offline queue helpers -------------------------------------- */
+
+#define SEEDED_ROW_MAX 128
+
+typedef struct {
+    char uid[XMP_UID_BUF];
+    char id[16];
+    char body[32];
+    int64_t ts;
+} seeded_row;
+
+/* Seeds count pending offline rows directly into bob's archive before the
+ * server starts. Each stanza is a chat message from alice carrying a small
+ * body plus a large padding extension so the stored blob size controls the
+ * drain batch size. */
+static int seed_offline_queue(unsigned count, size_t pad_len,
+                              seeded_row *rows)
+{
+    xmp_persistence *store = NULL;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    unsigned i;
+    int ok = 0;
+
+    if (count == 0 || count > SEEDED_ROW_MAX || !rows) {
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_sqlite_open(g_madrigal_db, &store, &err) != XMP_OK || !store) {
+        fprintf(stderr, "FAIL: cannot seed %s (status %d)\n", g_madrigal_db,
+                (int)err.code);
+        g_failures++;
+        if (store) {
+            xmp_close(store);
+        }
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_write_begin(store, &tx, &err) != XMP_OK || !tx) {
+        fprintf(stderr, "FAIL: cannot begin seed transaction\n");
+        g_failures++;
+        xmp_close(store);
+        return -1;
+    }
+    for (i = 0; i < count && ok == 0; i++) {
+        xmp_new_message msg;
+        xmp_append_result res;
+        char *blob;
+        size_t cap = 512u + pad_len + XMP_UID_BUF;
+        int n;
+        int tail;
+
+        memset(&rows[i], 0, sizeof rows[i]);
+        memset(&msg, 0, sizeof msg);
+        memset(&res, 0, sizeof res);
+        xmp_error_clear(&err);
+        if (xmp_new_uid(store, rows[i].uid, &err) != XMP_OK) {
+            ok = -1;
+            break;
+        }
+        snprintf(rows[i].id, sizeof rows[i].id, "q%03u", i);
+        snprintf(rows[i].body, sizeof rows[i].body, "queued%03u", i);
+        rows[i].ts = 1767225600000LL + (int64_t)i * 1000;
+        blob = (char *)malloc(cap + 1);
+        if (!blob) {
+            ok = -1;
+            break;
+        }
+        n = snprintf(blob, cap + 1,
+                     "<message xmlns='jabber:client'"
+                     " from='alice@example.test/r1' to='bob@example.test'"
+                     " type='chat' id='%s'><body>%s</body>"
+                     "<x xmlns='urn:test:pad'>",
+                     rows[i].id, rows[i].body);
+        if (n < 0 || (size_t)n + pad_len + XMP_UID_BUF + 128 > cap) {
+            free(blob);
+            ok = -1;
+            break;
+        }
+        memset(blob + n, 'p', pad_len);
+        n += (int)pad_len;
+        tail = snprintf(blob + n, cap + 1 - (size_t)n,
+                        "</x><stanza-id xmlns='urn:xmpp:sid:0' id='%s'"
+                        " by='bob@example.test'/></message>",
+                        rows[i].uid);
+        if (tail < 0 || (size_t)tail >= cap + 1 - (size_t)n) {
+            free(blob);
+            ok = -1;
+            break;
+        }
+        msg.kind = XMP_KIND_CHAT;
+        msg.with_jid = "alice@example.test";
+        msg.ts = rows[i].ts;
+        msg.stanza.data = (const uint8_t *)blob;
+        msg.stanza.len = (size_t)n + (size_t)tail;
+        msg.body = rows[i].body;
+        msg.mirror_of = NULL;
+        msg.offline = true;
+        xmp_error_clear(&err);
+        if (xmp_append(tx, "bob@example.test", rows[i].uid, &msg, &res,
+                       &err) != XMP_OK ||
+            !res.stored) {
+            free(blob);
+            ok = -1;
+            break;
+        }
+        free(blob);
+    }
+    if (ok == 0) {
+        xmp_error_clear(&err);
+        if (xmp_commit(tx, &err) != XMP_OK) {
+            ok = -1;
+        }
+        tx = NULL;
+    } else if (tx) {
+        xmp_rollback(tx);
+    }
+    xmp_close(store);
+    if (ok != 0) {
+        fprintf(stderr, "FAIL: cannot seed offline queue rows\n");
+        g_failures++;
+    }
+    return ok;
+}
+
+static void expected_delay_stamp(unsigned index, char *out, size_t cap)
+{
+    snprintf(out, cap, "2026-01-01T00:%02u:%02uZ", index / 60u,
+             index % 60u);
+}
+
+static void check_seeded_message(const char *label, sp_node *s,
+                                 const seeded_row *row, unsigned index)
+{
+    char sid[128];
+    char stamp[32];
+    char want_stamp[32];
+
+    check_name(label, s, "jabber:client", "message");
+    check_attr(label, s, "from", "alice@example.test/r1");
+    check_attr(label, s, "to", "bob@example.test");
+    check_attr(label, s, "type", "chat");
+    check_attr(label, s, "id", row->id);
+    check_body(label, s, row->body);
+    check_stanza_id(label, s, "bob@example.test", 0, sid, sizeof sid);
+    check_str_field(label, "stanza-id id", sid, row->uid);
+    check_delay(label, s, "example.test", 1, stamp, sizeof stamp);
+    expected_delay_stamp(index, want_stamp, sizeof want_stamp);
+    check_str_field(label, "delay stamp", stamp, want_stamp);
+}
+
+/* Drains stanzas from tc until quiet_ms passes without a new stanza. Each
+ * message must be the next queued row in order; non-message stanzas are
+ * ignored. */
+static void collect_prefix_until_quiet(mdg_tc *tc, const char *label,
+                                       const seeded_row *rows, size_t total,
+                                       int quiet_ms, size_t *count_out)
+{
+    size_t got = 0;
+
+    for (;;) {
+        sp_node *s = NULL;
+        int r = mdg_tc_collect_stanza(tc, quiet_ms, &s);
+
+        if (r == 0) {
+            break;
+        }
+        if (r < 0) {
+            fprintf(stderr, "FAIL [%s]: connection ended while draining\n",
+                    label);
+            g_failures++;
+            break;
+        }
+        if (s && s->local && strcmp(s->local, "message") == 0) {
+            if (got >= total) {
+                fprintf(stderr, "FAIL [%s]: unexpected extra message\n",
+                        label);
+                g_failures++;
+            } else {
+                check_seeded_message(label, s, &rows[got], (unsigned)got);
+            }
+            got++;
+        }
+        mdg_tc_stanza_free(s);
+    }
+    *count_out = got;
+}
+
 /* ---- Scenario 1: online chat delivery ---------------------------------- */
 
 static void test_online_chat_delivery(void)
@@ -1169,6 +1357,21 @@ static void test_online_chat_delivery(void)
                 }
                 mdg_tc_stanza_free(s);
                 expect_no_stanza(b, "bob gets no reply echo", 200);
+
+                /* Body-bearing normal to a bare available target is
+                 * delivered with the recipient stanza-id. */
+                send_message(a, "alice normal", "normal", "n1",
+                             "bob@example.test", "normal body");
+                s = expect_message(b, "bob receives normal", 3000,
+                                   "alice@example.test/r1",
+                                   "bob@example.test", "normal", "n1");
+                if (s) {
+                    check_body("bob receives normal", s, "normal body");
+                    check_stanza_id("bob receives normal", s,
+                                    "bob@example.test", 1, NULL, 0);
+                }
+                mdg_tc_stanza_free(s);
+                expect_no_stanza(a, "alice gets no normal echo", 200);
                 CHECK(mdg_tc_is_ready(a));
                 CHECK(mdg_tc_is_ready(b));
                 CHECK(!mdg_tc_had_error(a));
@@ -2002,6 +2205,200 @@ static void test_archive_rows_on_disk(void)
     mdg_test_remove_dir(g_dir);
 }
 
+/* ---- Scenario 9: unavailable mid-drain leaves pending rows for next ------ */
+
+static void test_drain_stops_on_unavailable_with_pending_rows(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop1 = NULL;
+    xp_io *loop2 = NULL;
+    mdg_tc *r1 = NULL;
+    mdg_tc *r2 = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    seeded_row rows[SEEDED_ROW_MAX];
+    const unsigned total = 100;
+    size_t r1_count = 0;
+    size_t i;
+    int logged = 0;
+    int tries;
+
+    memset(rows, 0, sizeof rows);
+    memset(&child, 0, sizeof child);
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    setup_accounts();
+    /* ~2.4 MB of pending stanzas far exceeds the server's staging buffers
+     * plus loopback socket buffering, so the paused resource cannot have
+     * claimed the whole queue before it goes unavailable. */
+    if (seed_offline_queue(total, 24000, rows) != 0) {
+        mdg_test_remove_dir(g_dir);
+        return;
+    }
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop1 = xp_io_create();
+        loop2 = xp_io_create();
+        CHECK(loop1 != NULL);
+        CHECK(loop2 != NULL);
+        if (loop1 && loop2) {
+            r1 = new_client(loop1);
+            r2 = new_client(loop2);
+            if (r1 && r2) {
+                mdg_tc_disable_stream_management(r1);
+                mdg_tc_disable_stream_management(r2);
+                if (client_connect(r1, "127.0.0.1", v4, "bob", "bobpw", "r1",
+                                   "bob r1") == 0 &&
+                    expect_ready(r1, "bob r1", 5000) == 0) {
+                    /* Stop reading so the server drains only until its
+                     * buffers reach the low-water mark. */
+                    mdg_tc_set_read_paused(r1, 1);
+                    send_presence(r1, "bob r1 initial", NULL, NULL, NULL,
+                                  NULL, NULL, NULL, NULL);
+                    expect_simple_presence(r1, "bob r1 own echo", 5000,
+                                           NULL, "bob@example.test/r1",
+                                           "bob@example.test/r1", NULL);
+
+                    /* Turn unavailable while there are still pending rows,
+                     * then pump only the client send path. */
+                    send_presence(r1, "bob r1 unavailable", "unavailable",
+                                  NULL, NULL, NULL, NULL, NULL, NULL);
+                    for (tries = 0; tries < 1000 && !logged; tries++) {
+                        if (mdg_tc_pump(r1, 5) != 0) {
+                            break;
+                        }
+                        if (mdg_test_wait_log(
+                                g_log,
+                                "unavailable from bob@example.test/r1", 0) ==
+                            1) {
+                            logged = 1;
+                        }
+                    }
+                    CHECK(logged != 0);
+
+                    /* Resume reading: only batches already claimed before the
+                     * unavailable must arrive; the server re-checks live
+                     * presence before claiming another batch. */
+                    mdg_tc_set_read_paused(r1, 0);
+                    collect_prefix_until_quiet(r1, "bob r1 prefix", rows,
+                                               total, 600, &r1_count);
+                    CHECK(r1_count > 0);
+                    CHECK(r1_count < total);
+                    if (r1_count < total) {
+                        if (client_connect(r2, "127.0.0.1", v4, "bob",
+                                           "bobpw", "r2", "bob r2") == 0 &&
+                            expect_ready(r2, "bob r2", 5000) == 0) {
+                            send_presence(r2, "bob r2 initial", NULL, NULL,
+                                          NULL, NULL, NULL, NULL, NULL);
+                            for (i = r1_count; i < total; i++) {
+                                char label[64];
+                                sp_node *s;
+
+                                snprintf(label, sizeof label,
+                                         "bob r2 receives row %u",
+                                         (unsigned)i);
+                                s = wait_for_message(r2, label, 5000);
+                                if (!s) {
+                                    break;
+                                }
+                                check_seeded_message(label, s, &rows[i],
+                                                     (unsigned)i);
+                                mdg_tc_stanza_free(s);
+                            }
+                            expect_no_message(r2,
+                                              "bob r2 no extra offline", 400);
+                            expect_no_message(
+                                r1, "bob r1 no further offline batches",
+                                400);
+                            CHECK(mdg_tc_is_ready(r1));
+                            CHECK(mdg_tc_is_ready(r2));
+                            CHECK(!mdg_tc_had_error(r1));
+                            CHECK(!mdg_tc_had_error(r2));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    mdg_tc_destroy(r2);
+    mdg_tc_destroy(r1);
+    if (loop2) {
+        xp_io_destroy(loop2);
+    }
+    if (loop1) {
+        xp_io_destroy(loop1);
+    }
+    stop_server(&child, "drain stop scenario");
+    dump_log_if_failed("drain stop", before);
+    mdg_test_remove_dir(g_dir);
+}
+
+/* ---- Scenario 10: multi-batch drain pauses and resumes in order --------- */
+
+static void test_offline_drain_pauses_and_resumes_across_batches(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *b = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    seeded_row rows[SEEDED_ROW_MAX];
+    const unsigned total = 24;
+    unsigned i;
+
+    memset(rows, 0, sizeof rows);
+    memset(&child, 0, sizeof child);
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    setup_accounts();
+    /* 16 items per batch and >16 KiB emitted per batch, so the 24-row queue
+     * spans two batches and forces the low-water pause/resume path. */
+    if (seed_offline_queue(total, 900, rows) != 0) {
+        mdg_test_remove_dir(g_dir);
+        return;
+    }
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            b = new_client(loop);
+            if (b &&
+                client_connect(b, "127.0.0.1", v4, "bob", "bobpw", "r1",
+                               "bob r1") == 0 &&
+                expect_ready(b, "bob r1", 5000) == 0) {
+                send_presence(b, "bob r1 initial", NULL, NULL, NULL, NULL,
+                              NULL, NULL, NULL);
+                for (i = 0; i < total; i++) {
+                    char label[64];
+                    sp_node *s;
+
+                    snprintf(label, sizeof label,
+                             "bob receives drained row %u", i);
+                    s = wait_for_message(b, label, 5000);
+                    if (!s) {
+                        break;
+                    }
+                    check_seeded_message(label, s, &rows[i], i);
+                    mdg_tc_stanza_free(s);
+                }
+                expect_no_message(b, "bob no extra drained rows", 400);
+                CHECK(mdg_tc_is_ready(b));
+                CHECK(!mdg_tc_had_error(b));
+            }
+        }
+    }
+    mdg_tc_destroy(b);
+    if (loop) {
+        xp_io_destroy(loop);
+    }
+    stop_server(&child, "drain batches scenario");
+    dump_log_if_failed("drain batches", before);
+    mdg_test_remove_dir(g_dir);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -2016,6 +2413,8 @@ int main(void)
     test_offline_survives_restart();
     test_message_error_responses();
     test_archive_rows_on_disk();
+    test_drain_stops_on_unavailable_with_pending_rows();
+    test_offline_drain_pauses_and_resumes_across_batches();
     xp_io_global_cleanup();
 
     if (g_failures != 0) {

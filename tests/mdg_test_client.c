@@ -52,6 +52,7 @@ struct mdg_tc {
     int error_seen;
     int auth_failed;
     int disable_sm;
+    int read_paused;
     xm_failure failure;
     xm_stream_condition condition;
     xm_sasl_condition last_sasl;
@@ -280,7 +281,7 @@ static void tc_try_recv(mdg_tc *tc)
 
     if (!tc->stream || !tc->xm || tc->xm_closed || tc->draining ||
         tc->close_submitted || tc->recv_pending || tc->peer_closed ||
-        tc->peer_error) {
+        tc->peer_error || tc->read_paused) {
         return;
     }
     /* Compaction is only safe while no recv is outstanding: a pending recv
@@ -937,6 +938,18 @@ void mdg_tc_disable_stream_management(mdg_tc *tc)
 {
     if (tc) {
         tc->disable_sm = 1;
+    }
+}
+
+void mdg_tc_set_read_paused(mdg_tc *tc, int paused)
+{
+    if (!tc) {
+        return;
+    }
+    tc->read_paused = paused ? 1 : 0;
+    if (!tc->read_paused && tc->xm && !tc->xm_closed && !tc->draining &&
+        !tc->close_submitted && !tc->recv_pending && tc->stream) {
+        tc_try_recv(tc);
     }
 }
 

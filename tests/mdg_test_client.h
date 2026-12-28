@@ -60,6 +60,13 @@ int mdg_tc_close(mdg_tc *tc);
  * Returns 0 on success, -1 on error. */
 int mdg_tc_send_stanza(mdg_tc *tc, const sg_node *root);
 
+/* Pauses or resumes reading inbound stream data. While paused, an already
+ * submitted receive may still complete once, but no new receive is submitted;
+ * the connection can still queue and send outbound stanzas. Used to make the
+ * server's outbound buffers fill so its offline drain reaches the low-water
+ * mark. */
+void mdg_tc_set_read_paused(mdg_tc *tc, int paused);
+
 /* Disables XEP-0198 stream management for this client (call before
  * mdg_tc_connect). Useful when a test intentionally stops reading a peer:
  * with SM enabled its unacknowledged-byte limit would otherwise reject new

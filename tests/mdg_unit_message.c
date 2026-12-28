@@ -829,6 +829,39 @@ static void test_validation_and_errors(void)
     }
     mdg_out_free(&out);
 
+    /* Empty to is the sender's own bare JID. */
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='' id='et1'/>", &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_delivered_msg(&out.items[0], &f.conn_alice_r1,
+                            "alice@example.test/r1", "alice@example.test",
+                            NULL);
+    }
+    mdg_out_free(&out);
+
+    /* Unknown type is treated as normal and preserved on the wire. */
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='bogus'"
+                             " id='bt1'/>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        sp_node *t = out_tree(&out.items[0]);
+
+        CHECK(out.items[0].conn == &f.conn_bob_r1);
+        CHECK(t != NULL);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t, "type"), "bogus");
+            CHECK_STR(mdg_sp_attr(t, "id"), "bt1");
+            CHECK(t->child_count == 0);
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&out);
+
     /* Malformed to. */
     CHECK(message_handle_xml(&f, f.alice_r1,
                              "<message to='not a jid' id='t1'/>", &out) == 0);
@@ -849,6 +882,18 @@ static void test_validation_and_errors(void)
         check_message_error(&out.items[0], &f.conn_alice_r1, "cancel",
                             "remote-server-not-found", "x@example.net",
                             "alice@example.test/r1", "rt1");
+    }
+    mdg_out_free(&out);
+
+    /* Empty id is omitted from an error reply. */
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='x@example.net' id=''/>", &out) ==
+          0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_message_error(&out.items[0], &f.conn_alice_r1, "cancel",
+                            "remote-server-not-found", "x@example.net",
+                            "alice@example.test/r1", NULL);
     }
     mdg_out_free(&out);
 
@@ -1355,6 +1400,206 @@ static void test_archive_sender_and_recipient_rows(void)
     xmp_archive_page_free(&alice_pg);
     xmp_archive_page_free(&bob_pg);
     mdg_out_free(&out);
+    fixture_destroy(&f);
+}
+
+static void test_archive_normal_type_delivery(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page alice_pg;
+    xmp_archive_page bob_pg;
+    xmp_archive_page take_pg;
+    xmp_txn *wtx = NULL;
+    xmp_error err;
+    sp_node *t = NULL;
+    char uid_r[128] = "";
+    char uid_s[128] = "";
+    char uid_check[128] = "";
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1, 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='normal'"
+                             " id='n1'><body>note</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        const char *id = NULL;
+        const char *by = NULL;
+        sp_node *t_out = out_tree(&out.items[0]);
+
+        CHECK(out.items[0].conn == &f.conn_bob_r1);
+        CHECK(t_out != NULL);
+        if (t_out) {
+            CHECK_STR(mdg_sp_attr(t_out, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t_out, "to"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t_out, "id"), "n1");
+            CHECK_STR(mdg_sp_attr(t_out, "type"), "normal");
+            CHECK_STR(child_text(t_out, "body"), "note");
+            CHECK(stanza_id_count(t_out) == 1);
+            CHECK(stanza_id_of(t_out, &id, &by) == 1);
+            CHECK(id != NULL && id[0] != '\0');
+            CHECK_STR(by, "bob@example.test");
+            if (id) {
+                snprintf(uid_r, sizeof uid_r, "%s", id);
+            }
+        }
+        mdg_sp_free(t_out);
+    }
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 1);
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 1);
+    if (alice_pg.count == 1) {
+        t = check_row_common(&alice_pg.items[0], "bob@example.test", "note",
+                             "alice@example.test", uid_s, sizeof uid_s);
+        CHECK(uid_s[0] != '\0');
+        CHECK(uid_s[0] != '\0' && strcmp(uid_s, uid_r) != 0);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t, "id"), "n1");
+            CHECK_STR(mdg_sp_attr(t, "type"), "normal");
+        }
+        mdg_sp_free(t);
+        t = NULL;
+    }
+    if (bob_pg.count == 1) {
+        t = check_row_common(&bob_pg.items[0], "alice@example.test", "note",
+                             "bob@example.test", uid_check,
+                             sizeof uid_check);
+        CHECK_STR(uid_check, uid_r);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t, "id"), "n1");
+            CHECK_STR(mdg_sp_attr(t, "type"), "normal");
+        }
+        mdg_sp_free(t);
+        t = NULL;
+        if (out.count == 1) {
+            CHECK(blob_equals_item(&bob_pg.items[0], &out.items[0]));
+        }
+    }
+    /* An online delivery leaves no pending offline row in either archive. */
+    xmp_error_clear(&err);
+    memset(&take_pg, 0, sizeof take_pg);
+    CHECK(xmp_write_begin(f.store, &wtx, &err) == XMP_OK);
+    if (wtx) {
+        CHECK(xmp_offline_take(wtx, "bob@example.test", 10, 1024, &take_pg,
+                               &err) == XMP_OK);
+        CHECK(take_pg.count == 0);
+        CHECK(take_pg.complete == true);
+        xmp_archive_page_free(&take_pg);
+        memset(&take_pg, 0, sizeof take_pg);
+        CHECK(xmp_offline_take(wtx, "alice@example.test", 10, 1024,
+                               &take_pg, &err) == XMP_OK);
+        CHECK(take_pg.count == 0);
+        CHECK(take_pg.complete == true);
+        xmp_archive_page_free(&take_pg);
+        CHECK(xmp_commit(wtx, &err) == XMP_OK);
+    }
+    xmp_archive_page_free(&alice_pg);
+    xmp_archive_page_free(&bob_pg);
+    mdg_out_free(&out);
+    fixture_destroy(&f);
+}
+
+static void test_offline_normal_stored_pending(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page alice_pg;
+    xmp_archive_page bob_pg;
+    xmp_archive_page taken;
+    xmp_txn *wtx = NULL;
+    xmp_error err;
+    sp_node *t = NULL;
+    char uid_r[128] = "";
+    char uid_s[128] = "";
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    /* Bob has no available resources: a body-bearing normal is stored. */
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='normal'"
+                             " id='on1'><body>parked</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 0);
+    mdg_out_free(&out);
+
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 1);
+    if (bob_pg.count == 1) {
+        t = check_row_common(&bob_pg.items[0], "alice@example.test",
+                             "parked", "bob@example.test", uid_r,
+                             sizeof uid_r);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t, "id"), "on1");
+            CHECK_STR(mdg_sp_attr(t, "type"), "normal");
+        }
+        mdg_sp_free(t);
+        t = NULL;
+    }
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 1);
+    if (alice_pg.count == 1) {
+        t = check_row_common(&alice_pg.items[0], "bob@example.test",
+                             "parked", "alice@example.test", uid_s,
+                             sizeof uid_s);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t, "id"), "on1");
+            CHECK_STR(mdg_sp_attr(t, "type"), "normal");
+        }
+        mdg_sp_free(t);
+        t = NULL;
+        CHECK(uid_s[0] != '\0' && strcmp(uid_s, uid_r) != 0);
+    }
+
+    /* The recipient row is pending offline; the sender row is not. */
+    xmp_error_clear(&err);
+    memset(&taken, 0, sizeof taken);
+    CHECK(xmp_write_begin(f.store, &wtx, &err) == XMP_OK);
+    if (wtx) {
+        CHECK(xmp_offline_take(wtx, "bob@example.test", 10, 1024, &taken,
+                               &err) == XMP_OK);
+        CHECK(taken.count == 1);
+        CHECK(taken.complete == true);
+        if (taken.count == 1) {
+            CHECK_STR(taken.items[0].uid, uid_r);
+            CHECK_STR(taken.items[0].with_jid, "alice@example.test");
+            CHECK_STR(taken.items[0].body, "parked");
+            if (bob_pg.count == 1) {
+                CHECK(taken.items[0].stanza.len ==
+                      bob_pg.items[0].stanza.len);
+                CHECK(taken.items[0].stanza.len ==
+                          bob_pg.items[0].stanza.len &&
+                      memcmp(taken.items[0].stanza.data,
+                             bob_pg.items[0].stanza.data,
+                             bob_pg.items[0].stanza.len) == 0);
+            }
+        }
+        xmp_archive_page_free(&taken);
+        memset(&taken, 0, sizeof taken);
+        CHECK(xmp_offline_take(wtx, "alice@example.test", 10, 1024, &taken,
+                               &err) == XMP_OK);
+        CHECK(taken.count == 0);
+        CHECK(taken.complete == true);
+        xmp_archive_page_free(&taken);
+        CHECK(xmp_commit(wtx, &err) == XMP_OK);
+    } else {
+        CHECK(0);
+    }
+    xmp_archive_page_free(&bob_pg);
+    xmp_archive_page_free(&alice_pg);
     fixture_destroy(&f);
 }
 
@@ -2140,10 +2385,11 @@ static void test_offline_step_delivers_in_order_with_delay(void)
         return;
     }
 
+    /* Fractional milliseconds are floored to whole seconds. */
     CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
-                             1767225600000LL, s1, "one") == 0);
+                             1767225600999LL, s1, "one") == 0);
     CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
-                             1767225601000LL, s2, "two") == 0);
+                             1767225601999LL, s2, "two") == 0);
 
     memset(&out, 0, sizeof out);
     CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000, &out,
@@ -2437,6 +2683,8 @@ int main(void)
     test_routing_bare_priorities();
     test_routing_full_jid();
     test_archive_sender_and_recipient_rows();
+    test_archive_normal_type_delivery();
+    test_offline_normal_stored_pending();
     test_archive_self_message_single_row();
     test_non_body_not_archived();
     test_archive_preserves_children_and_bodies();
