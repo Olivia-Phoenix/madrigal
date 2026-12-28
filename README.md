@@ -150,7 +150,10 @@ TLS/SCRAM clients through login/bind churn, a concurrent login batch,
 presence fan-out over subscribed contacts, sequential, pipelined and
 multi-pair 1:1 messaging (archived before delivery), offline queue drain, and
 per-connection memory plus server CPU reporting (Linux `/proc/<pid>/status`
-and `/proc/<pid>/stat`); use `--help` for its iteration, client, batch, pair,
+and `/proc/<pid>/stat`); `--workers N` runs N separate worker processes, each
+with its own client loop, for concurrent login batches and independent
+presence-fan-out broadcasters so server-side ceilings are not masked by one
+client process; use `--help` for its iteration, client, batch, pair, worker,
 payload and window knobs. On GCC/Clang builds it additionally builds
 `bench_recipient_list` and `bench_directed_list` for the presence
 recipient-list and directed target-list helpers and `bench_out` for the

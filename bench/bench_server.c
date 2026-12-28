@@ -26,6 +26,7 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#define strtok_r strtok_s
 #else
 #include <time.h>
 #include <unistd.h>
@@ -120,7 +121,8 @@ static int run_cli(const char *jid, const char *password)
     return 0;
 }
 
-static int setup_env(unsigned clients, unsigned login_batch,
+static int setup_env(unsigned clients, unsigned login_batch, unsigned workers,
+                     unsigned worker_clients, unsigned worker_recipients,
                      unsigned *port_out, mdg_test_child *child)
 {
     char cert[MDG_TEST_PATH_MAX + 32];
@@ -177,6 +179,28 @@ static int setup_env(unsigned clients, unsigned login_batch,
         snprintf(jid, sizeof jid, "batch%u@%s", i, BENCH_DOMAIN);
         if (run_cli(jid, BENCH_USER_PW) != 0) {
             return -1;
+        }
+    }
+    for (i = 0; i < workers; i++) {
+        unsigned j;
+
+        for (j = 1; j <= worker_clients; j++) {
+            char jid[128];
+
+            snprintf(jid, sizeof jid, "mp_login_%u_%u@%s", i, j,
+                     BENCH_DOMAIN);
+            if (run_cli(jid, BENCH_USER_PW) != 0) {
+                return -1;
+            }
+        }
+        for (j = 0; j <= worker_recipients; j++) {
+            char jid[128];
+
+            snprintf(jid, sizeof jid, "mp_pres_%u_%u@%s", i, j,
+                     BENCH_DOMAIN);
+            if (run_cli(jid, BENCH_USER_PW) != 0) {
+                return -1;
+            }
         }
     }
     if (run_cli("churn@" BENCH_DOMAIN, BENCH_USER_PW) != 0 ||
@@ -722,6 +746,555 @@ static int read_server_mem(long pid, unsigned long long *vmsize,
 }
 #endif
 
+static void sleep_ms(unsigned ms)
+{
+#if defined(_WIN32)
+    Sleep(ms);
+#else
+    struct timespec ts;
+
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static int file_exists(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+
+    if (!f) {
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+
+static void print_worker_result(const char *action, unsigned id,
+                                uint64_t t0, uint64_t t_end,
+                                size_t deliveries, const uint64_t *lat,
+                                size_t n)
+{
+    size_t i;
+
+    printf("RESULT action=%s id=%u t0_ns=%llu t_end_ns=%llu deliveries=%zu "
+           "latencies=",
+           action, id, (unsigned long long)t0,
+           (unsigned long long)t_end, deliveries);
+    for (i = 0; i < n; i++) {
+        printf("%s%llu", i ? "," : "", (unsigned long long)lat[i]);
+    }
+    printf("\n");
+    fflush(stdout);
+}
+
+/* ---- multi-process worker mode ---------------------------------------- */
+
+static int worker_wait_go(const char *dir)
+{
+    char go_path[MDG_TEST_PATH_MAX + 32];
+    uint64_t deadline = now_ns() + 30000000000ull;
+
+    if (mdg_test_path_join(go_path, sizeof go_path, dir, "go") != 0) {
+        return -1;
+    }
+    while (!file_exists(go_path)) {
+        if (now_ns() >= deadline) {
+            fprintf(stderr, "bench_server worker: timeout waiting for go\n");
+            return -1;
+        }
+        sleep_ms(1);
+    }
+    return 0;
+}
+
+static int worker_mark_ready(const char *dir, unsigned id)
+{
+    char path[MDG_TEST_PATH_MAX + 32];
+    char name[32];
+
+    snprintf(name, sizeof name, "ready.%u", id);
+    if (mdg_test_path_join(path, sizeof path, dir, name) != 0) {
+        return -1;
+    }
+    return mdg_test_write_file(path, "ready\n");
+}
+
+static int worker_login_main(unsigned port, unsigned id, const char *dir,
+                             unsigned count)
+{
+    xp_io *loop = xp_io_create();
+    mdg_tc *clients[64];
+    uint64_t *lat;
+    unsigned char *ready;
+    unsigned i;
+    size_t got = 0;
+    uint64_t t0, t_end;
+    int rc = -1;
+
+    if (!loop || count == 0 || count > 64) {
+        if (loop) {
+            xp_io_destroy(loop);
+        }
+        return -1;
+    }
+    memset(clients, 0, sizeof clients);
+    lat = (uint64_t *)calloc(count, sizeof *lat);
+    ready = (unsigned char *)calloc(count, 1);
+    if (!lat || !ready) {
+        goto out;
+    }
+    for (i = 0; i < count; i++) {
+        clients[i] = new_client(loop, "mp-login");
+        if (!clients[i]) {
+            goto out;
+        }
+    }
+    if (worker_mark_ready(dir, id) != 0 || worker_wait_go(dir) != 0) {
+        goto out;
+    }
+    t0 = now_ns();
+    for (i = 0; i < count; i++) {
+        char user[64];
+        char err[256];
+
+        snprintf(user, sizeof user, "mp_login_%u_%u", id, i + 1);
+        if (mdg_tc_connect(clients[i], "127.0.0.1", port, BENCH_DOMAIN, user,
+                           BENCH_USER_PW, "mp", err, sizeof err) != 0) {
+            fprintf(stderr, "bench_server worker %u: connect %u: %s\n", id, i,
+                    err);
+            goto out;
+        }
+    }
+    {
+        uint64_t deadline = now_ns() + 15000000000ull;
+
+        while (got < count) {
+            for (i = 0; i < count; i++) {
+                if (ready[i]) {
+                    continue;
+                }
+                if (mdg_tc_is_ready(clients[i])) {
+                    ready[i] = 1;
+                    lat[i] = now_ns() - t0;
+                    got++;
+                } else if (mdg_tc_is_closed(clients[i]) ||
+                           mdg_tc_had_error(clients[i])) {
+                    fprintf(stderr, "bench_server worker %u: login %u closed\n",
+                            id, i);
+                    goto out;
+                }
+            }
+            if (got >= count) {
+                break;
+            }
+            if (now_ns() >= deadline) {
+                fprintf(stderr, "bench_server worker %u: login timed out\n", id);
+                goto out;
+            }
+            if (mdg_tc_pump(clients[0], 0) != 0) {
+                goto out;
+            }
+        }
+    }
+    t_end = now_ns();
+    print_worker_result("login", id, t0, t_end, 0, lat, count);
+    rc = 0;
+out:
+    for (i = 0; i < count; i++) {
+        if (clients[i]) {
+            mdg_tc_destroy(clients[i]);
+        }
+    }
+    free(lat);
+    free(ready);
+    xp_io_destroy(loop);
+    return rc;
+}
+
+static int worker_presence_main(unsigned port, unsigned id, const char *dir,
+                                unsigned recipients, unsigned iters)
+{
+    xp_io *loop = xp_io_create();
+    mdg_tc *clients[65];
+    char **jids = NULL;
+    uint64_t *lat = NULL;
+    unsigned i;
+    uint64_t t0, t_end;
+    int rc = -1;
+
+    if (!loop || recipients == 0 || recipients > 64) {
+        if (loop) {
+            xp_io_destroy(loop);
+        }
+        return -1;
+    }
+    memset(clients, 0, sizeof clients);
+    jids = (char **)calloc((size_t)recipients + 1, sizeof *jids);
+    lat = (uint64_t *)calloc(iters ? iters : 1, sizeof *lat);
+    if (!jids || !lat) {
+        goto out;
+    }
+    for (i = 0; i <= recipients; i++) {
+        char user[64];
+        char err[256];
+
+        jids[i] = (char *)malloc(64);
+        if (!jids[i]) {
+            goto out;
+        }
+        snprintf(jids[i], 64, "mp_pres_%u_%u@%s", id, i, BENCH_DOMAIN);
+        snprintf(user, sizeof user, "mp_pres_%u_%u", id, i);
+        clients[i] = new_client(loop, jids[i]);
+        if (!clients[i]) {
+            goto out;
+        }
+        if (mdg_tc_connect(clients[i], "127.0.0.1", port, BENCH_DOMAIN, user,
+                           BENCH_USER_PW, "mp", err, sizeof err) != 0) {
+            fprintf(stderr, "bench_server worker %u: connect %u: %s\n", id, i,
+                    err);
+            goto out;
+        }
+    }
+    if (pump_until_ready(loop, clients, (size_t)recipients + 1, 15000) !=
+        0) {
+        fprintf(stderr, "bench_server worker %u: not all ready\n", id);
+        goto out;
+    }
+    for (i = 0; i <= recipients; i++) {
+        if (send_presence(clients[i], NULL, "init", NULL, "init") != 0) {
+            goto out;
+        }
+    }
+    drain_all(loop, clients, (size_t)recipients + 1, 100);
+    for (i = 1; i <= recipients; i++) {
+        if (send_presence(clients[i], "subscribe", NULL, jids[0], NULL) != 0) {
+            goto out;
+        }
+    }
+    if (wait_presence_type(loop, clients[0], clients[0], "subscribe",
+                           recipients, 10000) != 0) {
+        fprintf(stderr, "bench_server worker %u: subscribe setup failed\n", id);
+        goto out;
+    }
+    for (i = 1; i <= recipients; i++) {
+        if (send_presence(clients[0], "subscribed", NULL, jids[i], NULL) != 0) {
+            goto out;
+        }
+    }
+    drain_all(loop, clients, (size_t)recipients + 1, 200);
+    if (worker_mark_ready(dir, id) != 0 || worker_wait_go(dir) != 0) {
+        goto out;
+    }
+    t0 = now_ns();
+    for (i = 0; i < iters; i++) {
+        char pid[32];
+        uint64_t ts = now_ns();
+
+        snprintf(pid, sizeof pid, "w%u_p%u", id, i);
+        if (send_presence(clients[0], NULL, pid, NULL, "mp") != 0 ||
+            wait_presence_id(loop, clients[0], &clients[1], recipients,
+                             pid) != 0) {
+            fprintf(stderr, "bench_server worker %u: presence iter %u failed\n",
+                    id, i);
+            goto out;
+        }
+        lat[i] = now_ns() - ts;
+    }
+    t_end = now_ns();
+    print_worker_result("presence", id, t0, t_end,
+                        (size_t)recipients * iters, lat, iters);
+    rc = 0;
+out:
+    for (i = 0; i <= recipients; i++) {
+        if (clients[i]) {
+            mdg_tc_destroy(clients[i]);
+        }
+    }
+    if (jids) {
+        for (i = 0; i <= recipients; i++) {
+            free(jids[i]);
+        }
+        free(jids);
+    }
+    free(lat);
+    if (loop) {
+        xp_io_destroy(loop);
+    }
+    return rc;
+}
+
+static int append_lat(uint64_t **buf, size_t *count, size_t *cap,
+                      uint64_t value)
+{
+    if (*count == *cap) {
+        size_t ncap = *cap ? *cap * 2 : 256;
+        uint64_t *grown = (uint64_t *)realloc(*buf, ncap * sizeof *grown);
+
+        if (!grown) {
+            return -1;
+        }
+        *buf = grown;
+        *cap = ncap;
+    }
+    (*buf)[(*count)++] = value;
+    return 0;
+}
+
+/* Reads the RESULT line from one worker log and folds it into aggregates. */
+static int parse_worker_log(const char *log_path, const char *expect_action,
+                            uint64_t *min_t0, uint64_t *max_tend,
+                            size_t *deliveries, uint64_t **all_lat,
+                            size_t *all_count, size_t *all_cap,
+                            size_t *expected_lat)
+{
+    char *log = NULL;
+    char *line;
+    char *save = NULL;
+    int found = 0;
+
+    if (mdg_test_read_log(log_path, &log) != 0 || !log) {
+        return -1;
+    }
+    for (line = strtok_r(log, "\r\n", &save); line;
+         line = strtok_r(NULL, "\r\n", &save)) {
+        char *tok;
+        char *tsave = NULL;
+        char *action = NULL;
+        char *lat_str = NULL;
+        unsigned long long t0 = 0, tend = 0;
+        size_t dlv = 0;
+        int has_t0 = 0, has_tend = 0;
+
+        if (strncmp(line, "RESULT ", 7) != 0) {
+            continue;
+        }
+        tok = strtok_r(line, " ", &tsave);
+        while ((tok = strtok_r(NULL, " ", &tsave)) != NULL) {
+            if (strncmp(tok, "action=", 7) == 0) {
+                action = tok + 7;
+            } else if (strncmp(tok, "t0_ns=", 6) == 0) {
+                t0 = strtoull(tok + 6, NULL, 10);
+                has_t0 = 1;
+            } else if (strncmp(tok, "t_end_ns=", 9) == 0) {
+                tend = strtoull(tok + 9, NULL, 10);
+                has_tend = 1;
+            } else if (strncmp(tok, "deliveries=", 11) == 0) {
+                dlv = (size_t)strtoull(tok + 11, NULL, 10);
+            } else if (strncmp(tok, "latencies=", 10) == 0) {
+                lat_str = tok + 10;
+            }
+        }
+        if (!action || strcmp(action, expect_action) != 0 || !has_t0 ||
+            !has_tend) {
+            break;
+        }
+        if (t0 < *min_t0) {
+            *min_t0 = t0;
+        }
+        if (tend > *max_tend) {
+            *max_tend = tend;
+        }
+        *deliveries += dlv;
+        if (lat_str) {
+            char *p = lat_str;
+
+            while (*p) {
+                char *comma = strchr(p, ',');
+                char *end = NULL;
+                uint64_t v = strtoull(p, &end, 10);
+
+                if (end == p) {
+                    break;
+                }
+                if (append_lat(all_lat, all_count, all_cap, v) != 0) {
+                    free(log);
+                    return -1;
+                }
+                (*expected_lat)++;
+                if (!comma) {
+                    break;
+                }
+                p = comma + 1;
+            }
+        }
+        found = 1;
+        break;
+    }
+    free(log);
+    return found ? 0 : -1;
+}
+
+static int run_mp_scenario(const char *action, const char *self, unsigned port,
+                           mdg_test_child *server, unsigned workers,
+                           unsigned worker_clients, unsigned worker_recipients,
+                           unsigned presence_iters)
+{
+    char dir[MDG_TEST_PATH_MAX];
+    char paths[32][MDG_TEST_PATH_MAX];
+    mdg_test_child kids[32];
+    uint64_t *all_lat = NULL;
+    size_t all_count = 0, all_cap = 0, expected_lat = 0, deliveries = 0;
+    uint64_t min_t0 = UINT64_MAX, max_tend = 0;
+    unsigned i;
+    double cpu0, cpu1;
+    int rc = -1;
+
+    if (workers == 0 || workers > 32) {
+        return 0;
+    }
+    memset(kids, 0, sizeof kids);
+    memset(paths, 0, sizeof paths);
+    if (mdg_test_make_temp_dir(dir, sizeof dir) != 0) {
+        fprintf(stderr, "bench_server: cannot create worker dir\n");
+        return -1;
+    }
+    for (i = 0; i < workers; i++) {
+        const char *argv[16];
+        char port_s[16], id_s[16], cl_s[16], rec_s[16], it_s[16];
+        char log_path[MDG_TEST_PATH_MAX];
+
+        snprintf(port_s, sizeof port_s, "%u", port);
+        snprintf(id_s, sizeof id_s, "%u", i);
+        snprintf(cl_s, sizeof cl_s, "%u", worker_clients);
+        snprintf(rec_s, sizeof rec_s, "%u", worker_recipients);
+        snprintf(it_s, sizeof it_s, "%u", presence_iters);
+        if (mdg_test_path_join(log_path, sizeof log_path, dir,
+                               action) != 0 ||
+            strlen(log_path) + 24 >= sizeof paths[i]) {
+            goto cleanup;
+        }
+        snprintf(paths[i], sizeof paths[i], "%s.%u.log", log_path, i);
+        argv[0] = self;
+        argv[1] = "--worker";
+        argv[2] = action;
+        argv[3] = "--port";
+        argv[4] = port_s;
+        argv[5] = "--worker-id";
+        argv[6] = id_s;
+        argv[7] = "--worker-dir";
+        argv[8] = dir;
+        argv[9] = "--worker-clients";
+        argv[10] = cl_s;
+        argv[11] = "--worker-recipients";
+        argv[12] = rec_s;
+        argv[13] = "--mp-presence-iters";
+        argv[14] = it_s;
+        argv[15] = NULL;
+        if (mdg_test_spawn_bg(argv, paths[i], &kids[i]) != 0) {
+            fprintf(stderr, "bench_server: cannot spawn worker %u\n", i);
+            goto cleanup;
+        }
+    }
+    {
+        uint64_t deadline = now_ns() + 30000000000ull;
+
+        for (;;) {
+            unsigned ready = 0;
+
+            for (i = 0; i < workers; i++) {
+                char rp[MDG_TEST_PATH_MAX + 32];
+                char name[32];
+
+                snprintf(name, sizeof name, "ready.%u", i);
+                if (mdg_test_path_join(rp, sizeof rp, dir, name) == 0 &&
+                    file_exists(rp)) {
+                    ready++;
+                }
+            }
+            if (ready == workers) {
+                break;
+            }
+            if (now_ns() >= deadline) {
+                fprintf(stderr, "bench_server: worker ready timeout\n");
+                goto cleanup;
+            }
+            sleep_ms(1);
+        }
+    }
+    cpu0 = read_server_cpu_ms((long)server->pid);
+    {
+        char go_path[MDG_TEST_PATH_MAX + 32];
+
+        if (mdg_test_path_join(go_path, sizeof go_path, dir, "go") != 0 ||
+            mdg_test_write_file(go_path, "go\n") != 0) {
+            fprintf(stderr, "bench_server: cannot write go file\n");
+            goto cleanup;
+        }
+    }
+    for (i = 0; i < workers; i++) {
+        int code = -1;
+        int r = mdg_test_wait_exit(&kids[i], 60000, &code);
+
+        if (r != 1 || code != 0) {
+            fprintf(stderr,
+                    "bench_server: worker %u failed (wait=%d exit=%d)\n", i,
+                    r, code);
+            goto cleanup;
+        }
+    }
+    cpu1 = read_server_cpu_ms((long)server->pid);
+    for (i = 0; i < workers; i++) {
+        if (parse_worker_log(paths[i], action, &min_t0, &max_tend,
+                             &deliveries, &all_lat, &all_count,
+                             &all_cap, &expected_lat) != 0) {
+            fprintf(stderr, "bench_server: cannot parse worker %u result\n",
+                    i);
+            goto cleanup;
+        }
+    }
+    {
+        uint64_t wall = max_tend > min_t0 ? max_tend - min_t0 : 0;
+
+        if (strcmp(action, "login") == 0) {
+            print_latency("login_mp", all_lat, all_count, wall,
+                          cpu1 > cpu0 ? cpu1 - cpu0 : 0.0);
+        } else {
+            print_latency("presence_mp", all_lat, all_count, wall,
+                          cpu1 > cpu0 ? cpu1 - cpu0 : 0.0);
+            printf("presence_mp_detail workers=%u recipients_per_worker=%u "
+                   "deliveries=%zu deliveries_per_s=%.1f\n",
+                   workers, worker_recipients, deliveries,
+                   wall > 0 ? (double)deliveries * 1e9 / (double)wall : 0.0);
+        }
+    }
+    rc = 0;
+cleanup:
+    for (i = 0; i < workers; i++) {
+        if (kids[i].running) {
+            mdg_test_child_cleanup(&kids[i]);
+        } else {
+            mdg_test_child_cleanup(&kids[i]);
+        }
+    }
+    free(all_lat);
+    if (dir[0]) {
+        mdg_test_remove_dir(dir);
+    }
+    return rc;
+}
+
+static int run_multiprocess(unsigned port, mdg_test_child *server,
+                            const char *self, unsigned workers,
+                            unsigned worker_clients,
+                            unsigned worker_recipients,
+                            unsigned presence_iters)
+{
+    if (workers == 0) {
+        return 0;
+    }
+    if (run_mp_scenario("login", self, port, server, workers, worker_clients,
+                        worker_recipients, presence_iters) != 0) {
+        return -1;
+    }
+    if (run_mp_scenario("presence", self, port, server, workers,
+                        worker_clients, worker_recipients,
+                        presence_iters) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
 static int run_login_batch(xp_io *loop, unsigned port, unsigned count,
                            uint64_t *samples, mdg_test_child *child)
 {
@@ -1265,6 +1838,14 @@ int main(int argc, char **argv)
     unsigned presence_iters = 50;
     unsigned offline_iters = 100;
     unsigned payload_len = 128;
+    unsigned workers = 0;
+    unsigned worker_clients = 8;
+    unsigned worker_recipients = 8;
+    unsigned mp_presence_iters = 50;
+    unsigned worker_id = 0;
+    const char *worker_action = NULL;
+    const char *worker_dir = NULL;
+    const char *self = argv[0];
     unsigned port = 0;
     mdg_test_child child;
     int i;
@@ -1293,18 +1874,62 @@ int main(int argc, char **argv)
             offline_iters = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--payload") == 0 && i + 1 < argc) {
             payload_len = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
+            workers = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--worker-clients") == 0 &&
+                   i + 1 < argc) {
+            worker_clients = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--worker-recipients") == 0 &&
+                   i + 1 < argc) {
+            worker_recipients = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--mp-presence-iters") == 0 &&
+                   i + 1 < argc) {
+            mp_presence_iters = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--worker") == 0 && i + 1 < argc) {
+            worker_action = argv[++i];
+        } else if (strcmp(argv[i], "--worker-id") == 0 && i + 1 < argc) {
+            worker_id = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--worker-dir") == 0 && i + 1 < argc) {
+            worker_dir = argv[++i];
+        } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            port = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--help") == 0) {
             printf("usage: bench_server [--clients N] [--login-iters N]\n"
                    "                   [--login-batch N] [--msg-iters N]\n"
                    "                   [--pipe-iters N] [--multi-iters N]\n"
                    "                   [--pairs N] [--window N]\n"
                    "                   [--presence-iters N]\n"
-                   "                   [--offline-iters N] [--payload N]\n");
+                   "                   [--offline-iters N] [--payload N]\n"
+                   "                   [--workers N] [--worker-clients N]\n"
+                   "                   [--worker-recipients N]\n"
+                   "                   [--mp-presence-iters N]\n");
             return 0;
         } else {
             fprintf(stderr, "bench_server: unknown argument %s\n", argv[i]);
             return 2;
         }
+    }
+    if (worker_action) {
+        if (port == 0 || !worker_dir) {
+            fprintf(stderr, "bench_server: worker needs --port and --worker-dir\n");
+            return 2;
+        }
+        if (xp_io_global_init() != 0) {
+            return 1;
+        }
+        if (strcmp(worker_action, "login") == 0) {
+            rc = worker_login_main(port, worker_id, worker_dir,
+                                   worker_clients);
+        } else if (strcmp(worker_action, "presence") == 0) {
+            rc = worker_presence_main(port, worker_id, worker_dir,
+                                      worker_recipients, mp_presence_iters);
+        } else {
+            fprintf(stderr, "bench_server: unknown worker action %s\n",
+                    worker_action);
+            rc = -1;
+        }
+        xp_io_global_cleanup();
+        return rc == 0 ? 0 : 1;
     }
     if (clients < 2 || clients > 64) {
         fprintf(stderr, "bench_server: clients must be between 2 and 64\n");
@@ -1318,12 +1943,24 @@ int main(int argc, char **argv)
         fprintf(stderr, "bench_server: pairs must be at most 32\n");
         return 2;
     }
+    if (workers > 32) {
+        fprintf(stderr, "bench_server: workers must be at most 32\n");
+        return 2;
+    }
+    if (workers > 0 &&
+        (worker_clients == 0 || worker_clients > 64 ||
+         worker_recipients == 0 || worker_recipients > 64)) {
+        fprintf(stderr,
+                "bench_server: worker clients/recipients must be 1..64\n");
+        return 2;
+    }
     if (xp_io_global_init() != 0) {
         fprintf(stderr, "bench_server: cannot initialize sockets\n");
         return 1;
     }
     memset(&child, 0, sizeof child);
-    if (setup_env(clients, login_batch, &port, &child) != 0) {
+    if (setup_env(clients, login_batch, workers, worker_clients,
+                  worker_recipients, &port, &child) != 0) {
         stop_server(&child);
         if (g_dir[0]) {
             mdg_test_remove_dir(g_dir);
@@ -1332,11 +1969,17 @@ int main(int argc, char **argv)
         return 1;
     }
     printf("madrigal server benchmark binary=%s clients=%u login_batch=%u "
-           "port=%u\n",
-           MDG_BINARY, clients, login_batch, port);
+           "workers=%u port=%u\n",
+           MDG_BINARY, clients, login_batch, workers, port);
     rc = run_benchmark(port, &child, clients, login_iters, login_batch,
                        msg_iters, pipe_iters, multi_iters, pairs, window,
                        presence_iters, offline_iters, payload_len);
+    if (rc == 0 && workers > 0) {
+        if (run_multiprocess(port, &child, self, workers, worker_clients,
+                             worker_recipients, mp_presence_iters) != 0) {
+            rc = -1;
+        }
+    }
     stop_server(&child);
     if (g_dir[0]) {
         mdg_test_remove_dir(g_dir);

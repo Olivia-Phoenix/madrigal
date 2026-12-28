@@ -210,6 +210,7 @@ if(MDG_BUILD_BENCHMARKS)
     target_compile_definitions(bench_server PRIVATE
         MDG_BINARY="$<TARGET_FILE:madrigald>"
         MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
+    add_dependencies(bench_server madrigald)
     mdg_enable_warnings(bench_server)
 
     if(NOT MSVC)

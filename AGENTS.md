@@ -61,7 +61,9 @@ are linked PRIVATE.
   `bench/bench_server.c` is the black-box server harness (spawns `madrigald`
   and drives real TLS/SCRAM clients through login churn, concurrent login
   batch, presence fan-out, sequential/pipelined and multi-pair archived
-  messaging, offline drain, per-connection memory and server CPU time);
+  messaging, offline drain, per-connection memory and server CPU time;
+  `--workers` spawns multi-process worker clients for clean server-side login
+  and per-worker presence fan-out ceilings);
   `bench/bench_recipient_list.c`, `bench/bench_directed_list.c` and
   `bench/bench_out.c` are GCC/Clang-only microbenchmarks of the presence
   `recipient_list` helpers, the directed target list helpers and the `mdg_out`
