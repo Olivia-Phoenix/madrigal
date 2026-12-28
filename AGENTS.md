@@ -58,7 +58,10 @@ are linked PRIVATE.
   keys). Test-only `mdg_test_template.[ch]` builds seeded auth / migrated
   persistence SQLite templates once per process and copies them per fixture.
   `bench/bench_registry.c` is the black-box registry benchmark;
-  `bench/bench_recipient_list.c`, `bench/bench_directed_list.c` and
+  `bench/bench_server.c` is the black-box server harness (spawns `madrigald`
+  and drives real TLS/SCRAM clients through login churn, presence fan-out,
+  sequential/pipelined archived messaging, offline drain and connection
+  memory); `bench/bench_recipient_list.c`, `bench/bench_directed_list.c` and
   `bench/bench_out.c` are GCC/Clang-only microbenchmarks of the presence
   `recipient_list` helpers, the directed target list helpers and the `mdg_out`
   append list (all built only with `-DMDG_BUILD_BENCHMARKS=ON`, not registered

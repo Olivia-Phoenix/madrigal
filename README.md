@@ -89,8 +89,9 @@ asserts on), `linux-asan` (ASan+UBSan), `linux-tsan` (TSan) and `win-debug`
 (MSVC ARM64 Debug). There is no `linux-fuzz` preset. Every preset enables
 `-Werror` / `/WX` through `MDG_WARNINGS_AS_ERRORS`; other options are
 `MDG_WARNINGS` (ON), `MDG_BUILD_TESTS` (ON at top level) and
-`MDG_BUILD_BENCHMARKS` (OFF; builds the optional `bench_registry` harness and,
-on GCC/Clang, `bench_recipient_list`, `bench_directed_list` and `bench_out`).
+`MDG_BUILD_BENCHMARKS` (OFF; builds the optional `bench_registry` and
+`bench_server` harnesses and, on GCC/Clang, `bench_recipient_list`,
+`bench_directed_list` and `bench_out`).
 
 From the repository root (WSL):
 
@@ -143,11 +144,16 @@ cmake --build --preset linux-release --target bench_registry
 
 It measures bare-JID visits (single account, multi-resource account and a
 100-contact broadcast), full-JID lookups, and session bind/release. On
-GCC/Clang builds, `-DMDG_BUILD_BENCHMARKS=ON` also build
-`bench_recipient_list`, a microbenchmark for the presence recipient-list
-helpers, `bench_directed_list`, a microbenchmark for the directed target-list
-helpers, and `bench_out`, a microbenchmark for the `mdg_out` append list
-(`--target-ms` is the only option for these three).
+`-DMDG_BUILD_BENCHMARKS=ON` also builds `bench_server`, a black-box harness
+that spawns the built `madrigald` with temporary databases and drives real
+TLS/SCRAM clients through login/bind churn, presence fan-out over subscribed
+contacts, sequential and pipelined 1:1 messaging (archived before delivery),
+offline queue drain, and per-connection memory reporting (Linux
+`/proc/<pid>/status` and `/proc/<pid>/stat`); use `--help` for its iteration,
+client, payload and window knobs. On GCC/Clang builds it additionally builds
+`bench_recipient_list` and `bench_directed_list` for the presence
+recipient-list and directed target-list helpers and `bench_out` for the
+`mdg_out` append list (`--target-ms` is the only option for these three).
 
 ## Configuration
 

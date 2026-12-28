@@ -202,6 +202,16 @@ if(MDG_BUILD_BENCHMARKS)
     target_link_libraries(bench_registry PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable)
     mdg_enable_warnings(bench_registry)
 
+    add_executable(bench_server bench/bench_server.c tests/mdg_test_client.c
+        tests/mdg_test_support.c)
+    target_include_directories(bench_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(bench_server PRIVATE madrigal_core xmppconnection
+        xmpp_auth xmpp_persistence xmpp_platform xmpp_i18n op_hashtable)
+    target_compile_definitions(bench_server PRIVATE
+        MDG_BINARY="$<TARGET_FILE:madrigald>"
+        MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
+    mdg_enable_warnings(bench_server)
+
     if(NOT MSVC)
         add_executable(bench_recipient_list bench/bench_recipient_list.c)
         get_filename_component(_mdg_ws "${XMPP_CONNECTION_DIR}/.." ABSOLUTE)
