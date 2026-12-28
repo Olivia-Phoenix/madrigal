@@ -166,9 +166,10 @@ are linked PRIVATE.
   answered `cancel`/`service-unavailable`, `headline`/`error` silently
   dropped; lookup failure -> `wait`/`internal-server-error`. Errors are
   `<message type='error'>` to the sender's full JID, echo a non-empty id, no
-  payload echo; `from` is the raw non-empty `to` for routing outcomes
-  (remote, oversize, missing account, groupchat, store failure) and the
-  sender's bare JID for validation outcomes (bad `from`, malformed `to`).
+  payload echo; `from` is the raw non-empty `to` (else the sender's bare JID)
+  for routing outcomes (remote, oversize, missing account, account-lookup
+  failure, groupchat, store failure) and the sender's bare JID for validation
+  outcomes (bad `from`, malformed `to`).
   Routing (RFC 6121 §8.5): candidates are available resources with
   non-negative priority; `most` is the highest-priority candidates including
   ties. Bare target: `normal`/`chat` -> `most`, else body-bearing messages

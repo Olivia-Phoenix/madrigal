@@ -1,7 +1,8 @@
 # Madrigal
 
 Madrigal is a cross-platform XMPP chat server. This repository currently holds
-the c2s skeleton, the roster IQ slice and local presence/subscription flows
+the c2s skeleton, the roster IQ slice, local presence/subscription flows and
+local 1:1 messaging with a durable offline archive
 (`madrigald`, library target `madrigal_core`, C prefix `mdg_`), built on
 `XmppConnection`, `xmpp-auth`,
 `xmpp-platform` (including its `xp_io` proactor), `xmpp-i18n`, `xmpp-sqlite`,
@@ -22,31 +23,43 @@ the c2s skeleton, the roster IQ slice and local presence/subscription flows
   are dispatched to the server IQ path: `jabber:iq:roster` get/set/remove is
   served by the roster module with pushes to the account's active resources,
   while non-roster payloads keep the legacy `<service-unavailable/>` error.
-  `jabber:client` `presence` is dispatched to the presence module before the
-  IQ router; `message` is dropped and debug-logged; the ping is answered by
-  `XmppConnection`.
+  `jabber:client` `presence` is dispatched to the presence module and
+  `jabber:client` `message` to the message module before the IQ router (which
+  stays IQ-only); the ping is answered by `XmppConnection`.
 - Local 1:1 presence (available/unavailable broadcasts, directed presence,
   probes, session-end unavailable) and local subscription management
   (`subscribe`/`subscribed`/`unsubscribe`/`unsubscribed`, pending inbound
   requests, roster-removal side effects) between accounts on the configured
   domain.
-- Durable roster store in `madrigal_db` (`xmpp-persistence` schema v3); roster
-  items and pending-subscription state survive server restart.
+- Local 1:1 messaging: RFC 6121 §8.5 routing for `normal`/`chat`/`groupchat`/
+  `headline`/`error` messages between active local accounts, two-account
+  archive writes with MAM-ready `<stanza-id xmlns='urn:xmpp:sid:0'/>`
+  (XEP-0359), durable pending offline storage for body-bearing `normal`/`chat`,
+  and bounded delivery on the recipient's next non-negative available presence
+  with XEP-0203 `<delay/>`.
+- Durable roster and message store in `madrigal_db` (`xmpp-persistence` schema
+  v4); roster items, pending-subscription state and message archives (including
+  pending offline rows) survive server restart.
 - `madrigald` admin CLI for bootstrap and account creation/password reset.
 
 Out of scope for now: pre-approval (the `approved` attribute and RFC 6121
-§3.4), offline presence storage, roster versioning (XEP-0237), messaging, MAM,
-MUC, S2S/federation, disco, self-registration, in-band commands,
-stream-management resumption, EXTERNAL/mTLS, virtual hosting, io_uring/IOCP
-proactor backends, worker pools, packaging and a command-line client. Live
-presence state is RAM-only; the roster store persists `subscription`/`ask` and
-pending-subscription state. See the roadmap in
+§3.4), offline presence storage, roster versioning (XEP-0237), MAM query
+(`urn:xmpp:mam:2`), message carbons/receipts, MUC, S2S/federation, disco,
+self-registration, in-band commands, stream-management resumption,
+EXTERNAL/mTLS, virtual hosting, io_uring/IOCP proactor backends, worker pools,
+packaging and a command-line client. Live presence state is RAM-only; the
+roster store persists `subscription`/`ask` and pending-subscription state, and
+the message store persists delivered and pending offline archive rows. See the
+roadmap in
 [`../Research/2026-12-26-madrigal-skeleton-design.md`](../Research/2026-12-26-madrigal-skeleton-design.md)
 §11, the roster design
-[`../Research/2026-12-26-madrigal-roster-design.md`](../Research/2026-12-26-madrigal-roster-design.md)
-and the presence design
+[`../Research/2026-12-26-madrigal-roster-design.md`](../Research/2026-12-26-madrigal-roster-design.md),
+the presence design
 [`../Research/2026-12-27-madrigal-presence-design.md`](../Research/2026-12-27-madrigal-presence-design.md)
-(plan: [`../Research/2026-12-27-madrigal-presence-plan.md`](../Research/2026-12-27-madrigal-presence-plan.md)).
+(plan: [`../Research/2026-12-27-madrigal-presence-plan.md`](../Research/2026-12-27-madrigal-presence-plan.md))
+and the messaging design
+[`../Research/2026-12-27-madrigal-messaging-design.md`](../Research/2026-12-27-madrigal-messaging-design.md)
+(plan: [`../Research/2026-12-27-madrigal-messaging-plan.md`](../Research/2026-12-27-madrigal-messaging-plan.md)).
 
 ## Build and test
 
@@ -91,7 +104,7 @@ cmake --preset win-debug; cmake --build --preset win-debug; ctest --preset win-d
 
 The whole workspace matrix is run with `../xmpp-build/scripts/run-tests.sh`
 (Linux) or `../xmpp-build/scripts/run-tests.ps1` (Windows); `madrigal` is the
-last runner item. The thirteen CTest targets are:
+last runner item. The fifteen CTest targets are:
 
 | Test | Kind |
 | --- | --- |
@@ -103,11 +116,13 @@ last runner item. The thirteen CTest targets are:
 | `mdg_registry` | unit: session reserve/commit/cancel/release/supersede and bare-JID visit |
 | `mdg_roster` | unit: roster IQ get/set/remove, pushes, validation and serialized budgets |
 | `mdg_presence` | unit: presence broadcast/directed/probe rules, subscription transitions, priority, budgets and removal side effects |
+| `mdg_message` | unit: message validation/errors, RFC 6121 §8.5 routing, archive rows/stanza-ids, offline storage and `mdg_message_offline_step` |
 | `mdg_router` | unit: IQ routing, server-addressed classification and error table |
 | `mdg_server_it` | integration: real loopback listeners, TLS, SASL, bind, shutdown |
 | `mdg_routing_it` | integration: end-to-end IQ routing between bound sessions |
 | `mdg_roster_it` | integration: roster IQ over loopback, multi-resource pushes, large roster and restart persistence |
 | `mdg_presence_it` | integration: presence and subscription flows over loopback, probes, errors, supersession and restart persistence |
+| `mdg_message_it` | integration: message exchange, priority/full-JID routing, offline store/delivery/restart, drain lifecycle, errors and archive rows on disk |
 
 Focused run example: `ctest --preset linux-debug -R '^mdg_router$'`. The
 integration tests spawn the built `madrigald` on loopback with temporary auth
@@ -146,7 +161,7 @@ log_level = info
 | `ca` | server: yes | CA bundle used for TLS (PEM). |
 | `crl` | no | Optional CRL (PEM). |
 | `auth_db` | yes | `xmpp-auth` SQLite database path (created if missing). |
-| `madrigal_db` | server: yes | `xmpp-persistence` SQLite database path for durable server state (roster store, schema v3; created if missing). Required for `run`; optional for CLI subcommands but validated if present. |
+| `madrigal_db` | server: yes | `xmpp-persistence` SQLite database path for durable server state (roster store, message archive and pending offline queue, schema v4; created if missing). Required for `run`; optional for CLI subcommands but validated if present. |
 | `log_level` | no | `error`, `warn`, `info` (default) or `debug`. |
 
 The CLI subcommands (`bootstrap`, `account add`, `account password`) parse and
@@ -160,7 +175,7 @@ configured canonical domain and at least one active admin account
 (`xa_has_active_admin`). A fresh or unbootstrapped database is refused with a
 message pointing at `madrigald bootstrap`; a domain mismatch is refused naming
 both domains. It then opens/creates `madrigal_db` through `xmpp-persistence`
-(schema v3); if that fails it reports
+(schema v4); if that fails it reports
 `madrigald: cannot open madrigal db '<path>' (status <n>)` on stderr and exits
 1. Then TLS is loaded, listeners are bound, the info line
 `domain <domain>, auth db <auth_db>, madrigal db <madrigal_db>` is logged, and
@@ -268,6 +283,56 @@ madrigald --config madrigal.conf
   an item delegates to the presence module and performs the subscription side
   effects described below. Policy enforcement (`msg.roster`,
   `limit.roster_size`, `ceiling.roster_size`) remains inert.
+- **Messaging (`jabber:client` `message`):** a client-supplied `from` must
+  parse and equal the bound full JID (`jid-malformed`/`not-authorized`); the
+  `type` is `normal`, `chat`, `groupchat`, `headline` or `error` (absent,
+  empty or unknown is treated as `normal`; the attribute is never rewritten).
+  An absent or empty `to` targets the sender's own bare JID; malformed `to`
+  answers `jid-malformed`, a non-local domain `remote-server-not-found`, and a
+  local domain-only `to` is a nonexistent account. The normalized stanza must
+  serialize within `MDG_MESSAGE_XML_MAX` (32768 bytes before server additions,
+  else `resource-constraint`). The target account must be active
+  (`xa_account_exists`; self skips the lookup): missing/disabled or domain-only
+  targets answer `normal`/`chat`/`groupchat` with `cancel`/`service-unavailable`
+  and silently drop `headline`/`error`; lookup failure answers
+  `wait`/`internal-server-error`. Errors are `<message type='error'>` to the
+  sender's full JID, echo a non-empty `id`, never echo the payload, and use the
+  raw non-empty `to` (else sender bare) as `from` for routing outcomes or the
+  sender's bare JID for validation outcomes. Routing follows RFC 6121 §8.5:
+  candidates are available resources with non-negative priority, `most` is the
+  highest-priority candidates including ties; bare `normal`/`chat` go to `most`
+  (else a body-bearing message is stored offline, a body-less one dropped),
+  bare `groupchat` errors `service-unavailable`, bare `headline` fans out to
+  every candidate (else dropped), bare `error` is dropped silently; a full-JID
+  exact active session receives any type/priority/presence state, full `chat`
+  with no match falls back to the bare rules (`most`, else offline), and full
+  `normal`/`groupchat`/`headline`/`error` without a match are dropped silently.
+  No resource receives more than one copy. Body-bearing means at least one
+  direct `<body>` child (first body's text becomes the archive `body`, `NULL`
+  when empty; all children and languages are preserved). Delivered or
+  offline-stored body-bearing `normal`/`chat` messages are archived before
+  emission in one write transaction: a sender row (skipped for a self-message)
+  and a recipient row (one row for self), `kind = chat`, `with_jid` the other
+  party's bare JID, sender row `offline = false`, recipient row `offline = true`
+  iff stored offline, timestamps from `xp_wall_ms()`. Each archive blob is the
+  normalized stanza with client `stanza-id`s (`urn:xmpp:sid:0`) stripped and
+  the owner's `<stanza-id id='<uid>' by='<owner bare>'/>` appended last; the
+  wire copy carries the recipient's stanza-id and is byte-identical to the
+  recipient's stored blob. Store/uid/commit failure rolls back and answers
+  `wait`/`internal-server-error` with nothing emitted. Offline notifications
+  emit nothing at store time. When a bound session becomes available with
+  priority >= 0, its connection drains pending rows in archive order while
+  `xm_out_pending + out_len < 16 KiB`, in batches of at most 16 items / 24 KiB
+  of stored stanza bytes, re-checking live availability and non-negative
+  priority before each batch (unavailable or negative priority stops and
+  leaves unclaimed rows pending for the next available resource; each claimed
+  batch is cleared in the claim transaction before emission, at-most-once).
+  Each delivered copy is the stored blob plus `<delay xmlns='urn:xmpp:delay'
+  from='<domain>' stamp='YYYY-MM-DDTHH:MM:SSZ'/>` appended last (UTC whole
+  seconds, stored milliseconds / 1000); the stored stanza-id and `from`/`to`
+  stay intact; corrupt blobs are logged and skipped. Body-less `normal`/`chat`
+  and `headline`/`error`/`groupchat` deliveries are never archived and carry no
+  stanza-id.
 - **Presence (`jabber:client`):** presence from a bound active session may be
   available (no `type`), `unavailable`, `subscribe`, `subscribed`,
   `unsubscribe`, `unsubscribed` or `probe`; `type='error'` is dropped silently
@@ -424,7 +489,10 @@ madrigald --config madrigal.conf
   `MDG_PRESENCE_XML_MAX` (32768 bytes) after `from`/`to` normalization;
   rewriting those JIDs adds at most about 6 KiB, leaving headroom in the
   staging buffer, and generated roster pushes are bounded by the roster item
-  budget. Each connection encodes into a 64 KiB
+  budget. Message stanzas are bounded by `MDG_MESSAGE_XML_MAX` (32768 bytes)
+  before the fixed server stanza-id/delay additions; offline drain batches are
+  sized so a sub-16 KiB connection buffer plus one batch fits the staging
+  buffer. Each connection encodes into a 64 KiB
   staging buffer (`MDG_SRV_XM_OUT_CAP`); a stanza that still does not fit is
   dropped with an error log by `mdg_conn_deliver` instead of closing the
   recipient.
@@ -434,8 +502,11 @@ madrigald --config madrigal.conf
   `MDG_ROSTER_GROUP_MAX` 1024 bytes, `MDG_ROSTER_GROUPS_MAX` 64,
   `MDG_ROSTER_ITEM_XML_MAX` 8192 bytes, `MDG_ROSTER_QUERY_XML_MAX` 32768
   bytes; presence `MDG_PRESENCE_XML_MAX` 32768 bytes and
-  `MDG_PRESENCE_DIRECTED_MAX` 1024 directed targets per resource; staging
-  buffer `MDG_SRV_XM_OUT_CAP` 64 KiB.
+  `MDG_PRESENCE_DIRECTED_MAX` 1024 directed targets per resource; message
+  `MDG_MESSAGE_XML_MAX` 32768 bytes; offline drain low water
+  `MDG_SRV_OFFLINE_LOW_WATER` 16 KiB (16384 bytes), batch
+  `MDG_SRV_OFFLINE_BATCH_ITEMS` 16 items and `MDG_SRV_OFFLINE_BATCH_BYTES`
+  24576 bytes (24 KiB); staging buffer `MDG_SRV_XM_OUT_CAP` 64 KiB.
 
 The skeleton design document
 [`../Research/2026-12-26-madrigal-skeleton-design.md`](../Research/2026-12-26-madrigal-skeleton-design.md)
@@ -444,8 +515,12 @@ slice is specified in
 [`../Research/2026-12-26-madrigal-roster-design.md`](../Research/2026-12-26-madrigal-roster-design.md);
 the presence and subscription slice is specified in
 [`../Research/2026-12-27-madrigal-presence-design.md`](../Research/2026-12-27-madrigal-presence-design.md)
-(plan: [`../Research/2026-12-27-madrigal-presence-plan.md`](../Research/2026-12-27-madrigal-presence-plan.md)).
-The roster IQ slice, durable roster store (schema v3) and local presence and
-subscription flows are implemented; later slices cover messaging/MAM, MUC,
-S2S, disco, virtual hosting, worker pool, io_uring/IOCP proactor backends,
-packaging, policy enforcement, pre-approval, offline presence and more.
+(plan: [`../Research/2026-12-27-madrigal-presence-plan.md`](../Research/2026-12-27-madrigal-presence-plan.md)),
+and the 1:1 messaging and offline archive slice is specified in
+[`../Research/2026-12-27-madrigal-messaging-design.md`](../Research/2026-12-27-madrigal-messaging-design.md)
+(plan: [`../Research/2026-12-27-madrigal-messaging-plan.md`](../Research/2026-12-27-madrigal-messaging-plan.md)).
+The roster IQ slice, durable roster and message store (schema v4), local
+presence and subscription flows and local 1:1 messaging with offline archive
+are implemented; later slices cover MAM (`urn:xmpp:mam:2`), MUC, S2S, disco,
+virtual hosting, worker pool, io_uring/IOCP proactor backends, packaging,
+policy enforcement, pre-approval, offline presence and more.
