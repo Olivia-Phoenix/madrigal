@@ -136,6 +136,7 @@ static void test_requested_resource_prepared(void)
         CHECK_STR(s->resource, "My Res");
         CHECK_STR(s->full, "alice@example.test/My Res");
     }
+    mdg_registry_release(r, s);
     mdg_session_free(s);
 
     s = NULL;
@@ -147,7 +148,8 @@ static void test_requested_resource_prepared(void)
         CHECK_STR(s->resource, "\xc3\xa9");
         CHECK_STR(s->full, "alice@example.test/\xc3\xa9");
     }
-    CHECK(mdg_registry_count(r) == 2);
+    CHECK(mdg_registry_count(r) == 1);
+    mdg_registry_release(r, s);
     mdg_session_free(s);
     mdg_registry_destroy(r);
 }
@@ -664,6 +666,97 @@ static void test_visit_bare(void)
     mdg_session_free(b1);
 }
 
+static void test_visit_bare_supersede_release(void)
+{
+    mdg_registry *r = mdg_registry_create();
+    mdg_session *a1 = NULL;
+    mdg_session *a2 = NULL;
+    mdg_session *neu = NULL;
+    mdg_session *old = NULL;
+    visit_collect c;
+    int m1, m2, m3;
+
+    CHECK(r != NULL);
+    if (!r) {
+        return;
+    }
+    CHECK(mdg_registry_bind(r, "alice", "example.test", "r1", &m1, NULL,
+                            NULL, &a1, &old) == MDG_BIND_OK);
+    CHECK(mdg_registry_bind(r, "alice", "example.test", "r2", &m2, NULL,
+                            NULL, &a2, &old) == MDG_BIND_OK);
+    mdg_session_activate(a1);
+    mdg_session_activate(a2);
+
+    /* Supersede r1: the old session must disappear from bare visits. */
+    CHECK(mdg_registry_bind(r, "alice", "example.test", "r1", &m3, NULL,
+                            NULL, &neu, &old) == MDG_BIND_OK);
+    CHECK(old == a1 && neu != NULL);
+    mdg_session_activate(neu);
+    memset(&c, 0, sizeof c);
+    CHECK(mdg_registry_visit_bare(r, "alice@example.test", visit_collect_cb,
+                                  &c) == 0);
+    CHECK(c.calls == 2);
+    CHECK(seen_contains(&c, "alice@example.test/r1"));
+    CHECK(seen_contains(&c, "alice@example.test/r2"));
+
+    /* Releasing one resource leaves the other; releasing the last empties. */
+    mdg_registry_release(r, neu);
+    memset(&c, 0, sizeof c);
+    CHECK(mdg_registry_visit_bare(r, "alice@example.test", visit_collect_cb,
+                                  &c) == 0);
+    CHECK(c.calls == 1 && seen_contains(&c, "alice@example.test/r2"));
+    mdg_registry_release(r, a2);
+    memset(&c, 0, sizeof c);
+    CHECK(mdg_registry_visit_bare(r, "alice@example.test", visit_collect_cb,
+                                  &c) == 0);
+    CHECK(c.calls == 0);
+
+    /* Releasing the superseded session is a no-op for the index too. */
+    mdg_registry_release(r, a1);
+    memset(&c, 0, sizeof c);
+    CHECK(mdg_registry_visit_bare(r, "alice@example.test", visit_collect_cb,
+                                  &c) == 0);
+    CHECK(c.calls == 0);
+
+    mdg_session_free(a1);
+    mdg_session_free(a2);
+    mdg_session_free(neu);
+    mdg_registry_destroy(r);
+}
+
+static void test_free_sessions_before_destroy(void)
+{
+    mdg_registry *r = mdg_registry_create();
+    mdg_session *s = NULL;
+    mdg_session *old = NULL;
+    int mark;
+
+    CHECK(r != NULL);
+    if (!r) {
+        return;
+    }
+    CHECK(mdg_registry_bind(r, "alice", "example.test", "r1", &mark, NULL,
+                            NULL, &s, &old) == MDG_BIND_OK);
+    CHECK(s != NULL);
+    mdg_session_activate(s);
+    /* Destroy must not dereference sessions the caller freed first. */
+    mdg_session_free(s);
+    mdg_registry_destroy(r);
+
+    /* The reverse order (destroy, then free) stays valid too. */
+    r = mdg_registry_create();
+    s = NULL;
+    CHECK(r != NULL);
+    if (!r) {
+        return;
+    }
+    CHECK(mdg_registry_bind(r, "bob", "example.test", "r1", &mark, NULL,
+                            NULL, &s, &old) == MDG_BIND_OK);
+    mdg_registry_destroy(r);
+    CHECK(s != NULL);
+    mdg_session_free(s);
+}
+
 int main(void)
 {
     test_reserve_activate();
@@ -676,6 +769,8 @@ int main(void)
     test_invalid_requests();
     test_release_and_destroy();
     test_visit_bare();
+    test_visit_bare_supersede_release();
+    test_free_sessions_before_destroy();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

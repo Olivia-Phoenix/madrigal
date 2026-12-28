@@ -26,7 +26,8 @@ are linked PRIVATE.
   serialized-size check),
   `mdg_out.[ch]` (ordered `{conn, sg_node}` output list shared by server
   handlers), `mdg_registry.[ch]` (session reserve/commit/
-  cancel/release/supersede over `op_hashtable`, `mdg_registry_visit_bare`),
+  cancel/release/supersede over `op_hashtable`, plus a bare-JID index for
+  `mdg_registry_visit_bare`),
   `mdg_roster.[ch]` (roster IQ handler, exported result/push/budget helpers,
   serialized-size budgets, removal delegation),
   `mdg_presence.[ch]` (RAM-only per-session presence state, RFC 6121 presence
@@ -43,10 +44,13 @@ are linked PRIVATE.
   `mdg_test_support.[ch]`, `certs/` fixtures for `example.test` with test-only
   keys). Test-only `mdg_test_template.[ch]` builds seeded auth / migrated
   persistence SQLite templates once per process and copies them per fixture.
+  `bench/bench_registry.c` is the black-box registry benchmark (built only with
+  `-DMDG_BUILD_BENCHMARKS=ON`, not registered with CTest).
 - **Presets/options:** `linux-debug`, `linux-release` (asserts on), `linux-asan`,
   `linux-tsan` and `win-debug`; no
   `linux-fuzz`. All presets set `MDG_WARNINGS_AS_ERRORS=ON`; `MDG_WARNINGS` and
-  `MDG_BUILD_TESTS` default ON (tests ON only at top level). Windows gets
+  `MDG_BUILD_TESTS` default ON (tests ON only at top level);
+  `MDG_BUILD_BENCHMARKS` defaults OFF. Windows gets
   `ws2_32`/`bcrypt` through `xmpp_platform`. From the repo: `cmake --preset <p>`,
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /

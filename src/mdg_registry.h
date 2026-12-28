@@ -5,7 +5,9 @@
 
 #include <stddef.h>
 
-typedef struct {
+struct mdg_bare_bucket;
+
+typedef struct mdg_session {
     void *conn; /* opaque owner */
     char localpart[MDG_LOCALPART_MAX];
     char domain[MDG_DOMAIN_MAX];
@@ -13,6 +15,10 @@ typedef struct {
     char bare[MDG_JID_MAX];
     char full[MDG_JID_MAX];
     int active; /* 0 reserved, 1 active */
+    /* Internal bare-JID index links owned by mdg_registry. */
+    struct mdg_session *bare_prev;
+    struct mdg_session *bare_next;
+    struct mdg_bare_bucket *bare_bucket;
 } mdg_session;
 
 typedef struct mdg_registry mdg_registry;
@@ -71,7 +77,10 @@ size_t mdg_registry_count(const mdg_registry *r);
  * not the currently registered entry for its full JID. */
 void mdg_registry_release(mdg_registry *r, mdg_session *session);
 
-/* Frees a session allocated by mdg_registry_bind. Safe with NULL. */
+/* Frees a session allocated by mdg_registry_bind. Release it from its
+   registry first with mdg_registry_release (or supersede it) before freeing;
+   a session freed while still registered leaves stale entries behind. Safe
+   with NULL. */
 void mdg_session_free(mdg_session *session);
 
 #endif
