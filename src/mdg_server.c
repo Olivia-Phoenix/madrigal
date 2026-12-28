@@ -13,6 +13,7 @@
 #include "mdg_auth.h"
 #include "mdg_jid.h"
 #include "mdg_log.h"
+#include "mdg_mam.h"
 #include "mdg_message.h"
 #include "mdg_presence.h"
 #include "mdg_registry.h"
@@ -104,6 +105,7 @@ struct mdg_server {
     mdg_registry *registry;
     mdg_router router;
     mdg_roster roster;
+    mdg_mam mam;
     mdg_presence presence;
     mdg_message messages;
     xm_tls *tls;
@@ -1105,12 +1107,23 @@ static void mdg_conn_event(void *user, const xm_event *ev)
         } else if (res.kind == MDG_ROUTE_SERVER) {
             mdg_out rr;
             size_t i;
+            int rc;
 
-            if (mdg_roster_handle(&srv->roster, c->session, ev->root,
-                                  &rr) != 0) {
-                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                        "roster handling failed");
+            if (mdg_mam_is_request(ev->root)) {
+                rc = mdg_mam_handle(&srv->mam, c->session, ev->root, &rr);
+                if (rc != 0) {
+                    mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                            "mam handling failed");
+                }
             } else {
+                rc = mdg_roster_handle(&srv->roster, c->session, ev->root,
+                                       &rr);
+                if (rc != 0) {
+                    mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                            "roster handling failed");
+                }
+            }
+            if (rc == 0) {
                 for (i = 0; i < rr.count; i++) {
                     mdg_conn_deliver((mdg_conn *)rr.items[i].conn,
                                      rr.items[i].stanza);
@@ -1531,6 +1544,7 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
     }
     mdg_router_init(&srv->router, srv->registry, srv->cfg.domain);
     mdg_roster_init(&srv->roster, store, srv->registry, srv->cfg.domain);
+    mdg_mam_init(&srv->mam, store);
     mdg_presence_init(&srv->presence, store, db, srv->registry, &srv->roster,
                       srv->cfg.domain);
     mdg_roster_set_presence(&srv->roster, &srv->presence);

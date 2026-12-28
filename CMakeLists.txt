@@ -74,6 +74,7 @@ add_library(madrigal_core STATIC
     src/mdg_out.c
     src/mdg_registry.c
     src/mdg_roster.c
+    src/mdg_mam.c
     src/mdg_presence.c
     src/mdg_message.c
     src/mdg_router.c
@@ -145,6 +146,13 @@ if(MDG_BUILD_TESTS)
     target_link_libraries(test_mdg_router PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable)
     mdg_enable_warnings(test_mdg_router)
     add_test(NAME mdg_router COMMAND test_mdg_router)
+
+    add_executable(test_mdg_mam tests/mdg_unit_mam.c tests/mdg_test_support.c
+        tests/mdg_test_template.c)
+    target_link_libraries(test_mdg_mam PRIVATE madrigal_core xmpp_persistence
+        xmpp_auth xmppconnection xmpp_i18n op_hashtable xmpp_platform)
+    mdg_enable_warnings(test_mdg_mam)
+    add_test(NAME mdg_mam COMMAND test_mdg_mam)
 
     add_executable(test_mdg_server_it tests/mdg_it_server.c tests/mdg_test_client.c
         tests/mdg_test_support.c tests/mdg_test_template.c)
