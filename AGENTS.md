@@ -1,8 +1,9 @@
 # AGENTS.md — madrigal
 
 C11 + CMake XMPP chat server (binary `madrigald`, core static library
-`madrigal_core`, C prefix `mdg_`, GPL-2.0-or-later); local-only repo, no remote,
-all commits on `main`. Built on `XmppConnection`, `xmpp-auth`, `xmpp-platform`
+`madrigal_core`, C prefix `mdg_`, GPL-2.0-or-later); local-only repo, no remote;
+all commits reach `main` via fast-forward from a verified branch/worktree (see
+the system-level `AGENTS.md`). Built on `XmppConnection`, `xmpp-auth`, `xmpp-platform`
 (proactor), `xmpp-i18n`, `xmpp-persistence`, `op_hashtable` and transitively
 `xmpp-sqlite`/`xmpp-crypto`/Stanza libs; current slices are the c2s skeleton,
 the RFC 6121 roster store/IQ slice, local presence/subscription flows and local
