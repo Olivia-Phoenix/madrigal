@@ -701,6 +701,15 @@ static int mdg_test_read_text(const char *path, char **out)
         }
         buf[got] = '\0';
         CloseHandle(h);
+        if (got > 0 && buf[got - 1] != '\n') {
+            char *nl = strrchr(buf, '\n');
+
+            if (nl != NULL) {
+                nl[1] = '\0';
+            } else {
+                buf[0] = '\0';
+            }
+        }
         *out = buf;
         return 0;
     }
@@ -736,6 +745,15 @@ static int mdg_test_read_text(const char *path, char **out)
             return -1;
         }
         buf[got] = '\0';
+        if (got > 0 && buf[got - 1] != '\n') {
+            char *nl = strrchr(buf, '\n');
+
+            if (nl != NULL) {
+                nl[1] = '\0';
+            } else {
+                buf[0] = '\0';
+            }
+        }
         *out = buf;
         return 0;
     }

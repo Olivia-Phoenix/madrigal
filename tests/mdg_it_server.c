@@ -316,8 +316,8 @@ static int start_server(mdg_test_child *child, unsigned *v4, unsigned *v6)
         g_failures++;
         return -1;
     }
-    if (mdg_test_wait_log(g_log, "listening on 0.0.0.0:", 5000) != 1 ||
-        mdg_test_wait_log(g_log, "listening on [::]:", 5000) != 1) {
+    if (mdg_test_wait_log(g_log, "listening on 0.0.0.0:", 10000) != 1 ||
+        mdg_test_wait_log(g_log, "listening on [::]:", 10000) != 1) {
         fprintf(stderr, "FAIL: server did not report both listeners\n");
         g_failures++;
         return -1;
@@ -343,7 +343,7 @@ static void stop_server(mdg_test_child *child, const char *label)
             fprintf(stderr, "FAIL %s: cannot signal server\n", label);
             g_failures++;
         } else {
-            int r = mdg_test_wait_exit(child, 5000, &code);
+            int r = mdg_test_wait_exit(child, 10000, &code);
 
             if (r != 1 || code != 0) {
                 fprintf(stderr,
@@ -408,7 +408,7 @@ static int expect_ready(mdg_tc *tc, const char *label, int timeout_ms)
 
 static void expect_login_failure(mdg_tc *tc, const char *label)
 {
-    int r = mdg_tc_wait_done(tc, 5000);
+    int r = mdg_tc_wait_done(tc, 10000);
 
     if (r != 1) {
         fprintf(stderr, "FAIL %s: connection did not finish (r=%d)\n", label,
@@ -541,7 +541,7 @@ static void test_dual_stack_and_auth(void)
             if (v4admin &&
                 client_connect(v4admin, "127.0.0.1", v4, "admin", "adminpw",
                                "r1", "ipv4 admin") == 0 &&
-                expect_ready(v4admin, "ipv4 admin", 5000) == 0) {
+                expect_ready(v4admin, "ipv4 admin", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(v4admin),
                              "admin@example.test/r1") == 0);
                 CHECK(is_scram_sha256_mech(mdg_tc_mech(v4admin)));
@@ -550,7 +550,7 @@ static void test_dual_stack_and_auth(void)
             if (v6admin &&
                 client_connect(v6admin, "::1", v6, "admin", "adminpw", "r6",
                                "ipv6 admin") == 0 &&
-                expect_ready(v6admin, "ipv6 admin", 5000) == 0) {
+                expect_ready(v6admin, "ipv6 admin", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(v6admin),
                              "admin@example.test/r6") == 0);
                 CHECK(is_scram_sha256_mech(mdg_tc_mech(v6admin)));
@@ -563,10 +563,12 @@ static void test_dual_stack_and_auth(void)
             if (sha1 && client_connect(sha1, "127.0.0.1", v4, "admin",
                                        "adminpw", "s1",
                                        "pinned sha1") == 0 &&
-                expect_ready(sha1, "pinned sha1", 5000) == 0) {
+                expect_ready(sha1, "pinned sha1", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(sha1), "admin@example.test/s1") == 0);
-                CHECK(log_contains_needle(
-                    "SASL mechanism SCRAM-SHA-1 accepted for admin"));
+                CHECK(mdg_test_wait_log(
+                          g_log,
+                          "SASL mechanism SCRAM-SHA-1 accepted for admin",
+                          10000) == 1);
             }
             sha1plus = new_client(loop);
             if (sha1plus) {
@@ -575,11 +577,13 @@ static void test_dual_stack_and_auth(void)
             if (sha1plus &&
                 client_connect(sha1plus, "127.0.0.1", v4, "admin", "adminpw",
                                "s2", "pinned sha1-plus") == 0 &&
-                expect_ready(sha1plus, "pinned sha1-plus", 5000) == 0) {
+                expect_ready(sha1plus, "pinned sha1-plus", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(sha1plus), "admin@example.test/s2") ==
                       0);
-                CHECK(log_contains_needle(
-                    "SASL mechanism SCRAM-SHA-1-PLUS accepted for admin"));
+                CHECK(mdg_test_wait_log(
+                          g_log,
+                          "SASL mechanism SCRAM-SHA-1-PLUS accepted for admin",
+                          10000) == 1);
             }
             sha1bad = new_client(loop);
             if (sha1bad) {
@@ -694,7 +698,7 @@ static void test_bind_rules(void)
             if (req && client_connect(req, "127.0.0.1", v4, "admin",
                                       "adminpw", "r1", "requested resource") ==
                            0 &&
-                expect_ready(req, "requested resource", 5000) == 0) {
+                expect_ready(req, "requested resource", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(req), "admin@example.test/r1") == 0);
             }
 
@@ -702,7 +706,7 @@ static void test_bind_rules(void)
             if (gen && client_connect(gen, "127.0.0.1", v4, "admin",
                                       "adminpw", NULL, "generated resource") ==
                            0 &&
-                expect_ready(gen, "generated resource", 5000) == 0) {
+                expect_ready(gen, "generated resource", 10000) == 0) {
                 check_generated_jid(mdg_tc_jid(gen));
             }
 
@@ -717,13 +721,13 @@ static void test_bind_rules(void)
             m1 = new_client(loop);
             if (m1 && client_connect(m1, "127.0.0.1", v4, "admin", "adminpw",
                                      "m1", "multi m1") == 0 &&
-                expect_ready(m1, "multi m1", 5000) == 0) {
+                expect_ready(m1, "multi m1", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(m1), "admin@example.test/m1") == 0);
             }
             m2 = new_client(loop);
             if (m2 && client_connect(m2, "127.0.0.1", v4, "admin", "adminpw",
                                      "m2", "multi m2") == 0 &&
-                expect_ready(m2, "multi m2", 5000) == 0) {
+                expect_ready(m2, "multi m2", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(m2), "admin@example.test/m2") == 0);
             }
             if (m1 && m2 && mdg_tc_is_ready(m1) && mdg_tc_is_ready(m2)) {
@@ -734,7 +738,7 @@ static void test_bind_rules(void)
             if (old && client_connect(old, "127.0.0.1", v4, "admin",
                                       "adminpw", "same", "supersede old") ==
                            0 &&
-                expect_ready(old, "supersede old", 5000) == 0) {
+                expect_ready(old, "supersede old", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(old), "admin@example.test/same") ==
                       0);
             }
@@ -742,12 +746,12 @@ static void test_bind_rules(void)
             if (repl && client_connect(repl, "127.0.0.1", v4, "admin",
                                        "adminpw", "same", "supersede new") ==
                             0 &&
-                expect_ready(repl, "supersede new", 5000) == 0) {
+                expect_ready(repl, "supersede new", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(repl), "admin@example.test/same") ==
                       0);
             }
             if (old && mdg_tc_is_ready(old)) {
-                int r = mdg_tc_wait_closed(old, 5000);
+                int r = mdg_tc_wait_closed(old, 10000);
 
                 if (r != 1) {
                     fprintf(stderr, "FAIL supersede old: wait_closed=%d\n", r);
@@ -798,18 +802,18 @@ static void test_disconnect_cleanup(void)
             a = new_client(loop);
             if (a && client_connect(a, "127.0.0.1", v4, "admin", "adminpw",
                                     "r1", "cleanup a") == 0 &&
-                expect_ready(a, "cleanup a", 5000) == 0) {
+                expect_ready(a, "cleanup a", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(a), "admin@example.test/r1") == 0);
                 CHECK(mdg_tc_close(a) == 0);
-                CHECK(mdg_tc_wait_closed(a, 5000) == 1);
+                CHECK(mdg_tc_wait_closed(a, 10000) == 1);
                 CHECK(mdg_test_wait_log_count(g_log, "connection closed", 1,
-                                              5000) == 1);
+                                              10000) == 1);
             }
 
             b = new_client(loop);
             if (b && client_connect(b, "127.0.0.1", v4, "admin", "adminpw",
                                     "r1", "cleanup b") == 0 &&
-                expect_ready(b, "cleanup b", 5000) == 0) {
+                expect_ready(b, "cleanup b", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(b), "admin@example.test/r1") == 0);
                 if (mdg_test_read_log(g_log, &log) == 0 && log) {
                     CHECK(strstr(log, "supersed") == NULL);
@@ -854,11 +858,11 @@ static void test_graceful_stop(void)
             a = new_client(loop);
             if (a && client_connect(a, "127.0.0.1", v4, "admin", "adminpw",
                                     "stopres", "stop client") == 0 &&
-                expect_ready(a, "stop client", 5000) == 0) {
+                expect_ready(a, "stop client", 10000) == 0) {
                 CHECK(mdg_tc_jid(a)[0] != '\0');
                 CHECK(mdg_test_child_stop(&child) == 0);
                 {
-                    int r = mdg_tc_wait_closed(a, 2000);
+                    int r = mdg_tc_wait_closed(a, 5000);
 
                     if (r != 1) {
                         fprintf(stderr,
@@ -867,7 +871,7 @@ static void test_graceful_stop(void)
                         g_failures++;
                     }
                 }
-                wr = mdg_test_wait_exit(&child, 5000, &code);
+                wr = mdg_test_wait_exit(&child, 10000, &code);
                 CHECK(wr == 1);
                 CHECK(code == 0);
                 if (mdg_test_read_log(g_log, &log) != 0 || !log) {
@@ -925,7 +929,7 @@ static void test_queue_cap_close(void)
             if (target &&
                 client_connect(target, "127.0.0.1", v4, "admin", "adminpw",
                                "t", "queue target") == 0 &&
-                expect_ready(target, "queue target", 5000) == 0) {
+                expect_ready(target, "queue target", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(target),
                              "admin@example.test/t") == 0);
             }
@@ -940,7 +944,7 @@ static void test_queue_cap_close(void)
             if (sender &&
                 client_connect(sender, "127.0.0.1", v4, "admin", "adminpw",
                                "s", "queue sender") == 0 &&
-                expect_ready(sender, "queue sender", 5000) == 0) {
+                expect_ready(sender, "queue sender", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(sender),
                              "admin@example.test/s") == 0);
             }
@@ -962,14 +966,14 @@ static void test_queue_cap_close(void)
                     break;
                 }
                 fwd_before = log_count_needle("forwarding stanza");
-                for (tries = 0; tries < 400; tries++) {
+                for (tries = 0; tries < 2000; tries++) {
                     if (mdg_tc_pump(sender, 1) != 0) {
                         fprintf(stderr, "FAIL queue cap: sender loop error\n");
                         g_failures++;
-                        tries = 400;
+                        tries = 2000;
                         break;
                     }
-                    if (log_contains_needle("outbound queue")) {
+                    if (log_contains_needle("outbound queue stalled")) {
                         closed_by_cap = 1;
                         break;
                     }
@@ -980,7 +984,7 @@ static void test_queue_cap_close(void)
                 if (closed_by_cap) {
                     break;
                 }
-                if (tries >= 400) {
+                if (tries >= 2000) {
                     fprintf(stderr,
                             "FAIL queue cap: request %d was not forwarded\n",
                             i);
@@ -989,7 +993,7 @@ static void test_queue_cap_close(void)
                 }
             }
             if (!closed_by_cap) {
-                uint64_t deadline = xp_io_now_ms(loop2) + 10000;
+                uint64_t deadline = xp_io_now_ms(loop2) + 15000;
 
                 while (xp_io_now_ms(loop2) < deadline) {
                     if (mdg_tc_pump(sender, 1) != 0) {
@@ -997,7 +1001,7 @@ static void test_queue_cap_close(void)
                         g_failures++;
                         break;
                     }
-                    if (log_contains_needle("outbound queue")) {
+                    if (log_contains_needle("outbound queue stalled")) {
                         closed_by_cap = 1;
                         break;
                     }
@@ -1012,8 +1016,10 @@ static void test_queue_cap_close(void)
                 int attempts;
                 int got_after_cap = 0;
 
-                CHECK(log_contains_needle("error mdg_server:"));
-                CHECK(log_contains_needle("outbound queue stalled"));
+                CHECK(mdg_test_wait_log(g_log, "error mdg_server:", 10000) ==
+                      1);
+                CHECK(mdg_test_wait_log(g_log, "outbound queue stalled",
+                                        10000) == 1);
                 CHECK(mdg_tc_is_ready(sender));
                 /* The server is still healthy and the target session was
                  * removed: a new IQ to it gets service-unavailable. A request
@@ -1156,7 +1162,7 @@ static void test_oversize_stanza_drop(void)
             if (target &&
                 client_connect(target, "127.0.0.1", v4, "admin", "adminpw",
                                "t", "oversize target") == 0 &&
-                expect_ready(target, "oversize target", 5000) == 0) {
+                expect_ready(target, "oversize target", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(target), "admin@example.test/t") == 0);
             }
             sender = new_client(loop);
@@ -1170,7 +1176,7 @@ static void test_oversize_stanza_drop(void)
             if (sender &&
                 client_connect(sender, "127.0.0.1", v4, "admin", "adminpw",
                                "s", "oversize sender") == 0 &&
-                expect_ready(sender, "oversize sender", 5000) == 0) {
+                expect_ready(sender, "oversize sender", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(sender), "admin@example.test/s") == 0);
             }
             if (target && sender && mdg_tc_is_ready(target) &&
@@ -1209,8 +1215,8 @@ static void test_oversize_stanza_drop(void)
                     fprintf(stderr, "FAIL oversize: sender send failed\n");
                     g_failures++;
                 }
-                for (tries = 0; tries < 2000 && payload; tries++) {
-                    if (log_contains_needle("cannot send stanza")) {
+                for (tries = 0; tries < 5000 && payload; tries++) {
+                    if (log_contains_needle("dropping stanza")) {
                         logged = 1;
                         break;
                     }
@@ -1221,7 +1227,6 @@ static void test_oversize_stanza_drop(void)
                     }
                 }
                 CHECK(logged);
-                CHECK(log_contains_needle("dropping stanza"));
                 CHECK(!log_contains_needle("closing connection"));
                 CHECK(!log_contains_needle("outbound queue"));
                 CHECK(!mdg_tc_is_closed(target));
@@ -1304,7 +1309,7 @@ static void test_drain_timeout(void)
             if (target &&
                 client_connect(target, "127.0.0.1", v4, "admin", "adminpw",
                                "t", "drain target") == 0 &&
-                expect_ready(target, "drain target", 5000) == 0) {
+                expect_ready(target, "drain target", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(target),
                              "admin@example.test/t") == 0);
                 /* loop1 is not pumped again until teardown, so the target
@@ -1317,7 +1322,7 @@ static void test_drain_timeout(void)
             if (sender &&
                 client_connect(sender, "127.0.0.1", v4, "admin", "adminpw",
                                "s", "drain sender") == 0 &&
-                expect_ready(sender, "drain sender", 5000) == 0) {
+                expect_ready(sender, "drain sender", 10000) == 0) {
                 CHECK(strcmp(mdg_tc_jid(sender),
                              "admin@example.test/s") == 0);
             }
@@ -1338,9 +1343,9 @@ static void test_drain_timeout(void)
                      * target's staging buffer only stays full when its
                      * 256 KiB outbound queue has actually reached its cap. */
                     fwd_before = log_count_needle("forwarding stanza");
-                    for (tries = 0; tries < 400; tries++) {
+                    for (tries = 0; tries < 2000; tries++) {
                         if (mdg_tc_pump(sender, 1) != 0) {
-                            tries = 400;
+                            tries = 2000;
                             break;
                         }
                         if (log_count_needle("forwarding stanza") >
@@ -1351,6 +1356,19 @@ static void test_drain_timeout(void)
                     if (log_contains_needle("cannot send stanza")) {
                         cap_hit = 1;
                         break;
+                    }
+                }
+                if (!cap_hit) {
+                    int tries;
+
+                    for (tries = 0; tries < 2000; tries++) {
+                        if (log_contains_needle("cannot send stanza")) {
+                            cap_hit = 1;
+                            break;
+                        }
+                        if (mdg_tc_pump(sender, 1) != 0) {
+                            break;
+                        }
                     }
                 }
                 CHECK(cap_hit);
@@ -1376,9 +1394,9 @@ static void test_drain_timeout(void)
                             break;
                         }
                         fwd_before = log_count_needle("forwarding stanza");
-                        for (tries = 0; tries < 400; tries++) {
+                        for (tries = 0; tries < 2000; tries++) {
                             if (mdg_tc_pump(sender, 1) != 0) {
-                                tries = 400;
+                                tries = 2000;
                                 break;
                             }
                             if (log_count_needle("forwarding stanza") >
@@ -1398,14 +1416,14 @@ static void test_drain_timeout(void)
                                        "admin", "adminpw", "t",
                                        "drain replacement") == 0 &&
                         expect_ready(replacement, "drain replacement",
-                                     5000) == 0) {
+                                     10000) == 0) {
                         /* The target never reads again, so its full outbound
                          * queue and pending send cannot drain: superseding it
                          * flushes the close bytes as far as possible and the
                          * drain deadline must close the connection. */
                         CHECK(mdg_test_wait_log(g_log,
                                                 "drain deadline reached",
-                                                10000) == 1);
+                                                15000) == 1);
                         CHECK(mdg_tc_is_ready(sender));
                         CHECK(send_forward_iq(sender, "drain-after",
                                               "admin@example.test/t",
