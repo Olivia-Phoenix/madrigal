@@ -5,6 +5,7 @@
 #include "mdg_roster.h"
 #include "mdg_stanza.h"
 #include "mdg_test_support.h"
+#include "mdg_test_template.h"
 #include "stanza_generator.h"
 #include "stanza_parser.h"
 #include "xmpp_i18n.h"
@@ -413,33 +414,54 @@ typedef struct {
     mdg_presence presence;
 } fixture;
 
-static void create_account(fixture *f, const char *jid, int disable)
+static int seed_presence_accounts(xa_db *db, void *ctx)
 {
+    static const char *const jids[] = {
+        "alice@example.test",
+        "bob@example.test",
+        "carol@example.test",
+        "dave@example.test",
+    };
     xa_error xa_err;
     char pw[MDG_RESOURCE_MAX];
     int64_t now = (int64_t)xp_wall_ms();
+    size_t i;
+    int ok = 1;
 
-    if (xi_opaque_prepare("secret", pw, sizeof pw) != XI_OK) {
-        CHECK(0);
-        return;
+    (void)ctx;
+    if (xi_opaque_prepare("adminpw", pw, sizeof pw) != XI_OK) {
+        return -1;
     }
     xa_error_clear(&xa_err);
-    CHECK(xa_account_create(f->auth, "admin@example.test", jid, NULL, pw, now,
-                            &xa_err) == XA_OK);
-    if (disable) {
-        xa_error_clear(&xa_err);
-        CHECK(xa_account_disable(f->auth, "admin@example.test", jid, now + 1,
-                                 &xa_err) == XA_OK);
+    if (xa_bootstrap(db, "admin@example.test", pw, now, &xa_err) != XA_OK) {
+        ok = 0;
     }
     memset(pw, 0, sizeof pw);
+    if (ok && xi_opaque_prepare("secret", pw, sizeof pw) != XI_OK) {
+        ok = 0;
+    }
+    for (i = 0; ok && i < sizeof jids / sizeof jids[0]; i++) {
+        xa_error_clear(&xa_err);
+        if (xa_account_create(db, "admin@example.test", jids[i], NULL, pw,
+                              now, &xa_err) != XA_OK) {
+            ok = 0;
+        }
+    }
+    memset(pw, 0, sizeof pw);
+    if (ok) {
+        xa_error_clear(&xa_err);
+        if (xa_account_disable(db, "admin@example.test", "dave@example.test",
+                               now + 1, &xa_err) != XA_OK) {
+            ok = 0;
+        }
+    }
+    return ok ? 0 : -1;
 }
 
 static void fixture_init(fixture *f)
 {
     mdg_session *old = NULL;
-    char pw[MDG_RESOURCE_MAX];
     char err[512];
-    xa_error xa_err;
     xmp_error xerr;
 
     memset(f, 0, sizeof *f);
@@ -454,9 +476,18 @@ static void fixture_init(fixture *f)
         CHECK(0);
         return;
     }
+    if (mdg_test_template_persistence_copy("madrigal", f->db_path) != 0) {
+        CHECK(0);
+        return;
+    }
     xmp_error_clear(&xerr);
     if (xmp_sqlite_open(f->db_path, &f->store, &xerr) != XMP_OK ||
         !f->store) {
+        CHECK(0);
+        return;
+    }
+    if (mdg_test_template_auth_copy("presence-unit", f->auth_path,
+                                    seed_presence_accounts, NULL) != 0) {
         CHECK(0);
         return;
     }
@@ -466,18 +497,6 @@ static void fixture_init(fixture *f)
         CHECK(0);
         return;
     }
-    if (xi_opaque_prepare("adminpw", pw, sizeof pw) != XI_OK) {
-        CHECK(0);
-        return;
-    }
-    xa_error_clear(&xa_err);
-    CHECK(xa_bootstrap(f->auth, "admin@example.test", pw,
-                       (int64_t)xp_wall_ms(), &xa_err) == XA_OK);
-    memset(pw, 0, sizeof pw);
-    create_account(f, "alice@example.test", 0);
-    create_account(f, "bob@example.test", 0);
-    create_account(f, "carol@example.test", 0);
-    create_account(f, "dave@example.test", 1);
 
     f->reg = mdg_registry_create();
     CHECK(f->reg != NULL);

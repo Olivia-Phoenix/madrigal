@@ -3,6 +3,7 @@
 #include "mdg_registry.h"
 #include "mdg_stanza.h"
 #include "mdg_test_support.h"
+#include "mdg_test_template.h"
 #include "stanza_generator.h"
 #include "stanza_parser.h"
 #include "xmpp_persistence.h"
@@ -68,6 +69,10 @@ static void fixture_init(fixture *f)
     }
     if (mdg_test_path_join(f->db_path, sizeof f->db_path, f->dir,
                            "madrigal.sqlite") != 0) {
+        CHECK(0);
+        return;
+    }
+    if (mdg_test_template_persistence_copy("madrigal", f->db_path) != 0) {
         CHECK(0);
         return;
     }
