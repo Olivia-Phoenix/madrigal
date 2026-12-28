@@ -445,8 +445,10 @@ static int visit_append_root_cb(void *ud, mdg_session *s)
 }
 
 /* Deduplicated recipient session set for broadcasts and session end. The
-   `to` JID text is copied into list-owned chunks: callers pass pointers into
-   stack-local parsed JIDs and loop-reused buffers, so borrowing is not safe. */
+   `to` JID text is copied into a list-owned pool (inline buffer then 4 KiB
+   chunks): callers pass pointers into stack-local parsed JIDs and loop-reused
+   buffers, so borrowing is not safe. Membership lives in an open-addressed
+   pointer set, keeping dedupe O(1) expected instead of a linear scan. */
 #define RECIPIENT_CHUNK_CAP 4096u
 #define RECIPIENT_INLINE_CAP 512u
 

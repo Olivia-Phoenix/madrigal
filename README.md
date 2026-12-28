@@ -89,7 +89,8 @@ asserts on), `linux-asan` (ASan+UBSan), `linux-tsan` (TSan) and `win-debug`
 (MSVC ARM64 Debug). There is no `linux-fuzz` preset. Every preset enables
 `-Werror` / `/WX` through `MDG_WARNINGS_AS_ERRORS`; other options are
 `MDG_WARNINGS` (ON), `MDG_BUILD_TESTS` (ON at top level) and
-`MDG_BUILD_BENCHMARKS` (OFF; builds the optional `bench_registry` harness).
+`MDG_BUILD_BENCHMARKS` (OFF; builds the optional `bench_registry` harness and,
+on GCC/Clang, `bench_recipient_list`).
 
 From the repository root (WSL):
 
