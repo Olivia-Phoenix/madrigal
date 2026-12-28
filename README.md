@@ -146,11 +146,12 @@ It measures bare-JID visits (single account, multi-resource account and a
 100-contact broadcast), full-JID lookups, and session bind/release. On
 `-DMDG_BUILD_BENCHMARKS=ON` also builds `bench_server`, a black-box harness
 that spawns the built `madrigald` with temporary databases and drives real
-TLS/SCRAM clients through login/bind churn, presence fan-out over subscribed
-contacts, sequential and pipelined 1:1 messaging (archived before delivery),
-offline queue drain, and per-connection memory reporting (Linux
-`/proc/<pid>/status` and `/proc/<pid>/stat`); use `--help` for its iteration,
-client, payload and window knobs. On GCC/Clang builds it additionally builds
+TLS/SCRAM clients through login/bind churn, a concurrent login batch,
+presence fan-out over subscribed contacts, sequential, pipelined and
+multi-pair 1:1 messaging (archived before delivery), offline queue drain, and
+per-connection memory plus server CPU reporting (Linux `/proc/<pid>/status`
+and `/proc/<pid>/stat`); use `--help` for its iteration, client, batch, pair,
+payload and window knobs. On GCC/Clang builds it additionally builds
 `bench_recipient_list` and `bench_directed_list` for the presence
 recipient-list and directed target-list helpers and `bench_out` for the
 `mdg_out` append list (`--target-ms` is the only option for these three).

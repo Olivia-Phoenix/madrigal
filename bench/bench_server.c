@@ -120,8 +120,8 @@ static int run_cli(const char *jid, const char *password)
     return 0;
 }
 
-static int setup_env(unsigned clients, unsigned *port_out,
-                     mdg_test_child *child)
+static int setup_env(unsigned clients, unsigned login_batch,
+                     unsigned *port_out, mdg_test_child *child)
 {
     char cert[MDG_TEST_PATH_MAX + 32];
     char key[MDG_TEST_PATH_MAX + 32];
@@ -167,6 +167,14 @@ static int setup_env(unsigned clients, unsigned *port_out,
         char jid[128];
 
         snprintf(jid, sizeof jid, "bench%u@%s", i, BENCH_DOMAIN);
+        if (run_cli(jid, BENCH_USER_PW) != 0) {
+            return -1;
+        }
+    }
+    for (i = 1; i <= login_batch; i++) {
+        char jid[128];
+
+        snprintf(jid, sizeof jid, "batch%u@%s", i, BENCH_DOMAIN);
         if (run_cli(jid, BENCH_USER_PW) != 0) {
             return -1;
         }
@@ -714,11 +722,102 @@ static int read_server_mem(long pid, unsigned long long *vmsize,
 }
 #endif
 
+static int run_login_batch(xp_io *loop, unsigned port, unsigned count,
+                           uint64_t *samples, mdg_test_child *child)
+{
+    mdg_tc *batch[64];
+    unsigned char *ready;
+    unsigned i;
+    size_t got = 0;
+    uint64_t t0, wall;
+    double cpu0, cpu1;
+    int rc = -1;
+
+    if (count == 0) {
+        return 0;
+    }
+    if (count > 64) {
+        fprintf(stderr, "bench_server: login batch must be at most 64\n");
+        return -1;
+    }
+    memset(batch, 0, sizeof batch);
+    ready = (unsigned char *)calloc(count, 1);
+    if (!ready) {
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        batch[i] = new_client(loop, "login_batch");
+        if (!batch[i]) {
+            goto out;
+        }
+    }
+    t0 = now_ns();
+    cpu0 = read_server_cpu_ms((long)child->pid);
+    for (i = 0; i < count; i++) {
+        char user[32];
+        char err[256];
+
+        snprintf(user, sizeof user, "batch%u", i + 1);
+        if (mdg_tc_connect(batch[i], "127.0.0.1", port, BENCH_DOMAIN, user,
+                           BENCH_USER_PW, "batch", err, sizeof err) != 0) {
+            fprintf(stderr, "bench_server: batch connect %u failed: %s\n", i,
+                    err);
+            goto out;
+        }
+    }
+    {
+        uint64_t deadline = now_ns() + 15000000000ull;
+
+        while (got < count) {
+            for (i = 0; i < count; i++) {
+                if (ready[i]) {
+                    continue;
+                }
+                if (mdg_tc_is_ready(batch[i])) {
+                    ready[i] = 1;
+                    samples[i] = now_ns() - t0;
+                    got++;
+                } else if (mdg_tc_is_closed(batch[i]) ||
+                           mdg_tc_had_error(batch[i])) {
+                    fprintf(stderr,
+                            "bench_server: batch login %u closed early\n", i);
+                    goto out;
+                }
+            }
+            if (got >= count) {
+                break;
+            }
+            if (now_ns() >= deadline) {
+                fprintf(stderr, "bench_server: batch login timed out\n");
+                goto out;
+            }
+            if (mdg_tc_pump(batch[0], 0) != 0) {
+                goto out;
+            }
+        }
+    }
+    wall = now_ns() - t0;
+    cpu1 = read_server_cpu_ms((long)child->pid);
+    print_latency("login_batch", samples, count, wall,
+                  cpu1 > cpu0 ? cpu1 - cpu0 : 0.0);
+    rc = 0;
+out:
+    for (i = 0; i < count; i++) {
+        if (batch[i]) {
+            mdg_tc_destroy(batch[i]);
+        }
+    }
+    free(ready);
+    return rc;
+}
+
 static int run_benchmark(unsigned port, mdg_test_child *child,
                          unsigned nclients, unsigned login_iters,
-                         unsigned msg_iters, unsigned pipe_iters,
-                         unsigned window, unsigned presence_iters,
-                         unsigned offline_iters, unsigned payload_len)
+                         unsigned login_batch_count, unsigned msg_iters,
+                         unsigned pipe_iters, unsigned multi_iters,
+                         unsigned opt_pairs, unsigned window,
+                         unsigned presence_iters, unsigned offline_iters,
+                         unsigned payload_len)
 {
     xp_io *loop = NULL;
     mdg_tc *clients[64];
@@ -726,7 +825,9 @@ static int run_benchmark(unsigned port, mdg_test_child *child,
     char **jids = NULL;
     char *payload = NULL;
     uint64_t *samples = NULL;
-    size_t max_samples = login_iters + msg_iters + presence_iters + 16;
+    size_t max_samples = login_iters + login_batch_count + msg_iters +
+                         presence_iters + 16;
+    unsigned long long base_vm = 0, base_rss = 0;
     unsigned i;
     int rc = 1;
 
@@ -756,6 +857,55 @@ static int run_benchmark(unsigned port, mdg_test_child *child,
         }
         snprintf(jids[i], 64, "bench%u@%s", i + 1, BENCH_DOMAIN);
     }
+
+    /* Baseline before any connection so the per-connection figure is clean. */
+#if defined(__linux__)
+    (void)read_server_mem((long)child->pid, &base_vm, &base_rss);
+#endif
+
+    /* Persistent clients for the remaining scenarios. */
+    for (i = 0; i < nclients; i++) {
+        char user[32];
+        char err[256];
+
+        snprintf(user, sizeof user, "bench%u", i + 1);
+        clients[i] = new_client(loop, jids[i]);
+        if (!clients[i]) {
+            goto cleanup;
+        }
+        if (mdg_tc_connect(clients[i], "127.0.0.1", port, BENCH_DOMAIN, user,
+                           BENCH_USER_PW, BENCH_RESOURCE, err, sizeof err) !=
+            0) {
+            fprintf(stderr, "bench_server: connect %s failed: %s\n", jids[i],
+                    err);
+            goto cleanup;
+        }
+    }
+    if (pump_until_ready(loop, clients, nclients, 15000) != 0) {
+        fprintf(stderr, "bench_server: clients did not all become ready\n");
+        goto cleanup;
+    }
+#if defined(__linux__)
+    {
+        unsigned long long after_vm = 0, after_rss = 0;
+
+        if (read_server_mem((long)child->pid, &after_vm, &after_rss) == 0) {
+            printf("memory clients=%u vmsize_before=%llu "
+                   "vmsize_after=%llu vmsize_per_conn=%llu "
+                   "rss_before=%llu rss_after=%llu rss_per_conn=%llu\n",
+                   nclients, base_vm, after_vm,
+                   after_vm > base_vm ? (after_vm - base_vm) / nclients
+                                      : 0ull,
+                   base_rss, after_rss,
+                   after_rss > base_rss ? (after_rss - base_rss) / nclients
+                                        : 0ull);
+        }
+    }
+#else
+    (void)base_vm;
+    (void)base_rss;
+    printf("memory clients=%u n/a\n", nclients);
+#endif
 
     /* Login/bind churn on a dedicated account. */
     {
@@ -803,58 +953,8 @@ static int run_benchmark(unsigned port, mdg_test_child *child,
         }
     }
 
-    /* Persistent clients for the remaining scenarios. */
-    {
-        unsigned long long base_vm = 0, base_rss = 0;
-#if defined(__linux__)
-        (void)read_server_mem((long)child->pid, &base_vm, &base_rss);
-#endif
-        for (i = 0; i < nclients; i++) {
-            char user[32];
-            char err[256];
-
-            snprintf(user, sizeof user, "bench%u", i + 1);
-            clients[i] = new_client(loop, jids[i]);
-            if (!clients[i]) {
-                goto cleanup;
-            }
-            if (mdg_tc_connect(clients[i], "127.0.0.1", port, BENCH_DOMAIN,
-                               user, BENCH_USER_PW, BENCH_RESOURCE, err,
-                               sizeof err) != 0) {
-                fprintf(stderr, "bench_server: connect %s failed: %s\n",
-                        jids[i], err);
-                goto cleanup;
-            }
-        }
-        if (pump_until_ready(loop, clients, nclients, 15000) != 0) {
-            fprintf(stderr, "bench_server: clients did not all become ready\n");
-            goto cleanup;
-        }
-#if defined(__linux__)
-        {
-            unsigned long long after_vm = 0, after_rss = 0;
-
-            if (read_server_mem((long)child->pid, &after_vm, &after_rss) ==
-                0) {
-                printf("memory clients=%u vmsize_before=%llu "
-                       "vmsize_after=%llu vmsize_per_conn=%llu "
-                       "rss_before=%llu rss_after=%llu rss_per_conn=%llu\n",
-                       nclients, base_vm, after_vm,
-                       after_vm > base_vm
-                           ? (after_vm - base_vm) / nclients
-                           : 0ull,
-                       base_rss, after_rss,
-                       after_rss > base_rss
-                           ? (after_rss - base_rss) / nclients
-                           : 0ull);
-            }
-        }
-#else
-        (void)child;
-        (void)base_vm;
-        (void)base_rss;
-        printf("memory clients=%u n/a\n", nclients);
-#endif
+    if (run_login_batch(loop, port, login_batch_count, samples, child) != 0) {
+        goto cleanup;
     }
 
     /* Initial available presence on every client. */
@@ -985,6 +1085,80 @@ static int run_benchmark(unsigned port, mdg_test_child *child,
                cpu_end > cpu_start ? cpu_end - cpu_start : 0.0);
     }
 
+    /* Concurrent 1:1 archived messages across pairs of clients. */
+    if (multi_iters > 0 && nclients >= 2) {
+        unsigned pairs = opt_pairs ? opt_pairs : nclients / 2;
+        unsigned sent[32];
+        unsigned w = window ? window : 1;
+        unsigned p;
+        size_t total = 0;
+        uint64_t start, elapsed;
+        double cpu_start, cpu_end;
+
+        if (pairs > nclients / 2) {
+            pairs = nclients / 2;
+        }
+        if (pairs > 32) {
+            pairs = 32;
+        }
+        memset(sent, 0, sizeof sent);
+        total = (size_t)pairs * multi_iters;
+        start = now_ns();
+        cpu_start = read_server_cpu_ms((long)child->pid);
+        for (;;) {
+            unsigned burst[32];
+            int any = 0;
+
+            memset(burst, 0, sizeof burst);
+            for (p = 0; p < pairs; p++) {
+                unsigned j;
+
+                if (sent[p] >= multi_iters) {
+                    continue;
+                }
+                any = 1;
+                burst[p] = multi_iters - sent[p] < w ? multi_iters - sent[p]
+                                                     : w;
+                for (j = 0; j < burst[p]; j++) {
+                    char id[32];
+
+                    snprintf(id, sizeof id, "q%u_%u", p, sent[p] + j);
+                    if (send_chat(clients[p], id, jids[pairs + p],
+                                  payload) != 0) {
+                        fprintf(stderr,
+                                "bench_server: multi send pair %u failed\n", p);
+                        goto cleanup;
+                    }
+                }
+            }
+            if (!any) {
+                break;
+            }
+            for (p = 0; p < pairs; p++) {
+                char prefix[16];
+
+                if (burst[p] == 0) {
+                    continue;
+                }
+                snprintf(prefix, sizeof prefix, "q%u_", p);
+                if (wait_message_prefix(loop, clients[0], clients[pairs + p],
+                                        prefix, burst[p], 10000) != 0) {
+                    fprintf(stderr,
+                            "bench_server: multi receive pair %u failed\n", p);
+                    goto cleanup;
+                }
+                sent[p] += burst[p];
+            }
+        }
+        elapsed = now_ns() - start;
+        cpu_end = read_server_cpu_ms((long)child->pid);
+        printf("message_multi pairs=%u count=%zu window=%u total_ms=%.2f "
+               "msgs_per_s=%.1f server_cpu_ms=%.1f\n",
+               pairs, total, w, (double)elapsed / 1e6,
+               elapsed > 0 ? (double)total * 1e9 / (double)elapsed : 0.0,
+               cpu_end > cpu_start ? cpu_end - cpu_start : 0.0);
+    }
+
     /* Offline queue: store M messages, then connect target and drain. */
     {
         unsigned iter;
@@ -1031,10 +1205,15 @@ static int run_benchmark(unsigned port, mdg_test_child *child,
 
             start = now_ns();
             if (send_presence(offline_tc, NULL, "drain", NULL, "drain") !=
-                    0 ||
-                wait_message_prefix(loop, clients[0], offline_tc, "o",
+                0) {
+                fprintf(stderr,
+                        "bench_server: offline presence send failed\n");
+                goto cleanup;
+            }
+            if (wait_message_prefix(loop, clients[0], offline_tc, "o",
                                     offline_iters, 30000) != 0) {
-                fprintf(stderr, "bench_server: offline drain failed\n");
+                fprintf(stderr,
+                        "bench_server: offline drain incomplete/timed out\n");
                 goto cleanup;
             }
             elapsed = now_ns() - start;
@@ -1077,8 +1256,11 @@ int main(int argc, char **argv)
 {
     unsigned clients = 8;
     unsigned login_iters = 30;
+    unsigned login_batch = 8;
     unsigned msg_iters = 100;
     unsigned pipe_iters = 200;
+    unsigned multi_iters = 100;
+    unsigned pairs = 0;
     unsigned window = 32;
     unsigned presence_iters = 50;
     unsigned offline_iters = 100;
@@ -1093,10 +1275,16 @@ int main(int argc, char **argv)
             clients = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--login-iters") == 0 && i + 1 < argc) {
             login_iters = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--login-batch") == 0 && i + 1 < argc) {
+            login_batch = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--msg-iters") == 0 && i + 1 < argc) {
             msg_iters = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--pipe-iters") == 0 && i + 1 < argc) {
             pipe_iters = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--multi-iters") == 0 && i + 1 < argc) {
+            multi_iters = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--pairs") == 0 && i + 1 < argc) {
+            pairs = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--window") == 0 && i + 1 < argc) {
             window = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--presence-iters") == 0 && i + 1 < argc) {
@@ -1107,8 +1295,10 @@ int main(int argc, char **argv)
             payload_len = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--help") == 0) {
             printf("usage: bench_server [--clients N] [--login-iters N]\n"
-                   "                   [--msg-iters N] [--pipe-iters N]\n"
-                   "                   [--window N] [--presence-iters N]\n"
+                   "                   [--login-batch N] [--msg-iters N]\n"
+                   "                   [--pipe-iters N] [--multi-iters N]\n"
+                   "                   [--pairs N] [--window N]\n"
+                   "                   [--presence-iters N]\n"
                    "                   [--offline-iters N] [--payload N]\n");
             return 0;
         } else {
@@ -1120,12 +1310,20 @@ int main(int argc, char **argv)
         fprintf(stderr, "bench_server: clients must be between 2 and 64\n");
         return 2;
     }
+    if (login_batch > 64) {
+        fprintf(stderr, "bench_server: login batch must be at most 64\n");
+        return 2;
+    }
+    if (pairs > 32) {
+        fprintf(stderr, "bench_server: pairs must be at most 32\n");
+        return 2;
+    }
     if (xp_io_global_init() != 0) {
         fprintf(stderr, "bench_server: cannot initialize sockets\n");
         return 1;
     }
     memset(&child, 0, sizeof child);
-    if (setup_env(clients, &port, &child) != 0) {
+    if (setup_env(clients, login_batch, &port, &child) != 0) {
         stop_server(&child);
         if (g_dir[0]) {
             mdg_test_remove_dir(g_dir);
@@ -1133,11 +1331,12 @@ int main(int argc, char **argv)
         xp_io_global_cleanup();
         return 1;
     }
-    printf("madrigal server benchmark binary=%s clients=%u port=%u\n",
-           MDG_BINARY, clients, port);
-    rc = run_benchmark(port, &child, clients, login_iters, msg_iters,
-                       pipe_iters, window, presence_iters, offline_iters,
-                       payload_len);
+    printf("madrigal server benchmark binary=%s clients=%u login_batch=%u "
+           "port=%u\n",
+           MDG_BINARY, clients, login_batch, port);
+    rc = run_benchmark(port, &child, clients, login_iters, login_batch,
+                       msg_iters, pipe_iters, multi_iters, pairs, window,
+                       presence_iters, offline_iters, payload_len);
     stop_server(&child);
     if (g_dir[0]) {
         mdg_test_remove_dir(g_dir);
