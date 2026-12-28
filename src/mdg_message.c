@@ -221,38 +221,12 @@ static int append_plain_delivery(const mdg_session *sender,
     return 0;
 }
 
-static int build_stanza_blob(const sp_node *root, const char *from,
-                             const char *to, const char *uid,
-                             const char *owner_bare, char **bytes,
-                             size_t *len)
-{
-    sg_node *node = NULL;
-
-    *bytes = NULL;
-    *len = 0;
-    if (mdg_sg_copy_with(root, from, to, &node) != MDG_SG_OK || !node) {
-        mdg_sg_free(node);
-        return -1;
-    }
-    if (mdg_sg_remove_children(node, MDG_STANZA_ID_NS, "stanza-id") < 0 ||
-        mdg_sg_append_stanza_id(node, uid, owner_bare) != 0) {
-        mdg_sg_free(node);
-        return -1;
-    }
-    if (mdg_sg_serialize(node, bytes, len) != MDG_SG_OK) {
-        mdg_sg_free(node);
-        free(*bytes);
-        *bytes = NULL;
-        *len = 0;
-        return -1;
-    }
-    mdg_sg_free(node);
-    return 0;
-}
-
-static int build_wire_copy(const sp_node *root, const char *from,
-                           const char *to, const char *uid,
-                           const char *owner_bare, sg_node **out)
+/* Copies root with normalized from/to, strips client stanza-ids and appends
+ * the server stanza-id last. Shared by archive blobs and wire copies so the
+ * two can never diverge. */
+static int build_archived_node(const sp_node *root, const char *from,
+                               const char *to, const char *uid,
+                               const char *owner_bare, sg_node **out)
 {
     sg_node *node = NULL;
 
@@ -267,6 +241,29 @@ static int build_wire_copy(const sp_node *root, const char *from,
         return -1;
     }
     *out = node;
+    return 0;
+}
+
+static int build_stanza_blob(const sp_node *root, const char *from,
+                             const char *to, const char *uid,
+                             const char *owner_bare, char **bytes,
+                             size_t *len)
+{
+    sg_node *node = NULL;
+
+    *bytes = NULL;
+    *len = 0;
+    if (build_archived_node(root, from, to, uid, owner_bare, &node) != 0) {
+        return -1;
+    }
+    if (mdg_sg_serialize(node, bytes, len) != MDG_SG_OK) {
+        mdg_sg_free(node);
+        free(*bytes);
+        *bytes = NULL;
+        *len = 0;
+        return -1;
+    }
+    mdg_sg_free(node);
     return 0;
 }
 
@@ -354,8 +351,8 @@ static int deliver_archived_targets(const mdg_session *sender,
         mdg_session *target = targets->items[i];
         sg_node *copy = NULL;
 
-        if (build_wire_copy(root, sender->full, canonical_to, uid,
-                            target_bare, &copy) != 0) {
+        if (build_archived_node(root, sender->full, canonical_to, uid,
+                                target_bare, &copy) != 0) {
             mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
                     "allocation failure building delivery for %s",
                     target->full);
@@ -393,6 +390,8 @@ static int archive_and_deliver(mdg_message *m, const mdg_session *sender,
     xmp_error err;
     xmp_append_result result;
     int failed = 0;
+    int duplicate = 0;
+    const char *duplicate_archive = NULL;
 
     memset(uid_s, 0, sizeof uid_s);
     memset(uid_r, 0, sizeof uid_r);
@@ -480,16 +479,22 @@ static int archive_and_deliver(mdg_message *m, const mdg_session *sender,
     if (!failed && !is_self) {
         xmp_error_clear(&err);
         if (xmp_append(tx, sender->bare, uid_s, &sm, &result, &err) !=
-                XMP_OK ||
-            !result.stored) {
+            XMP_OK) {
+            failed = 1;
+        } else if (!result.stored) {
+            duplicate = 1;
+            duplicate_archive = sender->bare;
             failed = 1;
         }
     }
     if (!failed) {
         xmp_error_clear(&err);
         if (xmp_append(tx, target_bare, uid_r, &rm, &result, &err) !=
-                XMP_OK ||
-            !result.stored) {
+            XMP_OK) {
+            failed = 1;
+        } else if (!result.stored) {
+            duplicate = 1;
+            duplicate_archive = target_bare;
             failed = 1;
         }
     }
@@ -512,9 +517,18 @@ static int archive_and_deliver(mdg_message *m, const mdg_session *sender,
     recv_bytes = NULL;
 
     if (failed) {
-        mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
-                "archive write failed for message from %s to %s (status %d)",
-                sender->bare, target_bare, (int)err.code);
+        if (duplicate) {
+            mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                    "archive write rejected duplicate uid for %s archiving "
+                    "message from %s to %s",
+                    duplicate_archive ? duplicate_archive : target_bare,
+                    sender->bare, target_bare);
+        } else {
+            mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                    "archive write failed for message from %s to %s "
+                    "(status %d)",
+                    sender->bare, target_bare, (int)err.code);
+        }
         return emit_error(sender, root, "wait", "internal-server-error",
                           error_from(root, sender), out);
     }
