@@ -56,13 +56,45 @@ mdg_sg_status mdg_sg_presence_error(const char *id, const char *from, const char
                                     const char *err_type, const char *condition,
                                     sg_node **out);
 
+/* Build <message xmlns='jabber:client' type='error' [id] [from] [to]>
+ * <error type='err_type'><condition xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/>
+ * </error></message>, with no payload echo. id/from/to are omitted when NULL;
+ * err_type and condition are required and must be non-empty. Caller frees with
+ * mdg_sg_free. On failure *out is NULL. */
+mdg_sg_status mdg_sg_message_error(const char *id, const char *from, const char *to,
+                                   const char *err_type, const char *condition,
+                                   sg_node **out);
+
+/* Serialize node as one top-level XML element without an XML declaration.
+ * *bytes receives malloc'd NUL-terminated UTF-8 bytes and *len the byte count
+ * excluding the terminator; free *bytes with free(). On entry and on error
+ * *bytes is NULL and *len is 0. */
+mdg_sg_status mdg_sg_serialize(const sg_node *node, char **bytes, size_t *len);
+
+/* Parse one complete stanza element from bytes[0..len). Feeds a jabber:client
+ * stream header followed by the bytes and deep-copies the first SP_EV_STANZA
+ * root. Fails with MDG_SG_ERR_INVALID on parser error or when no stanza was
+ * produced; *out is NULL on entry and error. Caller frees with mdg_sp_free. */
+mdg_sg_status mdg_sp_parse_stanza(const void *bytes, size_t len, sp_node **out);
+
+/* Remove direct children whose namespace (NULL treated as "") and local name
+ * match ns/local exactly. Returns the number removed, or -1 for NULL
+ * node/ns/local. */
+int mdg_sg_remove_children(sg_node *node, const char *ns, const char *local);
+
+/* Append a child element as the last child of msg; both attributes are
+ * required. Returns 0 on success or -1 on NULL arguments or allocation
+ * failure. */
+int mdg_sg_append_stanza_id(sg_node *msg, const char *id, const char *by);
+int mdg_sg_append_delay(sg_node *msg, const char *from, const char *stamp);
+
 /* Returns 1 when node serializes within limit bytes, 0 when it exceeds limit,
  * and -1 on a NULL node, allocation or generator failure. */
 int mdg_sg_measure(const sg_node *node, size_t limit);
 
 /* Recursively frees a tree returned by mdg_sg_from_sp, mdg_sg_copy_with,
- * mdg_sg_presence_new, mdg_sg_presence_error or mdg_sg_iq_error. Safe with
- * NULL. */
+ * mdg_sg_presence_new, mdg_sg_presence_error, mdg_sg_message_error or
+ * mdg_sg_iq_error. Safe with NULL. */
 void mdg_sg_free(sg_node *node);
 
 /* Build <iq xmlns='jabber:client' type='error' id=... from=... to=...> with

@@ -1145,6 +1145,298 @@ static void test_out_list(void)
     }
 }
 
+/* ---- message, serialization, blob, child helpers ---------------------- */
+
+static void test_message_error(void)
+{
+    static const char *const expected =
+        "<message xmlns=\"jabber:client\" type=\"error\" id=\"m1\""
+        " from=\"alice@example.test/r1\" to=\"bob@example.test\">"
+        "<error type=\"cancel\">"
+        "<service-unavailable"
+        " xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/>"
+        "</error></message>";
+    sg_node *tree = NULL;
+    char *bytes = NULL;
+    size_t len = 0;
+
+    CHECK(mdg_sg_message_error("m1", "alice@example.test/r1",
+                               "bob@example.test", "cancel",
+                               "service-unavailable", &tree) == MDG_SG_OK);
+    if (tree) {
+        const sg_node *err;
+        const sg_node *cond;
+
+        CHECK_STR(tree->ns, "jabber:client");
+        CHECK_STR(tree->local, "message");
+        CHECK(tree->attr_count == 4);
+        CHECK_STR(attr_value(tree, "", "type"), "error");
+        CHECK_STR(attr_value(tree, "", "id"), "m1");
+        CHECK_STR(attr_value(tree, "", "from"), "alice@example.test/r1");
+        CHECK_STR(attr_value(tree, "", "to"), "bob@example.test");
+        CHECK(tree->child_count == 1);
+        err = tree->child_count == 1 ? &tree->children[0] : NULL;
+        CHECK(err != NULL);
+        if (err) {
+            CHECK_STR(err->ns, "jabber:client");
+            CHECK_STR(err->local, "error");
+            CHECK(err->attr_count == 1);
+            CHECK_STR(attr_value(err, "", "type"), "cancel");
+            CHECK(err->child_count == 1);
+            cond = err->child_count == 1 ? &err->children[0] : NULL;
+            CHECK(cond != NULL);
+            if (cond) {
+                CHECK_STR(cond->ns, STANZAS_NS);
+                CHECK_STR(cond->local, "service-unavailable");
+                CHECK(cond->attr_count == 0);
+                CHECK(cond->child_count == 0);
+                CHECK(cond->text == NULL);
+            }
+        }
+        CHECK(mdg_sg_serialize(tree, &bytes, &len) == MDG_SG_OK);
+        CHECK(bytes != NULL);
+        if (bytes) {
+            CHECK_STR(bytes, expected);
+            CHECK(len == strlen(expected));
+            CHECK(bytes[len] == '\0');
+        }
+        free(bytes);
+        bytes = NULL;
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* NULL id/from/to are omitted, preserving the generator attribute order. */
+    CHECK(mdg_sg_message_error(NULL, NULL, NULL, "cancel",
+                               "service-unavailable", &tree) == MDG_SG_OK);
+    if (tree) {
+        CHECK(tree->attr_count == 1);
+        CHECK_STR(attr_value(tree, "", "type"), "error");
+        CHECK(attr_value(tree, "", "id") == NULL);
+        CHECK(attr_value(tree, "", "from") == NULL);
+        CHECK(attr_value(tree, "", "to") == NULL);
+        CHECK(tree->child_count == 1);
+        if (tree->child_count == 1) {
+            CHECK_STR(attr_value(&tree->children[0], "", "type"), "cancel");
+            CHECK(tree->children[0].child_count == 1);
+            if (tree->children[0].child_count == 1) {
+                CHECK_STR(tree->children[0].children[0].ns, STANZAS_NS);
+                CHECK_STR(tree->children[0].children[0].local,
+                          "service-unavailable");
+            }
+        }
+        CHECK(mdg_sg_serialize(tree, &bytes, &len) == MDG_SG_OK);
+        if (bytes) {
+            CHECK_STR(bytes,
+                      "<message xmlns=\"jabber:client\" type=\"error\">"
+                      "<error type=\"cancel\">"
+                      "<service-unavailable"
+                      " xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/>"
+                      "</error></message>");
+        }
+        free(bytes);
+        bytes = NULL;
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* Invalid arguments. */
+    tree = NULL;
+    CHECK(mdg_sg_message_error("m", "f", "t", NULL, "bad-request", &tree) ==
+          MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    CHECK(mdg_sg_message_error("m", "f", "t", "", "bad-request", &tree) ==
+          MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    CHECK(mdg_sg_message_error("m", "f", "t", "modify", NULL, &tree) ==
+          MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    CHECK(mdg_sg_message_error("m", "f", "t", "modify", "", &tree) ==
+          MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+    CHECK(mdg_sg_message_error("m", "f", "t", "modify", "bad-request",
+                               NULL) == MDG_SG_ERR_INVALID);
+}
+
+static void test_serialize_and_parse_roundtrip(void)
+{
+    sg_node *tree = NULL;
+    char *bytes = NULL;
+    size_t len = 0;
+    sp_node *p = NULL;
+
+    CHECK(mdg_sg_message_error("m1", "alice@example.test/r1",
+                               "bob@example.test", "cancel",
+                               "service-unavailable", &tree) == MDG_SG_OK);
+    if (tree) {
+        CHECK(mdg_sg_serialize(tree, NULL, &len) == MDG_SG_ERR_INVALID);
+        CHECK(len == 0);
+        CHECK(mdg_sg_serialize(tree, &bytes, NULL) == MDG_SG_ERR_INVALID);
+        CHECK(bytes == NULL);
+
+        CHECK(mdg_sg_serialize(tree, &bytes, &len) == MDG_SG_OK);
+        CHECK(bytes != NULL && len > 0);
+        if (bytes) {
+            const sp_node *err;
+            const sp_node *cond;
+
+            CHECK(mdg_sp_parse_stanza(bytes, len, &p) == MDG_SG_OK);
+            CHECK(p != NULL);
+            if (p) {
+                CHECK_STR(p->ns, "jabber:client");
+                CHECK_STR(p->local, "message");
+                CHECK_STR(mdg_sp_attr(p, "id"), "m1");
+                CHECK_STR(mdg_sp_attr(p, "from"), "alice@example.test/r1");
+                CHECK_STR(mdg_sp_attr(p, "to"), "bob@example.test");
+                CHECK_STR(mdg_sp_attr(p, "type"), "error");
+
+                err = mdg_sp_child(p, "jabber:client", "error");
+                CHECK(err != NULL);
+                if (err) {
+                    CHECK_STR(mdg_sp_attr(err, "type"), "cancel");
+                    cond = mdg_sp_child(err, STANZAS_NS,
+                                        "service-unavailable");
+                    CHECK(cond != NULL);
+                    if (cond) {
+                        CHECK_STR(cond->ns, STANZAS_NS);
+                        CHECK_STR(cond->local, "service-unavailable");
+                    }
+                    CHECK(mdg_sp_child(err, "jabber:client",
+                                       "service-unavailable") == NULL);
+                }
+            }
+            mdg_sp_free(p);
+            p = NULL;
+        }
+        free(bytes);
+        bytes = NULL;
+        mdg_sg_free(tree);
+        tree = NULL;
+    }
+
+    /* Invalid arguments and corrupt/empty input. */
+    CHECK(mdg_sg_serialize(NULL, &bytes, &len) == MDG_SG_ERR_INVALID);
+    CHECK(bytes == NULL && len == 0);
+    {
+        char dummy = 0;
+        char *b = &dummy;
+        size_t l = 99;
+
+        CHECK(mdg_sg_serialize(NULL, &b, &l) == MDG_SG_ERR_INVALID);
+        CHECK(b == NULL);
+        CHECK(l == 0);
+    }
+
+    p = NULL;
+    CHECK(mdg_sp_parse_stanza("not xml", 7, &p) != MDG_SG_OK);
+    CHECK(p == NULL);
+    CHECK(mdg_sp_parse_stanza("", 0, &p) != MDG_SG_OK);
+    CHECK(p == NULL);
+    CHECK(mdg_sp_parse_stanza(NULL, 0, &p) != MDG_SG_OK);
+    CHECK(p == NULL);
+    CHECK(mdg_sp_parse_stanza("not xml", 7, NULL) == MDG_SG_ERR_INVALID);
+}
+
+static void test_remove_children(void)
+{
+    static const char *const xml =
+        "<message xmlns='jabber:client' from='a@b/r' to='c@d' type='chat'"
+        " id='x'>"
+        "<body>hi</body>"
+        "<stanza-id xmlns='urn:xmpp:sid:0' id='s1' by='a@b'/>"
+        "<stanza-id xmlns='urn:xmpp:sid:0' id='s2' by='c@d'/>"
+        "<stanza-id xmlns='urn:other' id='o1' by='x'/>"
+        "</message>";
+    sg_node *tree = NULL;
+    char out[2048];
+    size_t len = 0;
+
+    CHECK(capture_tree(xml, NULL, &tree) == 0);
+    if (!tree) {
+        return;
+    }
+    CHECK(tree->child_count == 4);
+    CHECK(mdg_sg_remove_children(tree, "urn:xmpp:sid:0", "stanza-id") == 2);
+    CHECK(tree->child_count == 2);
+    if (tree->child_count == 2) {
+        CHECK_STR(tree->children[0].local, "body");
+        CHECK_STR(tree->children[0].text, "hi");
+        CHECK_STR(tree->children[1].ns, "urn:other");
+        CHECK_STR(tree->children[1].local, "stanza-id");
+        CHECK_STR(attr_value(&tree->children[1], "", "id"), "o1");
+    }
+    CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+    CHECK(strstr(out, "<body>hi</body>") != NULL);
+    CHECK(strstr(out, "urn:other") != NULL);
+    CHECK(strstr(out, "urn:xmpp:sid:0") == NULL);
+    CHECK(mdg_sg_remove_children(tree, "urn:xmpp:sid:0", "stanza-id") == 0);
+    CHECK(tree->child_count == 2);
+    CHECK(mdg_sg_remove_children(NULL, "urn:xmpp:sid:0", "stanza-id") == -1);
+    CHECK(mdg_sg_remove_children(tree, NULL, "stanza-id") == -1);
+    CHECK(mdg_sg_remove_children(tree, "urn:xmpp:sid:0", NULL) == -1);
+    mdg_sg_free(tree);
+}
+
+static void test_append_stanza_id_and_delay(void)
+{
+    static const char *const tail =
+        "<stanza-id xmlns=\"urn:xmpp:sid:0\" id=\"u1\""
+        " by=\"bob@example.test\"/>"
+        "<delay xmlns=\"urn:xmpp:delay\" from=\"example.test\""
+        " stamp=\"2026-01-01T00:00:00Z\"/></message>";
+    sg_node *tree = NULL;
+    char out[2048];
+    size_t len = 0;
+
+    CHECK(capture_tree("<message from='a@b/r' to='c@d' type='chat' id='m1'/>",
+                       NULL, &tree) == 0);
+    if (tree) {
+        const sg_node *sid;
+        const sg_node *delay;
+
+        CHECK(tree->child_count == 0);
+        CHECK(mdg_sg_append_stanza_id(tree, "u1", "bob@example.test") == 0);
+        CHECK(mdg_sg_append_delay(tree, "example.test",
+                                  "2026-01-01T00:00:00Z") == 0);
+        CHECK(tree->child_count == 2);
+        sid = tree->child_count >= 1 ? &tree->children[0] : NULL;
+        delay = tree->child_count >= 2 ? &tree->children[1] : NULL;
+        CHECK(sid != NULL);
+        if (sid) {
+            CHECK_STR(sid->ns, "urn:xmpp:sid:0");
+            CHECK_STR(sid->local, "stanza-id");
+            CHECK(sid->attr_count == 2);
+            CHECK_STR(attr_value(sid, "", "id"), "u1");
+            CHECK_STR(attr_value(sid, "", "by"), "bob@example.test");
+            CHECK(sid->child_count == 0);
+        }
+        CHECK(delay != NULL);
+        if (delay) {
+            CHECK_STR(delay->ns, "urn:xmpp:delay");
+            CHECK_STR(delay->local, "delay");
+            CHECK(delay->attr_count == 2);
+            CHECK_STR(attr_value(delay, "", "from"), "example.test");
+            CHECK_STR(attr_value(delay, "", "stamp"),
+                      "2026-01-01T00:00:00Z");
+            CHECK(delay->child_count == 0);
+        }
+        CHECK(generate_tree(tree, out, sizeof out, &len) == 0);
+        CHECK(len >= strlen(tail));
+        if (len >= strlen(tail)) {
+            CHECK_STR(out + len - strlen(tail), tail);
+        }
+
+        CHECK(mdg_sg_append_stanza_id(NULL, "u", "b") == -1);
+        CHECK(mdg_sg_append_stanza_id(tree, NULL, "b") == -1);
+        CHECK(mdg_sg_append_stanza_id(tree, "u", NULL) == -1);
+        CHECK(mdg_sg_append_delay(NULL, "f", "s") == -1);
+        CHECK(mdg_sg_append_delay(tree, NULL, "s") == -1);
+        CHECK(mdg_sg_append_delay(tree, "f", NULL) == -1);
+        CHECK(tree->child_count == 2);
+        mdg_sg_free(tree);
+    }
+}
+
 int main(void)
 {
     test_sp_helpers_run();
@@ -1156,6 +1448,10 @@ int main(void)
     test_presence_new();
     test_presence_error();
     test_measure();
+    test_message_error();
+    test_serialize_and_parse_roundtrip();
+    test_remove_children();
+    test_append_stanza_id_and_delay();
     test_out_list();
 
     if (g_failures != 0) {
