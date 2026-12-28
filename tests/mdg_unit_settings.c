@@ -564,6 +564,50 @@ static void test_errors(void)
     mdg_settings_free(NULL);
 }
 
+static void test_muc_domain(void)
+{
+    mdg_settings *s;
+    mdg_config cfg;
+    char err[256];
+
+    write_cfg(TMP_DIR "/muc.conf",
+              "domain = example.test\n"
+              "auth_db = /var/db/a.db\n"
+              "muc_domain = Conference.Example.Test\n");
+    s = load_ok(TMP_DIR "/muc.conf");
+    if (s) {
+        err[0] = '\0';
+        CHECK(mdg_config_resolve(s, 0, &cfg, err, sizeof err) == 0);
+        CHECK(cfg.has_muc_domain == 1);
+        CHECK_STR(cfg.muc_domain, "conference.example.test");
+        mdg_settings_free(s);
+    }
+
+    write_cfg(TMP_DIR "/muc2.conf",
+              "domain = example.test\n"
+              "auth_db = /var/db/a.db\n");
+    s = load_ok(TMP_DIR "/muc2.conf");
+    if (s) {
+        err[0] = '\0';
+        CHECK(mdg_config_resolve(s, 0, &cfg, err, sizeof err) == 0);
+        CHECK(cfg.has_muc_domain == 0);
+        mdg_settings_free(s);
+    }
+
+    expect_resolve_error("domain = example.test\n"
+                         "auth_db = /var/db/a.db\n"
+                         "muc_domain = example.test\n",
+                         0);
+    expect_resolve_error("domain = example.test\n"
+                         "auth_db = /var/db/a.db\n"
+                         "muc_domain = EXAMPLE.TEST\n",
+                         0);
+    expect_resolve_error("domain = example.test\n"
+                         "auth_db = /var/db/a.db\n"
+                         "muc_domain = bad..name\n",
+                         0);
+}
+
 int main(void)
 {
     make_tmp_dir();
@@ -576,6 +620,7 @@ int main(void)
     test_listen_forms();
     test_cli_mode();
     test_errors();
+    test_muc_domain();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

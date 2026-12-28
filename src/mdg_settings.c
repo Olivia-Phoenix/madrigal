@@ -216,7 +216,7 @@ static int mdg_key_identifier_ok(const char *key)
 static int mdg_key_known(const char *key)
 {
     static const char *const known[] = {
-        "domain", "listen", "cert", "key", "ca", "crl",
+        "domain", "muc_domain", "listen", "cert", "key", "ca", "crl",
         "auth_db", "madrigal_db", "db_sync", "log_level"
     };
     size_t i;
@@ -632,6 +632,16 @@ int mdg_config_resolve(const mdg_settings *s, int for_server, mdg_config *out,
         }
     }
 
+    v = mdg_settings_get(s, "muc_domain");
+    if (v) {
+        if (xi_domain_prepare(v, cfg.muc_domain, sizeof cfg.muc_domain) !=
+            XI_OK) {
+            mdg_set_err(err, err_cap, "invalid muc_domain '%s'", v);
+            return -1;
+        }
+        cfg.has_muc_domain = 1;
+    }
+
     v = mdg_settings_get(s, "listen");
     if (v) {
         if (mdg_parse_listen(v, cfg.listen_host, &cfg.listen_port) != 0) {
@@ -698,6 +708,10 @@ int mdg_config_resolve(const mdg_settings *s, int for_server, mdg_config *out,
 
     if (!domain) {
         mdg_set_err(err, err_cap, "missing required key 'domain'");
+        return -1;
+    }
+    if (cfg.has_muc_domain && strcmp(cfg.domain, cfg.muc_domain) == 0) {
+        mdg_set_err(err, err_cap, "muc_domain must differ from domain");
         return -1;
     }
     if (!auth_db) {

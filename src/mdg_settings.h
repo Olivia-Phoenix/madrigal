@@ -34,6 +34,8 @@ typedef enum {
 
 typedef struct {
     char domain[MDG_DOMAIN_MAX];           /* canonical U-label via xi_domain_prepare */
+    int has_muc_domain;                    /* 1 when muc_domain is configured */
+    char muc_domain[MDG_DOMAIN_MAX];       /* canonical U-label; "" when absent */
     char listen_host[MDG_LISTEN_HOST_MAX]; /* "*" default */
     unsigned listen_port;                  /* 5222 default */
     char cert[MDG_PATH_MAX];

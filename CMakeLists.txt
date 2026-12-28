@@ -75,6 +75,7 @@ add_library(madrigal_core STATIC
     src/mdg_registry.c
     src/mdg_roster.c
     src/mdg_mam.c
+    src/mdg_muc.c
     src/mdg_presence.c
     src/mdg_message.c
     src/mdg_router.c
@@ -203,6 +204,13 @@ if(MDG_BUILD_TESTS)
         MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
     mdg_enable_warnings(test_mdg_message_it)
     add_test(NAME mdg_message_it COMMAND test_mdg_message_it)
+
+    add_executable(test_mdg_muc tests/mdg_unit_muc.c tests/mdg_test_support.c
+        tests/mdg_test_template.c)
+    target_link_libraries(test_mdg_muc PRIVATE madrigal_core xmpp_persistence
+        xmpp_auth xmppconnection xmpp_i18n op_hashtable xmpp_platform)
+    mdg_enable_warnings(test_mdg_muc)
+    add_test(NAME mdg_muc COMMAND test_mdg_muc)
 
     add_executable(test_mdg_mam_it tests/mdg_it_mam.c tests/mdg_test_client.c
         tests/mdg_test_support.c tests/mdg_test_template.c)
