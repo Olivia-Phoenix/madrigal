@@ -465,10 +465,49 @@ typedef struct {
     recipient *items;
     size_t count;
     size_t cap;
+    mdg_session **set; /* open-addressed pointer set for O(1) dedupe */
+    size_t set_cap;    /* power of two, or 0 before first insert */
     char inline_data[RECIPIENT_INLINE_CAP];
     size_t inline_used;
     recipient_chunk *chunks;
 } recipient_list;
+
+static inline size_t recipient_session_hash(const mdg_session *session)
+{
+    uint64_t x = (uint64_t)(uintptr_t)session;
+    x >>= 4;
+    x *= UINT64_C(0x9e3779b97f4a7c15);
+    x ^= x >> 32;
+    return (size_t)x;
+}
+
+static int recipient_set_grow(recipient_list *list)
+{
+    size_t new_cap = list->set_cap ? list->set_cap * 2 : 32;
+    mdg_session **new_set;
+    size_t i;
+
+    if (new_cap < list->set_cap || new_cap > SIZE_MAX / sizeof *new_set) {
+        return -1;
+    }
+    new_set = (mdg_session **)calloc(new_cap, sizeof *new_set);
+    if (!new_set) {
+        return -1;
+    }
+    for (i = 0; i < list->count; i++) {
+        mdg_session *s = list->items[i].session;
+        size_t idx = recipient_session_hash(s) & (new_cap - 1);
+
+        while (new_set[idx]) {
+            idx = (idx + 1) & (new_cap - 1);
+        }
+        new_set[idx] = s;
+    }
+    free(list->set);
+    list->set = new_set;
+    list->set_cap = new_cap;
+    return 0;
+}
 
 static void recipient_list_free(recipient_list *list)
 {
@@ -480,6 +519,7 @@ static void recipient_list_free(recipient_list *list)
         free(list->chunks);
         list->chunks = next;
     }
+    free(list->set);
     free(list->items);
     memset(list, 0, sizeof *list);
 }
@@ -487,8 +527,9 @@ static void recipient_list_free(recipient_list *list)
 static int recipient_list_add(recipient_list *list, mdg_session *session,
                               const char *to)
 {
-    size_t i;
     size_t need;
+    size_t set_idx;
+    size_t set_mask;
     recipient *grown;
     recipient_chunk *chunk;
     char *copy;
@@ -496,10 +537,18 @@ static int recipient_list_add(recipient_list *list, mdg_session *session,
     if (!list || !session || !to) {
         return -1;
     }
-    for (i = 0; i < list->count; i++) {
-        if (list->items[i].session == session) {
+    if (list->set_cap == 0 || list->count + 1 > list->set_cap / 2) {
+        if (recipient_set_grow(list) != 0) {
+            return -1;
+        }
+    }
+    set_mask = list->set_cap - 1;
+    set_idx = recipient_session_hash(session) & set_mask;
+    while (list->set[set_idx]) {
+        if (list->set[set_idx] == session) {
             return 0; /* keep the first (own/contact) entry's to */
         }
+        set_idx = (set_idx + 1) & set_mask;
     }
     need = strlen(to) + 1;
     if (need > RECIPIENT_CHUNK_CAP) {
@@ -536,6 +585,7 @@ static int recipient_list_add(recipient_list *list, mdg_session *session,
         chunk->used += need;
     }
     memcpy(copy, to, need);
+    list->set[set_idx] = session;
     list->items[list->count].session = session;
     list->items[list->count].to = copy;
     list->count++;

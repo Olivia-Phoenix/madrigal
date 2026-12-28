@@ -55,7 +55,10 @@ static int build_list(mdg_session *sessions, char (*jids)[32], size_t n,
             return -1;
         }
     }
-    if (list.count != n) {
+    /* A duplicate session must be rejected without growing the list. */
+    if (list.count != n ||
+        recipient_list_add(&list, &sessions[0], jids[0]) != 0 ||
+        list.count != n) {
         recipient_list_free(&list);
         return -1;
     }
