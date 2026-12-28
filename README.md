@@ -153,8 +153,9 @@ per-connection memory plus server CPU reporting (Linux `/proc/<pid>/status`
 and `/proc/<pid>/stat`); `--workers N` runs N separate worker processes, each
 with its own client loop, for concurrent login batches and independent
 presence-fan-out broadcasters so server-side ceilings are not masked by one
-client process; use `--help` for its iteration, client, batch, pair, worker,
-payload and window knobs. On GCC/Clang builds it additionally builds
+client process; `--db-sync full|normal` selects the benchmark server's
+`madrigal_db` sync mode, and `--help` lists its iteration, client, batch, pair,
+worker, payload and window knobs. On GCC/Clang builds it additionally builds
 `bench_recipient_list` and `bench_directed_list` for the presence
 recipient-list and directed target-list helpers and `bench_out` for the
 `mdg_out` append list (`--target-ms` is the only option for these three).
@@ -178,6 +179,7 @@ ca = certs/ca.pem
 crl = certs/crl.pem
 auth_db = auth.db
 madrigal_db = madrigal.db
+db_sync = full
 log_level = info
 ```
 
@@ -191,6 +193,7 @@ log_level = info
 | `crl` | no | Optional CRL (PEM). |
 | `auth_db` | yes | `xmpp-auth` SQLite database path (created if missing). |
 | `madrigal_db` | server: yes | `xmpp-persistence` SQLite database path for durable server state (roster store, message archive and pending offline queue, schema v4; created if missing). Required for `run`; optional for CLI subcommands but validated if present. |
+| `db_sync` | no | SQLite `synchronous` mode for `madrigal_db`: `full` (default; commits fsync and survive power loss) or `normal` (WAL `synchronous=NORMAL`; faster archived-message commits, survives application crashes, but recent commits can be lost on power loss or OS crash). |
 | `log_level` | no | `error`, `warn`, `info` (default) or `debug`. |
 
 The CLI subcommands (`bootstrap`, `account add`, `account password`) parse and
@@ -204,7 +207,7 @@ configured canonical domain and at least one active admin account
 (`xa_has_active_admin`). A fresh or unbootstrapped database is refused with a
 message pointing at `madrigald bootstrap`; a domain mismatch is refused naming
 both domains. It then opens/creates `madrigal_db` through `xmpp-persistence`
-(schema v4); if that fails it reports
+(schema v4) using the configured `db_sync` mode; if that fails it reports
 `madrigald: cannot open madrigal db '<path>' (status <n>)` on stderr and exits
 1. Then TLS is loaded, listeners are bound, the info line
 `domain <domain>, auth db <auth_db>, madrigal db <madrigal_db>` is logged, and

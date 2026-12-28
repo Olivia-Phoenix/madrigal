@@ -43,6 +43,7 @@ static char g_cfg[MDG_TEST_PATH_MAX];
 static char g_auth[MDG_TEST_PATH_MAX];
 static char g_mdb[MDG_TEST_PATH_MAX];
 static char g_log[MDG_TEST_PATH_MAX];
+static const char *g_db_sync = "full";
 
 static uint64_t now_ns(void)
 {
@@ -155,8 +156,9 @@ static int setup_env(unsigned clients, unsigned login_batch, unsigned workers,
                  "ca = %s\n"
                  "auth_db = %s\n"
                  "madrigal_db = %s\n"
+                 "db_sync = %s\n"
                  "log_level = info\n",
-                 BENCH_DOMAIN, cert, key, ca, g_auth, g_mdb);
+                 BENCH_DOMAIN, cert, key, ca, g_auth, g_mdb, g_db_sync);
     if (n < 0 || (size_t)n >= sizeof text ||
         mdg_test_write_file(g_cfg, text) != 0) {
         fprintf(stderr, "bench_server: cannot write config\n");
@@ -1893,6 +1895,8 @@ int main(int argc, char **argv)
             worker_dir = argv[++i];
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             port = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--db-sync") == 0 && i + 1 < argc) {
+            g_db_sync = argv[++i];
         } else if (strcmp(argv[i], "--help") == 0) {
             printf("usage: bench_server [--clients N] [--login-iters N]\n"
                    "                   [--login-batch N] [--msg-iters N]\n"
@@ -1902,7 +1906,8 @@ int main(int argc, char **argv)
                    "                   [--offline-iters N] [--payload N]\n"
                    "                   [--workers N] [--worker-clients N]\n"
                    "                   [--worker-recipients N]\n"
-                   "                   [--mp-presence-iters N]\n");
+                   "                   [--mp-presence-iters N]\n"
+                   "                   [--db-sync full|normal]\n");
             return 0;
         } else {
             fprintf(stderr, "bench_server: unknown argument %s\n", argv[i]);
@@ -1930,6 +1935,10 @@ int main(int argc, char **argv)
         }
         xp_io_global_cleanup();
         return rc == 0 ? 0 : 1;
+    }
+    if (strcmp(g_db_sync, "full") != 0 && strcmp(g_db_sync, "normal") != 0) {
+        fprintf(stderr, "bench_server: --db-sync must be full or normal\n");
+        return 2;
     }
     if (clients < 2 || clients > 64) {
         fprintf(stderr, "bench_server: clients must be between 2 and 64\n");

@@ -27,6 +27,11 @@ void mdg_settings_free(mdg_settings *s);
 /* Raw value for key, or NULL when absent. Valid until mdg_settings_free. */
 const char *mdg_settings_get(const mdg_settings *s, const char *key);
 
+typedef enum {
+    MDG_DB_SYNC_FULL = 0,
+    MDG_DB_SYNC_NORMAL = 1
+} mdg_db_sync;
+
 typedef struct {
     char domain[MDG_DOMAIN_MAX];           /* canonical U-label via xi_domain_prepare */
     char listen_host[MDG_LISTEN_HOST_MAX]; /* "*" default */
@@ -38,6 +43,7 @@ typedef struct {
     int has_crl;
     char auth_db[MDG_PATH_MAX];
     char madrigal_db[MDG_PATH_MAX];       /* "" when absent */
+    mdg_db_sync db_sync;
     mdg_log_level log_level;
 } mdg_config;
 

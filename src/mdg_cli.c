@@ -380,10 +380,16 @@ static int mdg_run_server(const mdg_cli_opts *opts)
         goto done;
     }
     xmp_error_clear(&xerr);
-    if (xmp_sqlite_open(cfg.madrigal_db, &store, &xerr) != XMP_OK) {
-        mdg_cli_err("cannot open madrigal db '%s' (status %d)",
-                    cfg.madrigal_db, (int)xerr.code);
-        goto done;
+    {
+        xmp_sqlite_sync_mode sync =
+            cfg.db_sync == MDG_DB_SYNC_NORMAL ? XMP_SQLITE_SYNC_NORMAL
+                                              : XMP_SQLITE_SYNC_FULL;
+        if (xmp_sqlite_open_with_sync(cfg.madrigal_db, sync, &store,
+                                      &xerr) != XMP_OK) {
+            mdg_cli_err("cannot open madrigal db '%s' (status %d)",
+                        cfg.madrigal_db, (int)xerr.code);
+            goto done;
+        }
     }
     srv = mdg_server_create(&cfg, db, store, err, sizeof err);
     if (!srv) {

@@ -217,7 +217,7 @@ static int mdg_key_known(const char *key)
 {
     static const char *const known[] = {
         "domain", "listen", "cert", "key", "ca", "crl",
-        "auth_db", "madrigal_db", "log_level"
+        "auth_db", "madrigal_db", "db_sync", "log_level"
     };
     size_t i;
 
@@ -617,6 +617,7 @@ int mdg_config_resolve(const mdg_settings *s, int for_server, mdg_config *out,
     memset(&cfg, 0, sizeof cfg);
     memcpy(cfg.listen_host, "*", 2);
     cfg.listen_port = 5222u;
+    cfg.db_sync = MDG_DB_SYNC_FULL;
     cfg.log_level = MDG_LOG_INFO;
 
     domain = mdg_settings_get(s, "domain");
@@ -673,6 +674,18 @@ int mdg_config_resolve(const mdg_settings *s, int for_server, mdg_config *out,
                          sizeof cfg.madrigal_db, "madrigal_db", err,
                          err_cap) != 0) {
         return -1;
+    }
+
+    v = mdg_settings_get(s, "db_sync");
+    if (v) {
+        if (strcmp(v, "full") == 0) {
+            cfg.db_sync = MDG_DB_SYNC_FULL;
+        } else if (strcmp(v, "normal") == 0) {
+            cfg.db_sync = MDG_DB_SYNC_NORMAL;
+        } else {
+            mdg_set_err(err, err_cap, "invalid db_sync '%s'", v);
+            return -1;
+        }
     }
 
     v = mdg_settings_get(s, "log_level");

@@ -193,6 +193,7 @@ static void test_full_config(void)
         "crl = certs/crl.pem\r\n"
         "auth_db = data/auth.db\r\n"
         "madrigal_db = data/madrigal.db\r\n"
+        "db_sync = normal\r\n"
         "log_level = debug\r\n";
     mdg_settings *s;
     mdg_config cfg;
@@ -223,6 +224,7 @@ static void test_full_config(void)
     CHECK(cfg.has_crl == 1);
     CHECK_STR(cfg.auth_db, TMP_DIR "/data/auth.db");
     CHECK_STR(cfg.madrigal_db, TMP_DIR "/data/madrigal.db");
+    CHECK(cfg.db_sync == MDG_DB_SYNC_NORMAL);
     CHECK(cfg.log_level == MDG_LOG_DEBUG);
     mdg_settings_free(s);
 }
@@ -257,6 +259,7 @@ static void test_defaults_and_absolute_paths(void)
     CHECK_STR(cfg.crl, "");
     CHECK_STR(cfg.auth_db, "\\\\srv\\share\\auth.db");
     CHECK_STR(cfg.madrigal_db, "/var/lib/mdg/madrigal.db");
+    CHECK(cfg.db_sync == MDG_DB_SYNC_FULL);
     CHECK(cfg.log_level == MDG_LOG_INFO);
     mdg_settings_free(s);
 }
@@ -406,6 +409,7 @@ static void test_cli_mode(void)
         CHECK_STR(cfg.key, "");
         CHECK_STR(cfg.ca, "");
         CHECK_STR(cfg.madrigal_db, "");
+        CHECK(cfg.db_sync == MDG_DB_SYNC_FULL);
 
         err[0] = '\0';
         rc = mdg_config_resolve(s, 1, &cfg, err, sizeof err);
@@ -460,6 +464,10 @@ static void test_cli_mode(void)
                          "auth_db = /var/db/a.db\n"
                          "listen = host:\n",
                          0);
+    expect_resolve_error("domain = example.test\n"
+                         "auth_db = /var/db/a.db\n"
+                         "db_sync = off\n",
+                         0);
 }
 
 static void test_errors(void)
@@ -498,6 +506,10 @@ static void test_errors(void)
                          1);
     expect_resolve_error("domain = example.test\n"
                          "cert = /c\nkey = /k\nauth_db = /d\n",
+                         1);
+    expect_resolve_error("domain = example.test\n"
+                         "cert = /c\nkey = /k\nca = /a\nauth_db = /d\n"
+                         "db_sync = FULL\n",
                          1);
     expect_resolve_error("domain = example.test\n"
                          "cert = /c\nkey = /k\nca = /a\nauth_db = /d\n"

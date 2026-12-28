@@ -63,7 +63,8 @@ are linked PRIVATE.
   batch, presence fan-out, sequential/pipelined and multi-pair archived
   messaging, offline drain, per-connection memory and server CPU time;
   `--workers` spawns multi-process worker clients for clean server-side login
-  and per-worker presence fan-out ceilings);
+  and per-worker presence fan-out ceilings; `--db-sync full|normal` selects the
+  benchmark server `db_sync` mode);
   `bench/bench_recipient_list.c`, `bench/bench_directed_list.c` and
   `bench/bench_out.c` are GCC/Clang-only microbenchmarks of the presence
   `recipient_list` helpers, the directed target list helpers and the `mdg_out`
@@ -86,10 +87,12 @@ are linked PRIVATE.
   `madrigal_db` databases and the cert fixtures.
 - **Config (`key = value`, `--config PATH` required, no default paths):**
   required `domain` and `auth_db`; the server also requires `cert`, `key`, `ca`
-  and `madrigal_db` (persistence DB path opened via `xmp_sqlite_open`, schema
-  v4); optional `listen` (default `*:5222`; forms `PORT`, `*:PORT`, `HOST:PORT`,
-  `[IPv6]:PORT`; port 0 allowed), `crl`, `log_level`
-  (`error|warn|info|debug`, default `info`). `#`/`;` full-line comments,
+  and `madrigal_db` (persistence DB path opened via
+  `xmp_sqlite_open_with_sync`, schema v4); optional `listen` (default
+  `*:5222`; forms `PORT`, `*:PORT`, `HOST:PORT`, `[IPv6]:PORT`; port 0
+  allowed), `crl`, `db_sync` (`full` default, or `normal` WAL synchronous mode
+  for `madrigal_db`), `log_level` (`error|warn|info|debug`, default `info`).
+  `#`/`;` full-line comments,
   lowercase keys; unknown/duplicate keys and missing required values are errors;
   relative paths (`auth_db`, `madrigal_db`, cert/key/ca/crl) resolve against the
   config file's directory. CLI subcommands require only `domain` and `auth_db`
