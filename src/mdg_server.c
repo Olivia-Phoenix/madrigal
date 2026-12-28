@@ -36,6 +36,8 @@
 
 #define MDG_SRV_IN_CAP 16384u
 #define MDG_SRV_OUT_CAP (256u * 1024u)
+#define MDG_SRV_IN_INIT 4096u
+#define MDG_SRV_OUT_INIT 4096u
 #define MDG_SRV_XM_OUT_CAP (64u * 1024u)
 #define MDG_SRV_OFFLINE_LOW_WATER 16384u
 #define MDG_SRV_OFFLINE_BATCH_ITEMS 16u
@@ -54,6 +56,14 @@ typedef struct {
     void *owner; /* mdg_conn * or mdg_server * */
 } mdg_timer_node;
 
+typedef struct mdg_out_chunk {
+    struct mdg_out_chunk *next;
+    unsigned char *data;
+    size_t len;
+    size_t off; /* bytes already sent from this chunk (head only) */
+    size_t cap;
+} mdg_out_chunk;
+
 struct mdg_conn {
     mdg_server *srv;
     xp_stream *stream;
@@ -63,10 +73,9 @@ struct mdg_conn {
     size_t in_cap;
     size_t in_off;
     size_t in_len;
-    unsigned char *out_buf;
-    size_t out_cap;
-    size_t out_off;
-    size_t out_len;
+    mdg_out_chunk *out_head;
+    mdg_out_chunk *out_tail;
+    size_t out_len; /* total queued bytes across chunks */
     char *xm_out;
     size_t xm_out_cap;
     int recv_pending;
@@ -260,15 +269,120 @@ static void mdg_conn_arm_timer(mdg_conn *c)
     }
 }
 
-static void mdg_conn_out_compact(mdg_conn *c)
+static void mdg_conn_out_clear(mdg_conn *c)
 {
-    if (c->send_pending || c->out_off == 0) {
-        return;
+    mdg_out_chunk *chunk = c->out_head;
+
+    while (chunk) {
+        mdg_out_chunk *next = chunk->next;
+
+        free(chunk->data);
+        free(chunk);
+        chunk = next;
     }
-    if (c->out_len > 0) {
-        memmove(c->out_buf, c->out_buf + c->out_off, c->out_len);
+    c->out_head = NULL;
+    c->out_tail = NULL;
+    c->out_len = 0;
+}
+
+/* Grows the receive buffer up to MDG_SRV_IN_CAP. Only called when no recv is
+ * outstanding (the allocator may move the buffer). Returns 0 on success or
+ * when the existing buffer already fits. */
+static int mdg_conn_in_reserve(mdg_conn *c, size_t need)
+{
+    size_t ncap;
+    unsigned char *grown;
+
+    if (need <= c->in_cap) {
+        return 0;
     }
-    c->out_off = 0;
+    if (c->in_cap >= MDG_SRV_IN_CAP) {
+        return -1;
+    }
+    ncap = c->in_cap ? c->in_cap : MDG_SRV_IN_INIT;
+    while (ncap < need) {
+        if (ncap >= MDG_SRV_IN_CAP / 2) {
+            ncap = MDG_SRV_IN_CAP;
+            break;
+        }
+        ncap *= 2;
+    }
+    grown = (unsigned char *)realloc(c->in_buf, ncap);
+    if (!grown) {
+        return -1;
+    }
+    c->in_buf = grown;
+    c->in_cap = ncap;
+    return 0;
+}
+
+static size_t mdg_out_chunk_cap(size_t cur, size_t need)
+{
+    size_t cap = cur ? cur : MDG_SRV_OUT_INIT;
+
+    while (cap < need) {
+        if (cap >= MDG_SRV_OUT_CAP / 2) {
+            cap = MDG_SRV_OUT_CAP;
+            break;
+        }
+        cap *= 2;
+    }
+    return cap;
+}
+
+/* Appends bytes to the tail of the queued output. New chunks are allocated on
+ * demand; the chunk currently pinned by an in-flight send is never moved. */
+static int mdg_conn_out_append(mdg_conn *c, const unsigned char *buf, size_t n)
+{
+    mdg_out_chunk *chunk = c->out_tail;
+
+    if (n == 0) {
+        return 0;
+    }
+    if (chunk && chunk == c->out_head && !c->send_pending && chunk->off > 0) {
+        size_t remaining = chunk->len - chunk->off;
+
+        if (remaining > 0) {
+            memmove(chunk->data, chunk->data + chunk->off, remaining);
+        }
+        chunk->len = remaining;
+        chunk->off = 0;
+    }
+    if (!chunk || (chunk == c->out_head && c->send_pending)) {
+        size_t cap = mdg_out_chunk_cap(chunk ? chunk->cap : 0, n);
+        mdg_out_chunk *fresh = (mdg_out_chunk *)calloc(1, sizeof *fresh);
+
+        if (!fresh) {
+            return -1;
+        }
+        fresh->data = (unsigned char *)malloc(cap);
+        if (!fresh->data) {
+            free(fresh);
+            return -1;
+        }
+        fresh->cap = cap;
+        if (chunk) {
+            chunk->next = fresh;
+            c->out_tail = fresh;
+        } else {
+            c->out_head = fresh;
+            c->out_tail = fresh;
+        }
+        chunk = fresh;
+    } else if (chunk->cap - chunk->len < n) {
+        size_t cap = mdg_out_chunk_cap(chunk->cap, chunk->len + n);
+        unsigned char *grown = (unsigned char *)realloc(chunk->data, cap);
+
+        if (!grown) {
+            return -1;
+        }
+        chunk->data = grown;
+        chunk->cap = cap;
+    }
+    memcpy(chunk->data + chunk->len, buf, n);
+    chunk->len += n;
+    c->out_len += n;
+    return 0;
 }
 
 /* ---- lifecycle --------------------------------------------------------- */
@@ -279,8 +393,7 @@ static void mdg_conn_submit_close(mdg_conn *c)
         return;
     }
     mdg_conn_cancel_timer(c);
-    c->out_off = 0;
-    c->out_len = 0;
+    mdg_conn_out_clear(c);
     c->offline_drain = 0;
     c->close_submitted = 1;
     if (c->stream) {
@@ -294,19 +407,32 @@ static void mdg_conn_submit_close(mdg_conn *c)
 
 static void mdg_conn_try_send(mdg_conn *c)
 {
+    mdg_out_chunk *head;
+
     if (!c->stream || c->close_submitted || c->send_pending ||
         c->out_len == 0 || c->peer_error) {
         return;
     }
-    mdg_conn_out_compact(c);
-    if (xp_io_send(c->srv->loop, c->stream, c->out_buf + c->out_off,
-                   c->out_len, c) == XP_IO_ERR_NONE) {
+    while (c->out_head && c->out_head->off == c->out_head->len) {
+        head = c->out_head;
+        c->out_head = head->next;
+        if (!c->out_head) {
+            c->out_tail = NULL;
+        }
+        free(head->data);
+        free(head);
+    }
+    head = c->out_head;
+    if (!head) {
+        return;
+    }
+    if (xp_io_send(c->srv->loop, c->stream, head->data + head->off,
+                   head->len - head->off, c) == XP_IO_ERR_NONE) {
         c->send_pending = 1;
     } else {
         mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT, "cannot submit send");
         c->peer_error = 1;
-        c->out_off = 0;
-        c->out_len = 0;
+        mdg_conn_out_clear(c);
     }
 }
 
@@ -360,7 +486,23 @@ static void mdg_conn_try_recv(mdg_conn *c)
     }
     free_space = c->in_cap - c->in_len;
     if (free_space < 1024) {
-        return;
+        size_t need = c->in_len + 1024;
+
+        if (need > MDG_SRV_IN_CAP) {
+            need = MDG_SRV_IN_CAP;
+        }
+        if (mdg_conn_in_reserve(c, need) != 0) {
+            if (c->in_cap < MDG_SRV_IN_CAP) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "cannot allocate receive buffer");
+                c->peer_error = 1;
+            }
+            return;
+        }
+        free_space = c->in_cap - c->in_len;
+        if (free_space < 1024) {
+            return;
+        }
     }
     if (xp_io_recv(c->srv->loop, c->stream, c->in_buf + c->in_len,
                    free_space, c) == XP_IO_ERR_NONE) {
@@ -506,7 +648,7 @@ static void mdg_conn_schedule(mdg_conn *c)
     mdg_conn_drain_offline(c);
     now = xp_io_now_ms(c->srv->loop);
     if (c->drain_deadline_ms == 0) {
-        if (c->out_len < c->out_cap) {
+        if (c->out_len < MDG_SRV_OUT_CAP) {
             c->write_blocked_ms = 0;
         } else if (c->write_blocked_ms == 0 && c->send_pending) {
             c->write_blocked_ms = now != 0 ? now : 1;
@@ -515,7 +657,7 @@ static void mdg_conn_schedule(mdg_conn *c)
             now - c->write_blocked_ms >= MDG_SRV_WRITE_STALL_MS) {
             mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                     "outbound queue stalled at %u bytes; closing connection",
-                    (unsigned)c->out_cap);
+                    (unsigned)MDG_SRV_OUT_CAP);
             mdg_conn_force_close(c, "outbound queue stalled");
             return;
         }
@@ -589,7 +731,7 @@ static void mdg_conn_free(mdg_conn *c)
     }
     mdg_conn_release_session(c);
     free(c->in_buf);
-    free(c->out_buf);
+    mdg_conn_out_clear(c);
     free(c->xm_out);
     free(c);
 }
@@ -629,7 +771,7 @@ static xm_io_status mdg_conn_transport_write(void *ctx,
                                              size_t len, size_t *n)
 {
     mdg_conn *c = (mdg_conn *)ctx;
-    size_t avail;
+    size_t room;
     size_t take;
 
     *n = 0;
@@ -639,22 +781,24 @@ static xm_io_status mdg_conn_transport_write(void *ctx,
     if (c->peer_error) {
         return XM_IO_ERROR;
     }
-    mdg_conn_out_compact(c);
-    avail = c->out_cap - c->out_off - c->out_len;
-    if (avail == 0) {
-        if (c->write_blocked_ms == 0) {
-            c->write_blocked_ms = xp_io_now_ms(c->srv->loop);
-            if (c->write_blocked_ms == 0) {
-                c->write_blocked_ms = 1;
-            }
+    room = MDG_SRV_OUT_CAP - c->out_len;
+    take = len < room ? len : room;
+    if (take > 0) {
+        if (mdg_conn_out_append(c, buf, take) != 0) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "cannot allocate output buffer");
+            return XM_IO_ERROR;
         }
-        return XM_IO_AGAIN;
+        *n = take;
+        return XM_IO_OK;
     }
-    take = len < avail ? len : avail;
-    memcpy(c->out_buf + c->out_off + c->out_len, buf, take);
-    c->out_len += take;
-    *n = take;
-    return XM_IO_OK;
+    if (c->write_blocked_ms == 0) {
+        c->write_blocked_ms = xp_io_now_ms(c->srv->loop);
+        if (c->write_blocked_ms == 0) {
+            c->write_blocked_ms = 1;
+        }
+    }
+    return XM_IO_AGAIN;
 }
 
 /* ---- auth and bind callbacks ------------------------------------------ */
@@ -998,28 +1142,34 @@ static void mdg_conn_on_send(mdg_conn *c, const xp_io_completion *cpl)
 {
     c->send_pending = 0;
     if (cpl->result == XP_IO_OK) {
-        if (cpl->bytes > 0) {
-            if (cpl->bytes >= c->out_len) {
-                c->out_off = 0;
-                c->out_len = 0;
-            } else {
-                c->out_off += cpl->bytes;
-                c->out_len -= cpl->bytes;
+        if (cpl->bytes > 0 && c->out_head) {
+            mdg_out_chunk *head = c->out_head;
+            size_t avail = head->len - head->off;
+            size_t take = cpl->bytes < avail ? cpl->bytes : avail;
+
+            head->off += take;
+            c->out_len -= take;
+            if (head->off == head->len) {
+                c->out_head = head->next;
+                if (!c->out_head) {
+                    c->out_tail = NULL;
+                }
+                free(head->data);
+                free(head);
             }
         }
     } else if (cpl->result == XP_IO_ERROR) {
         mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "send failed: %s",
                 mdg_io_error_name(cpl->error));
         c->peer_error = 1;
-        c->out_off = 0;
-        c->out_len = 0;
+        mdg_conn_out_clear(c);
     } else {
         return;
     }
     if (c->close_submitted) {
         return;
     }
-    if (c->out_len < c->out_cap) {
+    if (c->out_len < MDG_SRV_OUT_CAP) {
         c->write_blocked_ms = 0;
     }
     if (c->peer_error) {
@@ -1056,16 +1206,9 @@ static mdg_conn *mdg_conn_create(mdg_server *srv, xp_stream *stream)
     }
     c->srv = srv;
     c->stream = stream;
-    c->in_cap = MDG_SRV_IN_CAP;
-    c->out_cap = MDG_SRV_OUT_CAP;
     c->xm_out_cap = MDG_SRV_XM_OUT_CAP;
-    c->in_buf = (unsigned char *)malloc(c->in_cap);
-    c->out_buf = (unsigned char *)malloc(c->out_cap);
     c->xm_out = (char *)malloc(c->xm_out_cap);
-    if (!c->in_buf || !c->out_buf || !c->xm_out) {
-        free(c->in_buf);
-        free(c->out_buf);
-        free(c->xm_out);
+    if (!c->xm_out) {
         free(c);
         return NULL;
     }
@@ -1105,8 +1248,6 @@ static mdg_conn *mdg_conn_create(mdg_server *srv, xp_stream *stream)
     sc.require_channel_binding = 0;
     sc.s2s_require_sasl = 0;
     if (xms_create(&sc, &c->xm) != XM_OK) {
-        free(c->in_buf);
-        free(c->out_buf);
         free(c->xm_out);
         free(c);
         return NULL;

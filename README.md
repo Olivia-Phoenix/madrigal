@@ -516,7 +516,11 @@ madrigald --config madrigal.conf
   buffer. Each connection encodes into a 64 KiB
   staging buffer (`MDG_SRV_XM_OUT_CAP`); a stanza that still does not fit is
   dropped with an error log by `mdg_conn_deliver` instead of closing the
-  recipient.
+  recipient. The per-connection receive buffer starts at 4 KiB
+  (`MDG_SRV_IN_INIT`) and grows on demand up to 16 KiB (`MDG_SRV_IN_CAP`); the
+  output queue starts empty and allocates chunks on demand (`MDG_SRV_OUT_INIT`
+  4 KiB minimum) up to 256 KiB (`MDG_SRV_OUT_CAP`) total, so a pending send
+  only pins its own chunk.
 - **Limits:** `MDG_LOCALPART_MAX` 1024, `MDG_DOMAIN_MAX` 1024,
   `MDG_RESOURCE_MAX` 1024 (resources limited to 1023 bytes), `MDG_PATH_MAX`
   1024, `MDG_JID_MAX` 3073; roster `MDG_ROSTER_NAME_MAX` 1024 bytes,
@@ -527,7 +531,10 @@ madrigald --config madrigal.conf
   `MDG_MESSAGE_XML_MAX` 32768 bytes; offline drain low water
   `MDG_SRV_OFFLINE_LOW_WATER` 16 KiB (16384 bytes), batch
   `MDG_SRV_OFFLINE_BATCH_ITEMS` 16 items and `MDG_SRV_OFFLINE_BATCH_BYTES`
-  24576 bytes (24 KiB); staging buffer `MDG_SRV_XM_OUT_CAP` 64 KiB.
+  24576 bytes (24 KiB); receive buffer starts at 4 KiB and grows to
+  `MDG_SRV_IN_CAP` 16 KiB, output is a chunked queue allocated on demand up
+  to `MDG_SRV_OUT_CAP` 256 KiB total; staging buffer `MDG_SRV_XM_OUT_CAP`
+  64 KiB.
 
 The skeleton design document
 [`../Research/2026-12-26-madrigal-skeleton-design.md`](../Research/2026-12-26-madrigal-skeleton-design.md)
