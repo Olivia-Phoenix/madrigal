@@ -1025,27 +1025,18 @@ int mdg_sg_append_delay(sg_node *msg, const char *from, const char *stamp)
 
 int mdg_sg_measure(const sg_node *node, size_t limit)
 {
-    char *buf;
-    sg_buffer b;
+    size_t len = 0;
     sg_status st;
 
     if (!node || limit == SIZE_MAX) {
         return -1;
     }
-    buf = malloc(limit + 1);
-    if (!buf) {
-        return -1;
-    }
-    b.data = buf;
-    b.len = 0;
-    b.cap = limit + 1;
-    st = sg_other_top(&b, node);
-    free(buf);
+    st = sg_other_top_size(node, limit, &len);
     if (st == SG_ENOSPC) {
         return 0;
     }
     if (st != SG_OK) {
         return -1;
     }
-    return b.len <= limit ? 1 : 0;
+    return len <= limit ? 1 : 0;
 }
