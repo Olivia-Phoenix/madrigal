@@ -46,6 +46,7 @@ static int g_failures = 0;
     " xmlns='jabber:client' version='1.0'>"
 
 #define STANZAS_NS "urn:ietf:params:xml:ns:xmpp-stanzas"
+#define XML_NS "http://www.w3.org/XML/1998/namespace"
 
 typedef struct {
     char dir[MDG_TEST_PATH_MAX];
@@ -314,8 +315,9 @@ static int msg_cb(void *ud, const sp_event *ev)
     return 0;
 }
 
-static int message_handle_xml(fixture *f, const mdg_session *sender,
-                              const char *xml, mdg_out *out)
+static int message_handle_xml_with(mdg_message *messages,
+                                   const mdg_session *sender,
+                                   const char *xml, mdg_out *out)
 {
     sp_parser *p;
     msg_ctx ctx;
@@ -323,7 +325,7 @@ static int message_handle_xml(fixture *f, const mdg_session *sender,
 
     memset(out, 0, sizeof *out);
     memset(&ctx, 0, sizeof ctx);
-    ctx.messages = &f->messages;
+    ctx.messages = messages;
     ctx.sender = sender;
     ctx.status = -1;
     p = sp_parser_create(msg_cb, &ctx);
@@ -344,6 +346,12 @@ static int message_handle_xml(fixture *f, const mdg_session *sender,
     }
     *out = ctx.result;
     return 0;
+}
+
+static int message_handle_xml(fixture *f, const mdg_session *sender,
+                              const char *xml, mdg_out *out)
+{
+    return message_handle_xml_with(&f->messages, sender, xml, out);
 }
 
 static int parse_sg(const sg_node *n, sp_node **out)
@@ -483,6 +491,235 @@ static int out_conn_count(const mdg_out *out, const void *conn)
         }
     }
     return n;
+}
+
+static int archive_rows(const mdg_message *m, const char *archive,
+                        xmp_archive_page *page)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_archive_query q;
+
+    memset(page, 0, sizeof *page);
+    memset(&q, 0, sizeof q);
+    q.limit = 50;
+    xmp_error_clear(&err);
+    if (!m || !m->store) {
+        return -1;
+    }
+    if (xmp_read_begin(m->store, &tx, &err) != XMP_OK || !tx) {
+        return -1;
+    }
+    if (xmp_page(tx, archive, &q, page, &err) != XMP_OK) {
+        xmp_rollback(tx);
+        memset(page, 0, sizeof *page);
+        return -1;
+    }
+    xmp_rollback(tx);
+    return (int)page->count;
+}
+
+static int parse_archived_blob(const xmp_archived_message *row,
+                               sp_node **out)
+{
+    *out = NULL;
+    if (!row || !row->stanza.data || row->stanza.len == 0) {
+        return -1;
+    }
+    return mdg_sp_parse_stanza(row->stanza.data, row->stanza.len, out) ==
+                   MDG_SG_OK
+               ? 0
+               : -1;
+}
+
+static int stanza_id_count(const sp_node *root)
+{
+    size_t i;
+    int n = 0;
+
+    if (!root) {
+        return 0;
+    }
+    for (i = 0; i < root->child_count; i++) {
+        const sp_node *c = &root->children[i];
+
+        if (c->local && strcmp(c->local, "stanza-id") == 0 && c->ns &&
+            strcmp(c->ns, "urn:xmpp:sid:0") == 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static int stanza_id_of(const sp_node *root, const char **id_out,
+                        const char **by_out)
+{
+    size_t i;
+
+    if (id_out) {
+        *id_out = NULL;
+    }
+    if (by_out) {
+        *by_out = NULL;
+    }
+    if (!root) {
+        return 0;
+    }
+    for (i = 0; i < root->child_count; i++) {
+        const sp_node *c = &root->children[i];
+
+        if (c->local && strcmp(c->local, "stanza-id") == 0 && c->ns &&
+            strcmp(c->ns, "urn:xmpp:sid:0") == 0) {
+            if (id_out) {
+                *id_out = mdg_sp_attr(c, "id");
+            }
+            if (by_out) {
+                *by_out = mdg_sp_attr(c, "by");
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int has_child_id_attr(const sp_node *root, const char *id)
+{
+    size_t i;
+
+    if (!root) {
+        return 0;
+    }
+    for (i = 0; i < root->child_count; i++) {
+        const char *v = mdg_sp_attr(&root->children[i], "id");
+
+        if (v && strcmp(v, id) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const char *attr_in_ns(const sp_node *n, const char *ns,
+                              const char *local)
+{
+    size_t i;
+
+    if (!n || (n->attr_count > 0 && !n->attrs)) {
+        return NULL;
+    }
+    for (i = 0; i < n->attr_count; i++) {
+        const sp_attr *a = &n->attrs[i];
+        const char *ans = a->ns ? a->ns : "";
+
+        if (a->local && strcmp(a->local, local) == 0 &&
+            strcmp(ans, ns ? ns : "") == 0) {
+            return a->value;
+        }
+    }
+    return NULL;
+}
+
+static char *serialize_item_bytes(const mdg_out_item *it, size_t *len_out)
+{
+    char *bytes = NULL;
+    size_t len = 0;
+
+    if (len_out) {
+        *len_out = 0;
+    }
+    if (!it || !it->stanza ||
+        mdg_sg_serialize(it->stanza, &bytes, &len) != MDG_SG_OK) {
+        free(bytes);
+        return NULL;
+    }
+    if (len_out) {
+        *len_out = len;
+    }
+    return bytes;
+}
+
+static int blob_equals_item(const xmp_archived_message *row,
+                            const mdg_out_item *it)
+{
+    size_t len = 0;
+    char *bytes = serialize_item_bytes(it, &len);
+    int eq;
+
+    if (!bytes || !row) {
+        free(bytes);
+        return 0;
+    }
+    eq = len == row->stanza.len &&
+         memcmp(bytes, row->stanza.data, len) == 0;
+    free(bytes);
+    return eq;
+}
+
+static sp_node *check_row_common(const xmp_archived_message *row,
+                                 const char *with_jid, const char *body,
+                                 const char *sid_by, char *uid_out,
+                                 size_t uid_cap)
+{
+    sp_node *t = NULL;
+    const char *id = NULL;
+    const char *by = NULL;
+
+    if (uid_out && uid_cap > 0) {
+        uid_out[0] = '\0';
+    }
+    CHECK(row != NULL);
+    if (!row) {
+        return NULL;
+    }
+    CHECK_STR(row->with_jid, with_jid);
+    if (body) {
+        CHECK_STR(row->body, body);
+    } else {
+        CHECK(row->body == NULL);
+    }
+    CHECK(row->ts > 0);
+    CHECK(parse_archived_blob(row, &t) == 0);
+    if (!t) {
+        return NULL;
+    }
+    CHECK_STR(t->ns, "jabber:client");
+    CHECK_STR(t->local, "message");
+    CHECK(mdg_sp_child(t, "urn:xmpp:delay", "delay") == NULL);
+    CHECK(stanza_id_count(t) == 1);
+    CHECK(stanza_id_of(t, &id, &by) == 1);
+    CHECK(id != NULL && id[0] != '\0');
+    CHECK_STR(by, sid_by);
+    if (id) {
+        CHECK_STR(row->uid, id);
+        if (uid_out && uid_cap > 0) {
+            snprintf(uid_out, uid_cap, "%s", id);
+        }
+    }
+    return t;
+}
+
+static long normalized_size_of_xml(const char *from, const char *to,
+                                   const char *xml)
+{
+    sp_node *parsed = NULL;
+    sg_node *norm = NULL;
+    char *bytes = NULL;
+    size_t len = 0;
+    long result = -1;
+
+    if (mdg_sp_parse_stanza(xml, strlen(xml), &parsed) != MDG_SG_OK ||
+        !parsed) {
+        mdg_sp_free(parsed);
+        return -1;
+    }
+    if (mdg_sg_copy_with(parsed, from, to, &norm) == MDG_SG_OK && norm &&
+        mdg_sg_serialize(norm, &bytes, &len) == MDG_SG_OK) {
+        result = (long)len;
+    }
+    free(bytes);
+    mdg_sg_free(norm);
+    mdg_sp_free(parsed);
+    return result;
 }
 
 static char *build_body_message(const char *to_attr, const char *id,
@@ -1012,11 +1249,756 @@ static void test_routing_full_jid(void)
     fixture_destroy(&f);
 }
 
+static void test_archive_sender_and_recipient_rows(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page alice_pg;
+    xmp_archive_page bob_pg;
+    xmp_archive_page take_pg;
+    sp_node *t = NULL;
+    char uid_r[128] = "";
+    char uid_check[128] = "";
+    char uid_s[128] = "";
+    size_t len = 0;
+    char *bytes = NULL;
+    xmp_txn *wtx = NULL;
+    xmp_error werr;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1, 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='m1'><body>hi</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        const char *id = NULL;
+        const char *by = NULL;
+        sp_node *t_out = out_tree(&out.items[0]);
+
+        CHECK(out.items[0].conn == &f.conn_bob_r1);
+        CHECK(t_out != NULL);
+        if (t_out) {
+            CHECK_STR(mdg_sp_attr(t_out, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t_out, "to"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t_out, "id"), "m1");
+            CHECK_STR(mdg_sp_attr(t_out, "type"), "chat");
+            CHECK_STR(child_text(t_out, "body"), "hi");
+            CHECK(stanza_id_count(t_out) == 1);
+            CHECK(stanza_id_of(t_out, &id, &by) == 1);
+            CHECK(id != NULL && id[0] != '\0');
+            CHECK_STR(by, "bob@example.test");
+            if (id) {
+                snprintf(uid_r, sizeof uid_r, "%s", id);
+            }
+        }
+        mdg_sp_free(t_out);
+    }
+    bytes = out.count == 1 ? serialize_item_bytes(&out.items[0], &len) : NULL;
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 1);
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 1);
+    if (alice_pg.count == 1) {
+        t = check_row_common(&alice_pg.items[0], "bob@example.test", "hi",
+                             "alice@example.test", uid_s, sizeof uid_s);
+        CHECK(uid_s[0] != '\0');
+        CHECK(strcmp(uid_s, uid_r) != 0);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t, "id"), "m1");
+            CHECK_STR(mdg_sp_attr(t, "type"), "chat");
+        }
+        mdg_sp_free(t);
+        t = NULL;
+    }
+    if (bob_pg.count == 1) {
+        t = check_row_common(&bob_pg.items[0], "alice@example.test", "hi",
+                             "bob@example.test", uid_check,
+                             sizeof uid_check);
+        CHECK_STR(uid_check, uid_r);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t, "id"), "m1");
+            CHECK_STR(mdg_sp_attr(t, "type"), "chat");
+        }
+        mdg_sp_free(t);
+        t = NULL;
+        if (out.count == 1) {
+            CHECK(blob_equals_item(&bob_pg.items[0], &out.items[0]));
+        }
+    }
+    if (bytes && bob_pg.count == 1) {
+        CHECK(len == bob_pg.items[0].stanza.len);
+        CHECK(len == bob_pg.items[0].stanza.len &&
+              memcmp(bytes, bob_pg.items[0].stanza.data, len) == 0);
+    }
+    free(bytes);
+
+    /* An online delivery is not stored as a pending offline row. */
+    xmp_error_clear(&werr);
+    memset(&take_pg, 0, sizeof take_pg);
+    CHECK(xmp_write_begin(f.store, &wtx, &werr) == XMP_OK);
+    if (wtx) {
+        CHECK(xmp_offline_take(wtx, "bob@example.test", 10, 1024, &take_pg,
+                               &werr) == XMP_OK);
+        CHECK(take_pg.count == 0);
+        CHECK(take_pg.complete == true);
+        xmp_archive_page_free(&take_pg);
+        CHECK(xmp_commit(wtx, &werr) == XMP_OK);
+    }
+    xmp_archive_page_free(&alice_pg);
+    xmp_archive_page_free(&bob_pg);
+    mdg_out_free(&out);
+    fixture_destroy(&f);
+}
+
+static void test_archive_self_message_single_row(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page pg;
+    xmp_archive_page other;
+    sp_node *t = NULL;
+    char uid[128] = "";
+    char uid_check[128] = "";
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.alice_r1, 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='alice@example.test' type='chat'"
+                             " id='s1'><body>note</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        const char *id = NULL;
+        const char *by = NULL;
+        sp_node *t_out = out_tree(&out.items[0]);
+
+        CHECK(out.items[0].conn == &f.conn_alice_r1);
+        CHECK(t_out != NULL);
+        if (t_out) {
+            CHECK_STR(mdg_sp_attr(t_out, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t_out, "to"), "alice@example.test");
+            CHECK_STR(mdg_sp_attr(t_out, "id"), "s1");
+            CHECK_STR(mdg_sp_attr(t_out, "type"), "chat");
+            CHECK_STR(child_text(t_out, "body"), "note");
+            CHECK(stanza_id_count(t_out) == 1);
+            CHECK(stanza_id_of(t_out, &id, &by) == 1);
+            CHECK(id != NULL && id[0] != '\0');
+            CHECK_STR(by, "alice@example.test");
+            if (id) {
+                snprintf(uid, sizeof uid, "%s", id);
+            }
+        }
+        mdg_sp_free(t_out);
+    }
+    CHECK(archive_rows(&f.messages, "alice@example.test", &pg) == 1);
+    if (pg.count == 1) {
+        t = check_row_common(&pg.items[0], "alice@example.test", "note",
+                             "alice@example.test", uid_check,
+                             sizeof uid_check);
+        CHECK_STR(uid_check, uid);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t, "to"), "alice@example.test");
+            CHECK_STR(mdg_sp_attr(t, "id"), "s1");
+            CHECK_STR(mdg_sp_attr(t, "type"), "chat");
+        }
+        mdg_sp_free(t);
+        t = NULL;
+        if (out.count == 1) {
+            CHECK(blob_equals_item(&pg.items[0], &out.items[0]));
+        }
+    }
+    CHECK(archive_rows(&f.messages, "bob@example.test", &other) == 0);
+    xmp_archive_page_free(&pg);
+    xmp_archive_page_free(&other);
+    mdg_out_free(&out);
+    fixture_destroy(&f);
+}
+
+static void test_non_body_not_archived(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page alice_pg;
+    xmp_archive_page bob_pg;
+    xmp_archive_page carol_pg;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1, 0);
+
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='nb1'>"
+                             "<composing xmlns='http://jabber.org/protocol/"
+                             "chatstates'/></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        sp_node *t = out_tree(&out.items[0]);
+
+        CHECK(out.items[0].conn == &f.conn_bob_r1);
+        CHECK(t != NULL);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "type"), "chat");
+            CHECK_STR(mdg_sp_attr(t, "id"), "nb1");
+            CHECK(mdg_sp_child(t, "http://jabber.org/protocol/chatstates",
+                               "composing") != NULL);
+            CHECK(stanza_id_count(t) == 0);
+            CHECK(child_text(t, "body") == NULL);
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&out);
+
+    /* Body-less normal delivery is also unarchived. */
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' id='nb2'/>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        sp_node *t = out_tree(&out.items[0]);
+
+        CHECK(out.items[0].conn == &f.conn_bob_r1);
+        if (t) {
+            CHECK(stanza_id_count(t) == 0);
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&out);
+
+    /* Body-less chat to carol (no available resources) is not stored. */
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='carol@example.test' type='chat'"
+                             " id='nb3'/>",
+                             &out) == 0);
+    CHECK(out.count == 0);
+    mdg_out_free(&out);
+
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 0);
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 0);
+    CHECK(archive_rows(&f.messages, "carol@example.test", &carol_pg) == 0);
+    xmp_archive_page_free(&alice_pg);
+    xmp_archive_page_free(&bob_pg);
+    xmp_archive_page_free(&carol_pg);
+    fixture_destroy(&f);
+}
+
+static void check_preserved_children(const sp_node *t, const char *uid,
+                                     const char *by)
+{
+    size_t i;
+    int bodies = 0;
+    int saw_en = 0;
+    int saw_fr = 0;
+    const sp_node *th;
+    const sp_node *x;
+    const sp_node *keep;
+    const char *sid_id = NULL;
+    const char *sid_by = NULL;
+
+    CHECK(t != NULL);
+    if (!t) {
+        return;
+    }
+    CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+    CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+    CHECK_STR(mdg_sp_attr(t, "id"), "p1");
+    CHECK_STR(mdg_sp_attr(t, "type"), "chat");
+
+    for (i = 0; i < t->child_count; i++) {
+        const sp_node *c = &t->children[i];
+        const char *cns = c->ns ? c->ns : "";
+        const char *lang;
+
+        if (!c->local || strcmp(c->local, "body") != 0) {
+            continue;
+        }
+        if (cns[0] != '\0' && strcmp(cns, "jabber:client") != 0) {
+            continue;
+        }
+        bodies++;
+        lang = attr_in_ns(c, XML_NS, "lang");
+        if (c->text && strcmp(c->text, "hello") == 0 && lang &&
+            strcmp(lang, "en") == 0) {
+            saw_en = 1;
+        }
+        if (c->text && strcmp(c->text, "bonjour") == 0 && lang &&
+            strcmp(lang, "fr") == 0) {
+            saw_fr = 1;
+        }
+    }
+    CHECK(bodies == 2);
+    CHECK(saw_en);
+    CHECK(saw_fr);
+
+    th = child_named(t, "thread");
+    CHECK(th != NULL &&
+          strcmp(th && th->text ? th->text : "", "t1") == 0);
+
+    x = mdg_sp_child(t, "urn:test:ext", "x");
+    CHECK(x != NULL);
+    if (x) {
+        const sp_node *y = mdg_sp_child(x, "urn:test:ext", "y");
+
+        CHECK(y != NULL);
+    }
+
+    keep = mdg_sp_child(t, "urn:test:other", "stanza-id");
+    CHECK(keep != NULL);
+    if (keep) {
+        CHECK_STR(mdg_sp_attr(keep, "id"), "keep");
+    }
+
+    CHECK(!has_child_id_attr(t, "spoof"));
+    CHECK(stanza_id_count(t) == 1);
+    CHECK(stanza_id_of(t, &sid_id, &sid_by) == 1);
+    CHECK(sid_id != NULL && strcmp(sid_id, uid) == 0);
+    CHECK_STR(sid_by, by);
+
+    CHECK(t->child_count > 0);
+    if (t->child_count > 0) {
+        const sp_node *last = &t->children[t->child_count - 1];
+
+        CHECK_STR(last->local, "stanza-id");
+        CHECK_STR(last->ns, "urn:xmpp:sid:0");
+        CHECK_STR(mdg_sp_attr(last, "id"), uid);
+        CHECK_STR(mdg_sp_attr(last, "by"), by);
+    }
+}
+
+static void test_archive_preserves_children_and_bodies(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page alice_pg;
+    xmp_archive_page bob_pg;
+    sp_node *t = NULL;
+    char uid_r[128] = "";
+    char uid_s[128] = "";
+    char uid_check[128] = "";
+    static const char *const msg =
+        "<message to='bob@example.test' type='chat' id='p1'>"
+        "<body xml:lang='en'>hello</body>"
+        "<body xml:lang='fr'>bonjour</body>"
+        "<thread>t1</thread>"
+        "<x xmlns='urn:test:ext'><y/></x>"
+        "<stanza-id xmlns='urn:xmpp:sid:0' id='spoof' by='bob@example.test'/>"
+        "<stanza-id xmlns='urn:test:other' id='keep'/>"
+        "</message>";
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1, 0);
+    CHECK(message_handle_xml(&f, f.alice_r1, msg, &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        const char *id = NULL;
+        const char *by = NULL;
+        sp_node *t_out = out_tree(&out.items[0]);
+
+        CHECK(out.items[0].conn == &f.conn_bob_r1);
+        if (t_out && stanza_id_of(t_out, &id, &by) == 1 && id) {
+            snprintf(uid_r, sizeof uid_r, "%s", id);
+        }
+        check_preserved_children(t_out, uid_r, "bob@example.test");
+        mdg_sp_free(t_out);
+    }
+    CHECK(uid_r[0] != '\0');
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 1);
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 1);
+    if (alice_pg.count == 1) {
+        t = check_row_common(&alice_pg.items[0], "bob@example.test", "hello",
+                             "alice@example.test", uid_s, sizeof uid_s);
+        check_preserved_children(t, uid_s, "alice@example.test");
+        mdg_sp_free(t);
+        t = NULL;
+        CHECK(strcmp(uid_s, uid_r) != 0);
+    }
+    if (bob_pg.count == 1) {
+        t = check_row_common(&bob_pg.items[0], "alice@example.test", "hello",
+                             "bob@example.test", uid_check,
+                             sizeof uid_check);
+        CHECK_STR(uid_check, uid_r);
+        check_preserved_children(t, uid_r, "bob@example.test");
+        mdg_sp_free(t);
+        t = NULL;
+        if (out.count == 1) {
+            CHECK(blob_equals_item(&bob_pg.items[0], &out.items[0]));
+        }
+    }
+    xmp_archive_page_free(&alice_pg);
+    xmp_archive_page_free(&bob_pg);
+    mdg_out_free(&out);
+    fixture_destroy(&f);
+}
+
+static void test_size_budget_and_client_stanza_id(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page alice_pg;
+    xmp_archive_page bob_pg;
+    char *probe = NULL;
+    char *exact = NULL;
+    char *over = NULL;
+    long base;
+    size_t body_len;
+    long exact_size;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1, 0);
+
+    probe = build_body_message("bob@example.test", "big-edge", 1);
+    CHECK(probe != NULL);
+    base = probe ? normalized_size_of_xml("alice@example.test/r1",
+                                          "bob@example.test", probe)
+                 : -1;
+    CHECK(base > 1);
+    if (base <= 1 || (size_t)base >= MDG_MESSAGE_XML_MAX) {
+        free(probe);
+        fixture_destroy(&f);
+        return;
+    }
+    body_len = MDG_MESSAGE_XML_MAX - (size_t)(base - 1);
+
+    /* One byte over the budget: error, no delivery, no archive rows. */
+    over = build_body_message("bob@example.test", "big-edge", body_len + 1);
+    CHECK(over != NULL);
+    if (over) {
+        CHECK(normalized_size_of_xml("alice@example.test/r1",
+                                     "bob@example.test", over) ==
+              (long)MDG_MESSAGE_XML_MAX + 1);
+        CHECK(message_handle_xml(&f, f.alice_r1, over, &out) == 0);
+        CHECK(out.count == 1);
+        if (out.count == 1) {
+            check_message_error(&out.items[0], &f.conn_alice_r1, "cancel",
+                                "resource-constraint", "bob@example.test",
+                                "alice@example.test/r1", "big-edge");
+        }
+        mdg_out_free(&out);
+        free(over);
+    }
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 0);
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 0);
+    xmp_archive_page_free(&alice_pg);
+    xmp_archive_page_free(&bob_pg);
+
+    /* Exactly at the budget: delivers and archives. */
+    exact = build_body_message("bob@example.test", "big-edge", body_len);
+    CHECK(exact != NULL);
+    if (exact) {
+        exact_size = normalized_size_of_xml("alice@example.test/r1",
+                                            "bob@example.test", exact);
+        CHECK(exact_size == (long)MDG_MESSAGE_XML_MAX);
+        CHECK(message_handle_xml(&f, f.alice_r1, exact, &out) == 0);
+        CHECK(out.count == 1);
+        if (out.count == 1) {
+            sp_node *t = out_tree(&out.items[0]);
+
+            CHECK(out.items[0].conn == &f.conn_bob_r1);
+            if (t) {
+                CHECK_STR(mdg_sp_attr(t, "from"),
+                          "alice@example.test/r1");
+                CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+                CHECK(stanza_id_count(t) == 1);
+                CHECK(child_text(t, "body") != NULL);
+                if (child_text(t, "body")) {
+                    CHECK(strlen(child_text(t, "body")) == body_len);
+                }
+            }
+            mdg_sp_free(t);
+        }
+        mdg_out_free(&out);
+        CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) ==
+              1);
+        CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 1);
+        if (alice_pg.count == 1) {
+            CHECK(alice_pg.items[0].body != NULL &&
+                  strlen(alice_pg.items[0].body) == body_len);
+        }
+        if (bob_pg.count == 1) {
+            CHECK(bob_pg.items[0].body != NULL &&
+                  strlen(bob_pg.items[0].body) == body_len);
+        }
+        free(exact);
+    }
+    xmp_archive_page_free(&alice_pg);
+    xmp_archive_page_free(&bob_pg);
+    free(probe);
+    fixture_destroy(&f);
+}
+
+static void test_offline_store_flag(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page bob_pg;
+    xmp_archive_page alice_pg;
+    xmp_archive_page taken;
+    xmp_txn *wtx = NULL;
+    xmp_error err;
+    sp_node *t = NULL;
+    char uid_r[128] = "";
+    char uid_s[128] = "";
+    char uid_r2[128] = "";
+    char uid_s2[128] = "";
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    /* Bob has no available resources. */
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='off1'><body>later</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 0);
+    mdg_out_free(&out);
+
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 1);
+    if (bob_pg.count == 1) {
+        t = check_row_common(&bob_pg.items[0], "alice@example.test",
+                             "later", "bob@example.test", uid_r,
+                             sizeof uid_r);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t, "id"), "off1");
+            CHECK_STR(mdg_sp_attr(t, "type"), "chat");
+        }
+        mdg_sp_free(t);
+        t = NULL;
+    }
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 1);
+    if (alice_pg.count == 1) {
+        t = check_row_common(&alice_pg.items[0], "bob@example.test", "later",
+                             "alice@example.test", uid_s, sizeof uid_s);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t, "id"), "off1");
+            CHECK_STR(mdg_sp_attr(t, "type"), "chat");
+        }
+        mdg_sp_free(t);
+        t = NULL;
+        CHECK(strcmp(uid_s, uid_r) != 0);
+    }
+
+    /* The recipient row is pending offline and claimed by xmp_offline_take. */
+    xmp_error_clear(&err);
+    memset(&taken, 0, sizeof taken);
+    CHECK(xmp_write_begin(f.store, &wtx, &err) == XMP_OK);
+    if (wtx) {
+        CHECK(xmp_offline_take(wtx, "bob@example.test", 10, 1024, &taken,
+                               &err) == XMP_OK);
+        CHECK(taken.count == 1);
+        CHECK(taken.complete == true);
+        if (taken.count == 1) {
+            CHECK_STR(taken.items[0].uid, uid_r);
+            CHECK_STR(taken.items[0].with_jid, "alice@example.test");
+            CHECK_STR(taken.items[0].body, "later");
+            if (bob_pg.count == 1) {
+                CHECK(taken.items[0].stanza.len ==
+                      bob_pg.items[0].stanza.len);
+                CHECK(taken.items[0].stanza.len ==
+                          bob_pg.items[0].stanza.len &&
+                      memcmp(taken.items[0].stanza.data,
+                             bob_pg.items[0].stanza.data,
+                             bob_pg.items[0].stanza.len) == 0);
+            }
+        }
+        xmp_archive_page_free(&taken);
+        CHECK(xmp_commit(wtx, &err) == XMP_OK);
+    } else {
+        CHECK(0);
+    }
+    /* Taking again returns nothing. */
+    wtx = NULL;
+    xmp_error_clear(&err);
+    memset(&taken, 0, sizeof taken);
+    CHECK(xmp_write_begin(f.store, &wtx, &err) == XMP_OK);
+    if (wtx) {
+        CHECK(xmp_offline_take(wtx, "bob@example.test", 10, 1024, &taken,
+                               &err) == XMP_OK);
+        CHECK(taken.count == 0);
+        CHECK(taken.complete == true);
+        xmp_archive_page_free(&taken);
+        CHECK(xmp_commit(wtx, &err) == XMP_OK);
+    }
+    xmp_archive_page_free(&bob_pg);
+    xmp_archive_page_free(&alice_pg);
+
+    /* Full-JID chat fallback stores offline and keeps the full-addressed to. */
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test/ghost'"
+                             " type='chat' id='off2'><body>ghost</body>"
+                             "</message>",
+                             &out) == 0);
+    CHECK(out.count == 0);
+    mdg_out_free(&out);
+
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 2);
+    if (bob_pg.count == 2) {
+        t = check_row_common(&bob_pg.items[1], "alice@example.test",
+                             "ghost", "bob@example.test", uid_r2,
+                             sizeof uid_r2);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test/ghost");
+            CHECK_STR(mdg_sp_attr(t, "id"), "off2");
+            CHECK_STR(mdg_sp_attr(t, "type"), "chat");
+        }
+        mdg_sp_free(t);
+        t = NULL;
+    }
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 2);
+    if (alice_pg.count == 2) {
+        t = check_row_common(&alice_pg.items[1], "bob@example.test",
+                             "ghost", "alice@example.test", uid_s2,
+                             sizeof uid_s2);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test/ghost");
+        }
+        mdg_sp_free(t);
+        t = NULL;
+        CHECK(strcmp(uid_s2, uid_r2) != 0);
+    }
+    xmp_archive_page_free(&bob_pg);
+    xmp_archive_page_free(&alice_pg);
+
+    /* Full-JID normal with no active match is silently dropped. */
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test/ghost'"
+                             " type='normal' id='noff'><body>drop</body>"
+                             "</message>",
+                             &out) == 0);
+    CHECK(out.count == 0);
+    mdg_out_free(&out);
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 2);
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 2);
+    xmp_archive_page_free(&bob_pg);
+    xmp_archive_page_free(&alice_pg);
+    fixture_destroy(&f);
+}
+
+static void test_store_failure_atomic(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page alice_pg;
+    xmp_archive_page bob_pg;
+    mdg_message bad;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1, 0);
+    bad = f.messages;
+    bad.store = NULL;
+
+    CHECK(message_handle_xml_with(&bad, f.alice_r1,
+                                  "<message to='bob@example.test'"
+                                  " type='chat' id='fail1'><body>hi</body>"
+                                  "</message>",
+                                  &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_message_error(&out.items[0], &f.conn_alice_r1, "wait",
+                            "internal-server-error", "bob@example.test",
+                            "alice@example.test/r1", "fail1");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 0);
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 0);
+    xmp_archive_page_free(&alice_pg);
+    xmp_archive_page_free(&bob_pg);
+
+    /* Offline decision with a missing store fails the same way. */
+    make_unavailable(&f, f.bob_r1);
+    CHECK(message_handle_xml_with(&bad, f.alice_r1,
+                                  "<message to='bob@example.test'"
+                                  " type='chat' id='fail2'><body>hi</body>"
+                                  "</message>",
+                                  &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_message_error(&out.items[0], &f.conn_alice_r1, "wait",
+                            "internal-server-error", "bob@example.test",
+                            "alice@example.test/r1", "fail2");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 0);
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 0);
+    xmp_archive_page_free(&alice_pg);
+    xmp_archive_page_free(&bob_pg);
+
+    /* Non-archived delivery needs no store work and still delivers. */
+    make_available(&f, f.bob_r1, 0);
+    CHECK(message_handle_xml_with(&bad, f.alice_r1,
+                                  "<message to='bob@example.test'"
+                                  " type='headline' id='h1'><body>note</body>"
+                                  "</message>",
+                                  &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        sp_node *t = out_tree(&out.items[0]);
+
+        CHECK(out.items[0].conn == &f.conn_bob_r1);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t, "type"), "headline");
+            CHECK_STR(child_text(t, "body"), "note");
+            CHECK(stanza_id_count(t) == 0);
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 0);
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 0);
+    xmp_archive_page_free(&alice_pg);
+    xmp_archive_page_free(&bob_pg);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_validation_and_errors();
     test_routing_bare_priorities();
     test_routing_full_jid();
+    test_archive_sender_and_recipient_rows();
+    test_archive_self_message_single_row();
+    test_non_body_not_archived();
+    test_archive_preserves_children_and_bodies();
+    test_size_budget_and_client_stanza_id();
+    test_offline_store_flag();
+    test_store_failure_atomic();
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
