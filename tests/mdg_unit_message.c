@@ -1987,6 +1987,450 @@ static void test_store_failure_atomic(void)
     fixture_destroy(&f);
 }
 
+static int append_pending_row(fixture *f, const char *archive,
+                              const char *with_jid, int64_t ts,
+                              const char *stanza, const char *body)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_new_message msg;
+    xmp_append_result result;
+    char uid[XMP_UID_BUF];
+
+    memset(&msg, 0, sizeof msg);
+    memset(&result, 0, sizeof result);
+    memset(uid, 0, sizeof uid);
+
+    xmp_error_clear(&err);
+    if (xmp_new_uid(f->store, uid, &err) != XMP_OK) {
+        return -1;
+    }
+    msg.kind = XMP_KIND_CHAT;
+    msg.with_jid = with_jid;
+    msg.ts = ts;
+    msg.stanza.data = (const uint8_t *)stanza;
+    msg.stanza.len = stanza ? strlen(stanza) : 0;
+    msg.body = body;
+    msg.mirror_of = NULL;
+    msg.offline = true;
+
+    xmp_error_clear(&err);
+    if (xmp_write_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        if (tx) {
+            xmp_rollback(tx);
+        }
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_append(tx, archive, uid, &msg, &result, &err) != XMP_OK ||
+        !result.stored) {
+        xmp_rollback(tx);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_commit(tx, &err) != XMP_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+static void check_offline_item(const mdg_out_item *it, const void *conn,
+                               const char *id, const char *body,
+                               const char *sid_id, const char *stamp)
+{
+    sp_node *t;
+    const char *sid = NULL;
+    const char *by = NULL;
+    const sp_node *delay;
+
+    CHECK(it != NULL);
+    if (!it) {
+        return;
+    }
+    CHECK(it->conn == conn);
+    t = out_tree(it);
+    CHECK(t != NULL);
+    if (!t) {
+        return;
+    }
+    CHECK_STR(t->ns, "jabber:client");
+    CHECK_STR(t->local, "message");
+    CHECK_STR(mdg_sp_attr(t, "from"), "alice@example.test/r1");
+    CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+    CHECK_STR(mdg_sp_attr(t, "type"), "chat");
+    CHECK_STR(mdg_sp_attr(t, "id"), id);
+    CHECK_STR(child_text(t, "body"), body);
+    CHECK(stanza_id_count(t) == 1);
+    CHECK(stanza_id_of(t, &sid, &by) == 1);
+    CHECK_STR(sid, sid_id);
+    CHECK_STR(by, "bob@example.test");
+    delay = mdg_sp_child(t, "urn:xmpp:delay", "delay");
+    CHECK(delay != NULL);
+    if (delay) {
+        CHECK_STR(mdg_sp_attr(delay, "from"), "example.test");
+        CHECK_STR(mdg_sp_attr(delay, "stamp"), stamp);
+        CHECK(delay->child_count == 0);
+    }
+    CHECK(t->child_count >= 2);
+    if (t->child_count > 0) {
+        const sp_node *last = &t->children[t->child_count - 1];
+
+        CHECK_STR(last->local, "delay");
+        CHECK_STR(last->ns, "urn:xmpp:delay");
+    }
+    mdg_sp_free(t);
+}
+
+static void check_out_id(const mdg_out_item *it, const void *conn,
+                         const char *id)
+{
+    sp_node *t;
+
+    CHECK(it != NULL);
+    if (!it) {
+        return;
+    }
+    CHECK(it->conn == conn);
+    t = out_tree(it);
+    CHECK(t != NULL);
+    if (t) {
+        CHECK_STR(mdg_sp_attr(t, "id"), id);
+        mdg_sp_free(t);
+    }
+}
+
+static int build_offline_xml(char *buf, size_t cap, const char *id,
+                             size_t body_len)
+{
+    char body[256];
+    int n;
+
+    if (body_len >= sizeof body) {
+        return -1;
+    }
+    memset(body, 'x', body_len);
+    body[body_len] = '\0';
+    n = snprintf(buf, cap,
+                 "<message xmlns='jabber:client'"
+                 " from='alice@example.test/r1' to='bob@example.test'"
+                 " type='chat' id='%s'><body>%s</body></message>",
+                 id, body);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static void test_offline_step_delivers_in_order_with_delay(void)
+{
+    fixture f;
+    mdg_out out;
+    int has_more = 1;
+    static const char *const s1 =
+        "<message xmlns='jabber:client' from='alice@example.test/r1'"
+        " to='bob@example.test' type='chat' id='m1'><body>one</body>"
+        "<stanza-id xmlns='urn:xmpp:sid:0' id='u1' by='bob@example.test'/>"
+        "</message>";
+    static const char *const s2 =
+        "<message xmlns='jabber:client' from='alice@example.test/r1'"
+        " to='bob@example.test' type='chat' id='m2'><body>two</body>"
+        "<stanza-id xmlns='urn:xmpp:sid:0' id='u2' by='bob@example.test'/>"
+        "</message>";
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             1767225600000LL, s1, "one") == 0);
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             1767225601000LL, s2, "two") == 0);
+
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(has_more == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        check_offline_item(&out.items[0], &f.conn_bob_r1, "m1", "one", "u1",
+                           "2026-01-01T00:00:00Z");
+        check_offline_item(&out.items[1], &f.conn_bob_r1, "m2", "two", "u2",
+                           "2026-01-01T00:00:01Z");
+    }
+    mdg_out_free(&out);
+
+    /* Queue is empty now: nothing returned and no more pending. */
+    has_more = 1;
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 0);
+    CHECK(has_more == 0);
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
+static void test_offline_step_limits(void)
+{
+    fixture f;
+    mdg_out out;
+    int has_more;
+    char b1[512];
+    char b2[512];
+    char b3[512];
+    static const char *const s1 =
+        "<message xmlns='jabber:client' from='alice@example.test/r1'"
+        " to='bob@example.test' type='chat' id='m1'><body>a</body>"
+        "</message>";
+    static const char *const s2 =
+        "<message xmlns='jabber:client' from='alice@example.test/r1'"
+        " to='bob@example.test' type='chat' id='m2'><body>b</body>"
+        "</message>";
+    static const char *const s3 =
+        "<message xmlns='jabber:client' from='alice@example.test/r1'"
+        " to='bob@example.test' type='chat' id='m3'><body>c</body>"
+        "</message>";
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+
+    /* Item limit: two rows claimed, third remains pending. */
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             1000, s1, "a") == 0);
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             2000, s2, "b") == 0);
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             3000, s3, "c") == 0);
+
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 2, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 2);
+    CHECK(has_more == 1);
+    if (out.count == 2) {
+        check_out_id(&out.items[0], &f.conn_bob_r1, "m1");
+        check_out_id(&out.items[1], &f.conn_bob_r1, "m2");
+    }
+    mdg_out_free(&out);
+
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 2, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 1);
+    CHECK(has_more == 0);
+    if (out.count == 1) {
+        check_out_id(&out.items[0], &f.conn_bob_r1, "m3");
+    }
+    mdg_out_free(&out);
+
+    /* Byte limit: ~220-byte stanzas stop the take after one row. */
+    CHECK(build_offline_xml(b1, sizeof b1, "b1", 100) == 0);
+    CHECK(build_offline_xml(b2, sizeof b2, "b2", 100) == 0);
+    CHECK(build_offline_xml(b3, sizeof b3, "b3", 100) == 0);
+    CHECK(strlen(b1) > 125 && strlen(b1) < 250);
+    CHECK(strlen(b1) + strlen(b2) > 250);
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             4000, b1, "x") == 0);
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             5000, b2, "x") == 0);
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             6000, b3, "x") == 0);
+
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 250, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 1);
+    CHECK(has_more == 1);
+    if (out.count == 1) {
+        check_out_id(&out.items[0], &f.conn_bob_r1, "b1");
+    }
+    mdg_out_free(&out);
+
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 250, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 1);
+    CHECK(has_more == 1);
+    if (out.count == 1) {
+        check_out_id(&out.items[0], &f.conn_bob_r1, "b2");
+    }
+    mdg_out_free(&out);
+
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 250, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 1);
+    CHECK(has_more == 0);
+    if (out.count == 1) {
+        check_out_id(&out.items[0], &f.conn_bob_r1, "b3");
+    }
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
+static void test_offline_step_skips_corrupt_blob(void)
+{
+    fixture f;
+    mdg_out out;
+    int has_more;
+    static const char *const bad = "not-xml";
+    static const char *const valid =
+        "<message xmlns='jabber:client' from='alice@example.test/r1'"
+        " to='bob@example.test' type='chat' id='ok1'><body>ok</body>"
+        "<stanza-id xmlns='urn:xmpp:sid:0' id='u3' by='bob@example.test'/>"
+        "</message>";
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             1767225600000LL, bad, "bad") == 0);
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             1767225601000LL, valid, "ok") == 0);
+
+    /* The corrupt row is claimed and skipped; the valid row remains. */
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 1, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 0);
+    CHECK(has_more == 1);
+    mdg_out_free(&out);
+
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 1, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 1);
+    CHECK(has_more == 0);
+    if (out.count == 1) {
+        check_offline_item(&out.items[0], &f.conn_bob_r1, "ok1", "ok", "u3",
+                           "2026-01-01T00:00:01Z");
+    }
+    mdg_out_free(&out);
+
+    /* All-corrupt queue drains in one step. */
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             7000, bad, "bad") == 0);
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             8000, "<message", "bad") == 0);
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 0);
+    CHECK(has_more == 0);
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
+static void test_offline_step_errors_and_args(void)
+{
+    fixture f;
+    mdg_out out;
+    int has_more;
+    mdg_message no_store;
+    static const char *const valid =
+        "<message xmlns='jabber:client' from='alice@example.test/r1'"
+        " to='bob@example.test' type='chat' id='e1'><body>kept</body>"
+        "<stanza-id xmlns='urn:xmpp:sid:0' id='u4' by='bob@example.test'/>"
+        "</message>";
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+
+    /* Empty queue succeeds with nothing returned. */
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 0);
+    CHECK(has_more == 0);
+    mdg_out_free(&out);
+
+    CHECK(append_pending_row(&f, "bob@example.test", "alice@example.test",
+                             1767225600000LL, valid, "kept") == 0);
+
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(NULL, f.bob_r1, 16, 100000, &out,
+                                   &has_more) == -1);
+    CHECK(out.count == 0);
+    CHECK(has_more == 0);
+
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, NULL, 16, 100000, &out,
+                                   &has_more) == -1);
+    CHECK(out.count == 0);
+    CHECK(has_more == 0);
+
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000, NULL,
+                                   &has_more) == -1);
+    CHECK(has_more == 0);
+
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000, &out,
+                                   NULL) == -1);
+    CHECK(out.count == 0);
+
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 0, 100000, &out,
+                                   &has_more) == -1);
+    CHECK(out.count == 0);
+    CHECK(has_more == 0);
+
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 0, &out,
+                                   &has_more) == -1);
+    CHECK(out.count == 0);
+    CHECK(has_more == 0);
+
+    no_store = f.messages;
+    no_store.store = NULL;
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&no_store, f.bob_r1, 16, 100000, &out,
+                                   &has_more) == -1);
+    CHECK(out.count == 0);
+    CHECK(has_more == 0);
+
+    /* The argument errors claimed nothing: the row is still pending. */
+    memset(&out, 0, sizeof out);
+    has_more = 9;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 1);
+    CHECK(has_more == 0);
+    if (out.count == 1) {
+        check_offline_item(&out.items[0], &f.conn_bob_r1, "e1", "kept", "u4",
+                           "2026-01-01T00:00:00Z");
+    }
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_validation_and_errors();
@@ -1999,6 +2443,10 @@ int main(void)
     test_size_budget_and_client_stanza_id();
     test_offline_store_flag();
     test_store_failure_atomic();
+    test_offline_step_delivers_in_order_with_delay();
+    test_offline_step_limits();
+    test_offline_step_skips_corrupt_blob();
+    test_offline_step_errors_and_args();
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

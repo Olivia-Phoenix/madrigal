@@ -1,3 +1,9 @@
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "mdg_message.h"
 
 #include "mdg_jid.h"
@@ -6,8 +12,10 @@
 #include "xmpp_platform.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MDG_MESSAGE_COMPONENT "mdg_message"
 
@@ -697,17 +705,140 @@ int mdg_message_handle(mdg_message *m, const mdg_session *sender,
     return rc;
 }
 
+static int format_delay_stamp(int64_t ts_ms, char *stamp, size_t cap)
+{
+    time_t t = (time_t)(ts_ms / 1000);
+    struct tm tm;
+    int n;
+
+    memset(&tm, 0, sizeof tm);
+#ifdef _WIN32
+    if (gmtime_s(&tm, &t) != 0) {
+        return -1;
+    }
+#else
+    if (gmtime_r(&t, &tm) == NULL) {
+        return -1;
+    }
+#endif
+    n = snprintf(stamp, cap, "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+                 tm.tm_min, tm.tm_sec);
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+    return 0;
+}
+
 int mdg_message_offline_step(mdg_message *m, const mdg_session *session,
                              size_t max_items, size_t max_bytes,
                              mdg_out *out, int *has_more)
 {
-    (void)m;
-    (void)session;
-    (void)max_items;
-    (void)max_bytes;
-    (void)out;
+    xmp_archive_page page;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    size_t i;
+
     if (has_more) {
         *has_more = 0;
     }
+    if (!m || !session || !out || !has_more || !m->store ||
+        !m->local_domain || max_items == 0 || max_bytes == 0) {
+        return -1;
+    }
+
+    memset(&page, 0, sizeof page);
+    xmp_error_clear(&err);
+    if (xmp_write_begin(m->store, &tx, &err) != XMP_OK || !tx) {
+        if (tx) {
+            xmp_rollback(tx);
+        }
+        mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                "offline delivery for %s failed to begin transaction "
+                "(status %d)",
+                session->bare, (int)err.code);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_offline_take(tx, session->bare, max_items, max_bytes, &page,
+                         &err) != XMP_OK) {
+        xmp_rollback(tx);
+        xmp_archive_page_free(&page);
+        mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                "offline delivery for %s failed to take pending messages "
+                "(status %d)",
+                session->bare, (int)err.code);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_commit(tx, &err) != XMP_OK) {
+        /* xmp_commit always consumes tx. */
+        xmp_archive_page_free(&page);
+        mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                "offline delivery for %s failed to commit (status %d)",
+                session->bare, (int)err.code);
+        return -1;
+    }
+    *has_more = page.complete ? 0 : 1;
+
+    for (i = 0; i < page.count; i++) {
+        const xmp_archived_message *item = &page.items[i];
+        sp_node *parsed = NULL;
+        sg_node *node = NULL;
+        char stamp[32];
+
+        if (!item->stanza.data || item->stanza.len == 0) {
+            continue;
+        }
+        if (mdg_sp_parse_stanza(item->stanza.data, item->stanza.len,
+                                &parsed) != MDG_SG_OK ||
+            !parsed) {
+            mdg_sp_free(parsed);
+            mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                    "offline message %s for %s failed to parse; skipped",
+                    item->uid, session->bare);
+            continue;
+        }
+        if (mdg_sg_from_sp(parsed, NULL, &node) != MDG_SG_OK || !node) {
+            mdg_sp_free(parsed);
+            mdg_sg_free(node);
+            mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                    "offline message %s for %s failed to build stanza; "
+                    "skipped",
+                    item->uid, session->bare);
+            continue;
+        }
+        mdg_sp_free(parsed);
+
+        if (format_delay_stamp(item->ts, stamp, sizeof stamp) != 0) {
+            mdg_sg_free(node);
+            mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                    "offline message %s for %s has an invalid timestamp; "
+                    "skipped",
+                    item->uid, session->bare);
+            continue;
+        }
+        if (mdg_sg_append_delay(node, m->local_domain, stamp) != 0) {
+            mdg_sg_free(node);
+            mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                    "allocation failure adding delay to offline message %s "
+                    "for %s",
+                    item->uid, session->bare);
+            *has_more = 0;
+            xmp_archive_page_free(&page);
+            return -1;
+        }
+        if (mdg_out_add(out, session->conn, node) != 0) {
+            mdg_sg_free(node);
+            mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                    "allocation failure queueing offline message %s for %s",
+                    item->uid, session->bare);
+            *has_more = 0;
+            xmp_archive_page_free(&page);
+            return -1;
+        }
+    }
+
+    xmp_archive_page_free(&page);
     return 0;
 }

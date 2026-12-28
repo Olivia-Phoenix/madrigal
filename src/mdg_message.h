@@ -34,8 +34,18 @@ void mdg_message_init(mdg_message *m, xmp_persistence *store, xa_db *auth_db,
 int mdg_message_handle(mdg_message *m, const mdg_session *sender,
                        const sp_node *root, mdg_out *out);
 
-/* Stub until offline delivery is implemented: sets *has_more = 0 and returns
- * 0. */
+/* Claims and builds one bounded batch of pending offline messages for
+ * session->bare addressed to session->conn, in archive order, each with a
+ * <delay/> stamped from the stored ts. *has_more receives 1 when pending rows
+ * remain for the archive (0 on error or an empty queue). Returns 0 on success
+ * (including an empty queue) or -1 on a store failure before any row was
+ * claimed; a claimed batch is committed before its output is built. On a
+ * store failure nothing is appended and *has_more is 0. Output items are
+ * appended to out in order (caller frees). An allocation failure part-way
+ * leaves already-appended items owned by out and is reported as -1 with
+ * *has_more set to 0, and the remaining claimed rows dropped (claimed rows
+ * are already committed: at-most-once delivery). A claimed row whose stored
+ * blob fails to parse or convert is logged and skipped. */
 int mdg_message_offline_step(mdg_message *m, const mdg_session *session,
                              size_t max_items, size_t max_bytes,
                              mdg_out *out, int *has_more);
