@@ -88,7 +88,8 @@ Presets (`CMakePresets.json`): `linux-debug`, `linux-release` (Release with
 asserts on), `linux-asan` (ASan+UBSan), `linux-tsan` (TSan) and `win-debug`
 (MSVC ARM64 Debug). There is no `linux-fuzz` preset. Every preset enables
 `-Werror` / `/WX` through `MDG_WARNINGS_AS_ERRORS`; other options are
-`MDG_WARNINGS` (ON) and `MDG_BUILD_TESTS` (ON at top level).
+`MDG_WARNINGS` (ON), `MDG_BUILD_TESTS` (ON at top level) and
+`MDG_BUILD_BENCHMARKS` (OFF; builds the optional `bench_registry` harness).
 
 From the repository root (WSL):
 
@@ -129,6 +130,18 @@ integration tests spawn the built `madrigald` on loopback with temporary auth
 and persistence databases and the certificate fixtures in `tests/certs/`
 (test-only keys; the server certificate is issued for `example.test`, the
 single-domain test configuration).
+
+The optional registry benchmark is not registered with CTest; build it with
+`-DMDG_BUILD_BENCHMARKS=ON` and run it directly:
+
+```sh
+cmake --preset linux-release -DMDG_BUILD_BENCHMARKS=ON
+cmake --build --preset linux-release --target bench_registry
+./build/linux-release/bench_registry --n 10000 --contacts 100 --target-ms 150
+```
+
+It measures bare-JID visits (single account, multi-resource account and a
+100-contact broadcast), full-JID lookups, and session bind/release.
 
 ## Configuration
 
@@ -239,7 +252,9 @@ madrigald --config madrigal.conf
   and drained).
 - **Registry:** a full JID is reserved during bind, becomes routable when the
   bind completes (`XM_EV_READY`), and is removed on close, error, timeout or
-  supersede.
+  supersede. Sessions are also indexed by canonical bare JID, so visiting or
+  broadcasting to an account's resources costs O(its bound resources) rather
+  than scanning the whole registry.
 - **Stream management:** enabled at `XmppConnection` defaults with resumption
   off.
 - **IQ routing:** only bound local full JIDs are routable, including to self.
