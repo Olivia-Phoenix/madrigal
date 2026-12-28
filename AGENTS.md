@@ -1,5 +1,13 @@
 # AGENTS.md — madrigal
 
+When the user says "the madrigal codebase", that means all the Madrigal-related
+repos in this workspace — `madrigal` plus the sibling projects it builds on
+(`XmppConnection`, `StanzaParser`, `StanzaGenerator`, `xmpp-auth`, `xmpp-crypto`,
+`xmpp-i18n`, `xmpp-persistence`, `xmpp-platform`, `xmpp-sqlite`, `op_hashtable`,
+`xmpp-build`) — but **not** vendored third-party dependencies (the vendored
+SQLite amalgamation under `xmpp-sqlite`, or provisioned libraries such as
+mbedTLS/Expat).
+
 C11 + CMake XMPP chat server (binary `madrigald`, core static library
 `madrigal_core`, C prefix `mdg_`, GPL-2.0-or-later); local-only repo, no remote;
 all commits reach `main` via fast-forward from a verified branch/worktree (see
