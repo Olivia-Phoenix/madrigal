@@ -440,7 +440,13 @@ static void mdg_conn_drain_offline(mdg_conn *c)
         int avail = 0, prio = 0, has_more = 0, rc;
         mdg_out out;
         size_t i, count;
+        xm_state state = xm_conn_state(c->xm);
 
+        if (state == XM_STATE_CLOSING || state == XM_STATE_FAILED ||
+            state == XM_STATE_CLOSED) {
+            c->offline_drain = 0;
+            break;
+        }
         if (!mdg_presence_session_status(&srv->presence, c->session, &avail,
                                          &prio) ||
             !avail || prio < 0) {
@@ -772,6 +778,9 @@ static xm_bind_result mdg_conn_bind(void *ctx, const char *authcid,
 
         mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "superseding session %s",
                 superseded->full);
+        if (old) {
+            old->offline_drain = 0;
+        }
         if (old && old->xm && !old->xm_closed) {
             (void)xm_close(old->xm);
             old->needs_drive = 1;
@@ -1149,8 +1158,10 @@ static void mdg_server_start_shutdown(mdg_server *srv)
     }
     for (c = srv->conns; c; c = c->next) {
         if (c->xm && !c->xm_closed) {
-            xm_status st = xm_close(c->xm);
+            xm_status st;
 
+            c->offline_drain = 0;
+            st = xm_close(c->xm);
             if (st != XM_OK && st != XM_EBUSY) {
                 mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
                         "xm_close during shutdown returned %d", (int)st);
