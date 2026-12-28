@@ -1,0 +1,229 @@
+# AGENTS.md — madrigal
+
+C11 + CMake XMPP chat server (binary `madrigald`, core static library
+`madrigal_core`, C prefix `mdg_`, GPL-2.0-or-later); local-only repo, no remote,
+all commits on `main`. Built on `XmppConnection`, `xmpp-auth`, `xmpp-platform`
+(proactor), `xmpp-i18n`, `xmpp-persistence`, `op_hashtable` and transitively
+`xmpp-sqlite`/`xmpp-crypto`/Stanza libs; current slices are the c2s skeleton,
+the RFC 6121 roster store/IQ slice and local presence/subscription flows.
+Sibling subprojects are added with
+`XM_BUILD_TESTS`/`XM_BUILD_FUZZERS`/`XA_BUILD_TESTS`/`XP_BUILD_TESTS`/
+`XMP_BUILD_TESTS` OFF via `XMPP_CONNECTION_DIR`, `XMPP_AUTH_DIR`,
+`XMPP_PLATFORM_DIR`, `XMPP_PERSISTENCE_DIR` (defaults `../XmppConnection`,
+`../xmpp-auth`, `../xmpp-platform`, `../xmpp-persistence`); `xmppconnection`,
+`xmpp_auth`, `xmpp_platform`, `xmpp_i18n`, `op_hashtable` and `xmpp_persistence`
+are linked PRIVATE.
+
+- **Layout:** `src/main.c` (CLI dispatch), `mdg_settings.[ch]` (key/value file
+  parser, settings source vtable, typed `mdg_config`), `mdg_log.[ch]`,
+  `mdg_auth.[ch]` (auth DB open/readiness, SCRAM lookup glue),
+  `mdg_cli.[ch]` (run/bootstrap/account subcommands and CLI account ops),
+  `mdg_jid.[ch]` (canonical JIDs, resource validation/generation),
+  `mdg_stanza.[ch]` (`sp_node`->`sg_node`
+  conversion, deep clones, presence/IQ error builders, serialized-size check),
+  `mdg_out.[ch]` (ordered `{conn, sg_node}` output list shared by server
+  handlers), `mdg_registry.[ch]` (session reserve/commit/
+  cancel/release/supersede over `op_hashtable`, `mdg_registry_visit_bare`),
+  `mdg_roster.[ch]` (roster IQ handler, exported result/push/budget helpers,
+  serialized-size budgets, removal delegation),
+  `mdg_presence.[ch]` (RAM-only per-session presence state, RFC 6121 presence
+  rules and Appendix A subscription transitions, pending re-delivery, removal
+  side effects), `mdg_router.[ch]` (pure IQ routing/error rules,
+  `MDG_ROUTE_SERVER`), `mdg_server.[ch]` (listeners, connections, transport
+  glue, presence/roster dispatch, session-end presence, drain/shutdown, 64 KiB
+  `MDG_SRV_XM_OUT_CAP` staging). Tests in `tests/`
+  (`mdg_unit_*.c`, `mdg_it_*.c`, `mdg_test_client.[ch]`,
+  `mdg_test_support.[ch]`, `certs/` fixtures for `example.test` with test-only
+  keys). Test-only `mdg_test_template.[ch]` builds seeded auth / migrated
+  persistence SQLite templates once per process and copies them per fixture.
+- **Presets/options:** `linux-debug`, `linux-release` (asserts on), `linux-asan`,
+  `linux-tsan` and `win-debug`; no
+  `linux-fuzz`. All presets set `MDG_WARNINGS_AS_ERRORS=ON`; `MDG_WARNINGS` and
+  `MDG_BUILD_TESTS` default ON (tests ON only at top level). Windows gets
+  `ws2_32`/`bcrypt` through `xmpp_platform`. From the repo: `cmake --preset <p>`,
+  `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
+  adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
+  `run-tests.ps1` (`madrigal` is the last runner item).
+- **Tests (13):** `mdg_settings`, `mdg_auth`, `mdg_cli_it`, `mdg_jid`,
+  `mdg_stanza`, `mdg_registry`, `mdg_roster`, `mdg_presence`, `mdg_router`,
+  `mdg_server_it`, `mdg_routing_it`, `mdg_roster_it`, `mdg_presence_it`.
+  Integration tests spawn `madrigald` over loopback with temp auth +
+  `madrigal_db` databases and the cert fixtures.
+- **Config (`key = value`, `--config PATH` required, no default paths):**
+  required `domain` and `auth_db`; the server also requires `cert`, `key`, `ca`
+  and `madrigal_db` (persistence DB path opened via `xmp_sqlite_open`, schema
+  v3); optional `listen` (default `*:5222`; forms `PORT`, `*:PORT`, `HOST:PORT`,
+  `[IPv6]:PORT`; port 0 allowed), `crl`, `log_level`
+  (`error|warn|info|debug`, default `info`). `#`/`;` full-line comments,
+  lowercase keys; unknown/duplicate keys and missing required values are errors;
+  relative paths (`auth_db`, `madrigal_db`, cert/key/ca/crl) resolve against the
+  config file's directory. CLI subcommands require only `domain` and `auth_db`
+  (present keys are still validated; `madrigal_db` is optional there). Server
+  startup order: config resolve (server mode requires `cert`/`key`/`ca` then
+  `madrigal_db`), auth DB open + readiness (default domain matches configured
+  canonical domain and `xa_has_active_admin`), persistence store open (failure
+  -> `cannot open madrigal db '<path>' (status <n>)` on stderr, exit 1), TLS
+  material and listeners, info log `domain <d>, auth db <auth>, madrigal db
+  <path>`, then one `listening on <addr>:<port>` line per bound address.
+- **CLI:** `madrigald --config PATH` / `madrigald run --config PATH`;
+  `madrigald bootstrap --config PATH --jid JID`;
+  `madrigald account add|password --config PATH --actor JID --jid JID`;
+  `help`/`--help`/`-h`. Passwords come only from the first stdin line (one
+  trailing `\r` stripped; never argv), prepared with `xi_opaque_prepare`; JIDs
+  must be bare, canonicalizable via `xi_jid_prepare`, and in the configured
+  domain. Exit codes: 0 success/help, 2 usage errors, 1 config/runtime/API
+  failures.
+- **Behavior:** c2s STARTTLS only on dual-stack listeners (`require_tls = 1`,
+  PLAIN/EXTERNAL off), SCRAM-SHA-256/SHA-1 only (their channel-bound `-PLUS`
+  variants are advertised and accepted too, mapped to the same verifiers;
+  channel binding verification is done by `XmppConnection`); single configured
+  canonical domain (other stream `to` rejected `host-unknown`); password validation only
+  via `xa_auth_scram_lookup` (unknown/disabled rejected). Startup readiness
+  requires the auth DB default domain equal to the configured canonical domain
+  and an active admin (`xa_has_active_admin`), else refuses pointing at
+  `bootstrap`; the persistence store is then opened from `madrigal_db`.
+  Requested resources are prepared with `xi_opaque_prepare` (<= 1023 bytes) and
+  honored; missing resources generate 8 lowercase alphanumerics (up to 8
+  attempts, never supersede); a requested-resource conflict supersedes the old
+  session. Registry reserves in bind, activates on `XM_EV_READY`, releases on
+  close/supersede. SM enabled at Connection defaults with `sm_resume = 0`.
+  Router: `message` dropped and debug-logged; `jabber:client` presence is
+  dispatched to `mdg_presence_handle` before the router, which stays IQ-only;
+  `get`/`set` with
+  absent/empty `to` or `to` canonicalizing to the sender's own bare local JID
+  -> `MDG_ROUTE_SERVER` (`server_no_to`/`server_own_bare`); `get`/`set` to other
+  active local full JIDs (self allowed); mismatched `from` ->
+  `<not-authorized/>`; malformed `to`/`from` on `get`/`set` ->
+  `<jid-malformed/>`; other bare local JID, local domain-only or unknown local
+  full target -> `<service-unavailable/>`; non-local domain ->
+  `<remote-server-not-found/>`; undeliverable/malformed/mismatched
+  `result`/`error` dropped silently; forwarding preserves everything except
+  `from`. Server IQ dispatch (`mdg_roster_handle`, `MDG_ROUTE_SERVER`): no
+  roster query -> legacy `cancel`/`service-unavailable` (`from` = raw `to` when
+  present and non-empty else sender bare, `to` = sender full, echo id+payload);
+  roster query plus any extra IQ child, malformed get (query children),
+  malformed set (not exactly one item child, missing/invalid/non-bare `jid`,
+  `ask` present, `subscription` other than `remove`, name > 1024 bytes, empty
+  or > 1024-byte group, > 64 distinct groups), or unsupported type ->
+  `modify`/`bad-request`;
+  remove of unknown item -> `cancel`/`item-not-found`; roster-path errors use
+  `from` = sender bare, `to` = sender full, echo id and payload. Get ignores
+  client `ver`, emits no `ver` (no XEP-0237), returns query items ordered by
+  canonical bare contact `jid` ascending with `name` only when present,
+  `subscription` always, `ask='subscribe'` only when pending, sorted `<group>`
+  children. Set/add canonicalizes contact bare JID (remote domains allowed),
+  stores empty name as absent, dedupes/sorts groups, and calls `xmp_roster_set`
+  in a write transaction (preserving stored `subscription`/`ask_subscribe`);
+  commits before emitting anything. Budgets are checked inside the write
+  transaction by serialization: item <= 8192 bytes (`MDG_ROSTER_ITEM_XML_MAX`)
+  and full query <= 32768 bytes (`MDG_ROSTER_QUERY_XML_MAX`), else rollback +
+  `wait`/`resource-constraint` with no pushes; store failures -> rollback +
+  `wait`/`internal-server-error`. A get whose stored query exceeds the query
+  budget (only reachable by out-of-band DB edits) returns
+  `wait`/`internal-server-error` plus an error log, never a partial roster. On
+  success emit result IQ first, then one push per active session whose `bare`
+  equals `sender->bare` (including the requester; reserved sessions excluded):
+  `<iq type='set' id='mdg-roster-push-<n>'>` (`n` starts at 1 per server
+  instance) carrying the full stored item or `<item jid='<contact>'
+  subscription='remove'/>`. Removal delegates to `mdg_presence_roster_remove`:
+  one write transaction removes the item, clears pending rows and applies the
+  subscription side effects to the contact (`to` step: inbound `unsubscribe`
+  clears contact `from` + contact-side pending-in row; `ask` step: same rule
+  clears the contact-side pending-in row, and `from` too if an out-of-sync
+  contact had it set; each delivered `to`/`ask` step emits generated
+  `unsubscribe` to contact available resources, pushes a visibly changed
+  contact item, and emits generated unavailable from contact available
+  resources to sender available resources when contact's pre-step `from` bit
+  was 1; `from` step: generated unavailable from sender available resources
+  then `unsubscribed` when delivered; pending-in step: clears the row and
+  emits `unsubscribed` when delivered; steps push visibly changed contact
+  items), measures the contact's final item/roster against the roster budgets
+  before commit, then emits result IQ, remove pushes and side-effect
+  notifications/pushes in spec order; remote/non-account/self contacts get
+  only result + remove pushes. Policy enforcement (`msg.roster`,
+  `limit.roster_size`, `ceiling.roster_size`) remains inert.
+  Presence (bound `jabber:client` presence): types available (no `type`),
+  `unavailable`, `subscribe`/`subscribed`/`unsubscribe`/`unsubscribed`,
+  `probe`; `error` dropped silently, other types `bad-request`; client `from`
+  must equal bound full JID (`jid-malformed`/`not-authorized`). Error shape:
+  `to` = sender full, id echoed when present, no payload echo, `from` = sender
+  bare except remote, missing-account `subscribe`, budget and store errors
+  use raw `to` when present and non-empty. Malformed `to` -> `jid-malformed`,
+  remote `to` -> `cancel`/`remote-server-not-found`, local domain-only `to`
+  and nonexistent targets for non-`subscribe` kinds dropped silently,
+  `subscribe` to a nonexistent active account -> `cancel`/`service-unavailable`;
+  missing/empty `to` on subscription/probe -> `bad-request`; normalized stanza
+  over `MDG_PRESENCE_XML_MAX` (32768) -> `cancel`/`resource-constraint` with no
+  state change; store/lookup failure rolls back and answers
+  `wait`/`internal-server-error`. Live state (availability, priority, last
+  available presence clone, directed target list) is RAM-only per bound
+  session (keyed by session pointer), never persisted. Available broadcast
+  updates state and echoes to own available resources then broadcasts to local
+  contacts with `from`/`both` (remote roster contacts debug-skipped); initial
+  presence first delivers own other resources' in-memory last available
+  presence, `to`/`both` contacts' in-memory last available presence, and
+  pending inbound requests as generated
+  `<presence type='subscribe' id='mdg-presence-<n>'/>`; priority parsed from
+  the first direct `<priority>` (optional sign + digits, saturates to
+  -128..127, malformed/missing -> 0) and reset to 0 on unavailable. Unavailable
+  (client payload preserved, or bare generated on session end / close / error
+  / supersede) goes once per recipient session to own available resources,
+  subscribed contacts and recorded directed targets; a superseded old session
+  emits nothing when its replacement is already available (old state never
+  touches the replacement). Directed available/unavailable to local bare/full
+  JIDs delivers to available targets and records/removes canonical entries
+  (cap `directed_max` per resource, default `MDG_PRESENCE_DIRECTED_MAX` 1024;
+  beyond cap still delivered but not recorded; not recorded for self or when
+  unreachable).
+  Probes require `to`; bare target authorized by its roster item's `from` bit
+  returns each available resource's in-memory last available presence (else
+  generated unavailable from bare target); full target authorized by
+  subscription or directed presence returns bare available when
+  active+available else unavailable; unauthorized probe runs inbound
+  `unsubscribed` on the prober's item, delivering the stanza before any push;
+  replies go to prober's available resources with `to` = prober bare;
+  self-probes ordinary.
+  Subscription stanzas run the RFC 6121 Appendix A bit machine (`to`/`from`/
+  `ask`/`pending_in`) on sender outbound and target inbound in one write
+  transaction, auto-approve when target's item for sender already has `from`
+  (no pending row, no target item change; when sender lacks `to`: generated
+  `subscribed` + target's in-memory last available presence + sender push;
+  when sender already has `to`: zero output), full-JID local targets
+  treated as bare, self-subscription updates the self item (`subscribe` ->
+  `both`, `subscribed` -> `to`, `unsubscribe`/`unsubscribed` clear bits and
+  self pending row; no presence stanzas). Commit before emitting; outputs in
+  per-kind spec order (notification copy, roster pushes to every active
+  resource of each changed account via shared `mdg-roster-push-<n>`,
+  in-memory last available presence or generated unavailable notifications;
+  active sessions that have not yet sent available presence get pushes but
+  no presence notifications). Pending inbound lives in `roster_pending_in` (v3),
+  re-delivered only on initial presence, once per pending row per new
+  resource, as minimal generated subscribe without original status/extensions;
+  cleared on
+  approve/deny/unsubscribe/removal/self-subscription. Presence-path roster
+  writes are measured against roster item/query budgets inside the
+  transaction (overflow -> rollback + `cancel`/`resource-constraint`); no
+  state or output on failure. Pre-approval unsupported (`approved` ignored,
+  `subscribed` without pending ignored). Logs are
+  `YYYY-MM-DDTHH:MM:SS.mmmZ <level> <component>: <message>` on stdout (rejects
+  at info, successful changes/pushes at debug, store/budget failures at
+  error); fatal startup errors go to stderr and exit 1.
+  SIGINT/SIGTERM or Windows console control triggers graceful stop (drain to
+  close completions within 2 s, destroy server, close persistence store and auth
+  DB, exit 0). Limits: localpart/domain/resource/path 1024, JID 3073; roster
+  name/group raw max 1024 bytes, groups max 64, serialized item max 8192 bytes,
+  roster query max 32768 bytes; presence max serialized stanza 32768 bytes
+  (`MDG_PRESENCE_XML_MAX`), directed targets max `directed_max` per resource
+  (default `MDG_PRESENCE_DIRECTED_MAX` 1024); staging buffers `MDG_SRV_IN_CAP`
+  16 KiB, `MDG_SRV_OUT_CAP` 256 KiB, `MDG_SRV_XM_OUT_CAP` 64 KiB
+  (`mdg_conn_deliver` drops and error-logs a stanza that still does not fit
+  instead of closing the recipient).
+- **Roadmap/reference:** `../Research/2026-12-26-madrigal-skeleton-design.md`
+  (base behavior spec and §11 roadmap); `../Research/2026-12-26-madrigal-roster-design.md`
+  (roster store schema v3 + roster IQ slice);
+  `../Research/2026-12-27-madrigal-presence-design.md` (presence/subscription
+  flows, now implemented; plan `../Research/2026-12-27-madrigal-presence-plan.md`).
+  Still later: messaging/MAM, MUC, S2S, disco, virtual hosting, EXTERNAL/mTLS,
+  self-registration, config-in-DB, SM resumption, roster versioning,
+  pre-approval, offline presence, worker pool, io_uring/IOCP backends,
+  client/admin tool, fuzzing, packaging, policy enforcement.
