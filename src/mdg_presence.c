@@ -12,13 +12,109 @@
 
 #define MDG_PRESENCE_COMPONENT "mdg_presence"
 
+/* Small directed target lists stay a plain vector (linear scan); the
+   open-addressed set is built once the list crosses this threshold. */
+#define DIRECTED_SET_THRESHOLD 32u
+
 typedef struct mdg_presence_entry {
     int available;
     int priority;
     sp_node *last_presence;
     char **directed;
+    char **directed_set; /* open-addressed set of directed[] string pointers */
     size_t directed_count;
+    size_t directed_cap;     /* power of two, or 0 before first insert */
+    size_t directed_set_cap; /* power of two, or 0 while using linear scan */
 } mdg_presence_entry;
+
+static size_t directed_hash(const char *target)
+{
+    uint64_t h = UINT64_C(1469598103934665603);
+    const unsigned char *p = (const unsigned char *)target;
+
+    while (*p) {
+        h ^= (uint64_t)*p++;
+        h *= UINT64_C(1099511628211);
+    }
+    return (size_t)h;
+}
+
+static size_t directed_set_find(const mdg_presence_entry *e,
+                                const char *target)
+{
+    size_t mask;
+    size_t idx;
+
+    if (e->directed_set_cap == 0) {
+        return SIZE_MAX;
+    }
+    mask = e->directed_set_cap - 1;
+    idx = directed_hash(target) & mask;
+    while (e->directed_set[idx]) {
+        if (strcmp(e->directed_set[idx], target) == 0) {
+            return idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return SIZE_MAX;
+}
+
+static int directed_contains(const mdg_presence_entry *e, const char *target)
+{
+    size_t i;
+
+    if (e->directed_set_cap != 0) {
+        return directed_set_find(e, target) != SIZE_MAX;
+    }
+    for (i = 0; i < e->directed_count; i++) {
+        if (strcmp(e->directed[i], target) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int directed_set_grow(mdg_presence_entry *e)
+{
+    size_t need = e->directed_count + 1;
+    size_t new_cap;
+    char **new_set;
+    size_t i;
+
+    if (e->directed_set_cap != 0) {
+        new_cap = e->directed_set_cap * 2;
+        if (new_cap < e->directed_set_cap) {
+            return -1;
+        }
+    } else {
+        new_cap = 16;
+        while (new_cap / 2 < need) {
+            if (new_cap > SIZE_MAX / 2) {
+                return -1;
+            }
+            new_cap *= 2;
+        }
+    }
+    if (new_cap > SIZE_MAX / sizeof *new_set) {
+        return -1;
+    }
+    new_set = (char **)calloc(new_cap, sizeof *new_set);
+    if (!new_set) {
+        return -1;
+    }
+    for (i = 0; i < e->directed_count; i++) {
+        size_t idx = directed_hash(e->directed[i]) & (new_cap - 1);
+
+        while (new_set[idx]) {
+            idx = (idx + 1) & (new_cap - 1);
+        }
+        new_set[idx] = e->directed[i];
+    }
+    free(e->directed_set);
+    e->directed_set = new_set;
+    e->directed_set_cap = new_cap;
+    return 0;
+}
 
 static void entry_clear_directed(mdg_presence_entry *e)
 {
@@ -30,9 +126,13 @@ static void entry_clear_directed(mdg_presence_entry *e)
     for (i = 0; i < e->directed_count; i++) {
         free(e->directed[i]);
     }
+    free(e->directed_set);
     free(e->directed);
     e->directed = NULL;
+    e->directed_set = NULL;
     e->directed_count = 0;
+    e->directed_cap = 0;
+    e->directed_set_cap = 0;
 }
 
 static void entry_free(mdg_presence_entry *e)
@@ -893,15 +993,15 @@ static void sp_node_remove_attr(sp_node *node, const char *local)
 static int directed_add(mdg_presence *p, mdg_presence_entry *e,
                         const char *target)
 {
-    size_t i;
+    size_t idx;
+    size_t mask;
     size_t len;
+    size_t ncap;
     char *copy;
     char **grown;
 
-    for (i = 0; i < e->directed_count; i++) {
-        if (strcmp(e->directed[i], target) == 0) {
-            return 0;
-        }
+    if (directed_contains(e, target)) {
+        return 0;
     }
     if (e->directed_count >= p->directed_max) {
         mdg_log(MDG_LOG_DEBUG, MDG_PRESENCE_COMPONENT,
@@ -914,35 +1014,102 @@ static int directed_add(mdg_presence *p, mdg_presence_entry *e,
         return -1;
     }
     memcpy(copy, target, len);
-    grown = realloc(e->directed,
-                    (e->directed_count + 1) * sizeof *grown);
-    if (!grown) {
-        free(copy);
-        return -1;
+    if (e->directed_count == e->directed_cap) {
+        ncap = e->directed_cap ? e->directed_cap * 2 : 8;
+        if (ncap < e->directed_cap || ncap > SIZE_MAX / sizeof *grown) {
+            free(copy);
+            return -1;
+        }
+        grown = realloc(e->directed, ncap * sizeof *grown);
+        if (!grown) {
+            free(copy);
+            return -1;
+        }
+        e->directed = grown;
+        e->directed_cap = ncap;
     }
-    e->directed = grown;
+    if (e->directed_set_cap == 0) {
+        if (e->directed_count + 1 > DIRECTED_SET_THRESHOLD &&
+            directed_set_grow(e) != 0) {
+            free(copy);
+            return -1;
+        }
+    } else if (e->directed_count + 1 > e->directed_set_cap / 2) {
+        if (directed_set_grow(e) != 0) {
+            free(copy);
+            return -1;
+        }
+    }
+    if (e->directed_set_cap != 0) {
+        mask = e->directed_set_cap - 1;
+        idx = directed_hash(target) & mask;
+        while (e->directed_set[idx]) {
+            idx = (idx + 1) & mask;
+        }
+        e->directed_set[idx] = copy;
+    }
     e->directed[e->directed_count++] = copy;
     return 0;
 }
 
 static void directed_remove(mdg_presence_entry *e, const char *target)
 {
-    size_t i;
+    size_t slot = SIZE_MAX;
+    size_t i = 0;
+    char *ptr = NULL;
 
-    for (i = 0; i < e->directed_count; i++) {
-        if (strcmp(e->directed[i], target) == 0) {
-            free(e->directed[i]);
-            if (i + 1 < e->directed_count) {
-                memmove(&e->directed[i], &e->directed[i + 1],
-                        (e->directed_count - i - 1) * sizeof e->directed[0]);
-            }
-            e->directed_count--;
-            if (e->directed_count == 0) {
-                free(e->directed);
-                e->directed = NULL;
-            }
+    if (e->directed_set_cap != 0) {
+        slot = directed_set_find(e, target);
+        if (slot == SIZE_MAX) {
             return;
         }
+        ptr = e->directed_set[slot];
+        for (i = 0; i < e->directed_count; i++) {
+            if (e->directed[i] == ptr) {
+                break;
+            }
+        }
+    } else {
+        for (i = 0; i < e->directed_count; i++) {
+            if (strcmp(e->directed[i], target) == 0) {
+                ptr = e->directed[i];
+                break;
+            }
+        }
+    }
+    if (i == e->directed_count) {
+        return;
+    }
+    free(ptr);
+    if (i + 1 < e->directed_count) {
+        memmove(&e->directed[i], &e->directed[i + 1],
+                (e->directed_count - i - 1) * sizeof e->directed[0]);
+    }
+    e->directed_count--;
+    if (slot != SIZE_MAX) {
+        size_t mask = e->directed_set_cap - 1;
+        size_t hole = slot;
+        size_t k = (hole + 1) & mask;
+
+        while (e->directed_set[k]) {
+            char *cur = e->directed_set[k];
+            size_t home = directed_hash(cur) & mask;
+
+            if (((hole - home) & mask) < ((k - home) & mask)) {
+                e->directed_set[hole] = cur;
+                hole = k;
+            }
+            k = (k + 1) & mask;
+        }
+        e->directed_set[hole] = NULL;
+    }
+    if (e->directed_count == 0) {
+        free(e->directed);
+        e->directed = NULL;
+        free(e->directed_set);
+        e->directed_set = NULL;
+        e->directed_cap = 0;
+        e->directed_set_cap = 0;
     }
 }
 
@@ -1091,7 +1258,6 @@ static int full_directed_authorized(mdg_presence *p,
 {
     mdg_session *s = mdg_registry_find_active(p->registry, full);
     mdg_presence_entry *e;
-    size_t i;
 
     if (!s) {
         return 0;
@@ -1100,13 +1266,8 @@ static int full_directed_authorized(mdg_presence *p,
     if (!e || !e->available) {
         return 0;
     }
-    for (i = 0; i < e->directed_count; i++) {
-        if (strcmp(e->directed[i], sender->bare) == 0 ||
-            strcmp(e->directed[i], sender->full) == 0) {
-            return 1;
-        }
-    }
-    return 0;
+    return directed_contains(e, sender->bare) ||
+           directed_contains(e, sender->full);
 }
 
 /* ---- subscription state and output helpers ----------------------------- */

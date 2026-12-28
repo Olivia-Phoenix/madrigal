@@ -41,8 +41,10 @@ are linked PRIVATE.
   serialized-size budgets, removal delegation),
   `mdg_presence.[ch]` (RAM-only per-session presence state, RFC 6121 presence
   rules and Appendix A subscription transitions, pending re-delivery, removal
-  side effects, read-only target/status queries `mdg_presence_bare_targets`
-  (MOST/ALL) and `mdg_presence_session_status`),
+  side effects, directed target list with geometric vector growth and a hashed
+  membership set above 32 targets, read-only target/status queries
+  `mdg_presence_bare_targets` (MOST/ALL) and
+  `mdg_presence_session_status`),
   `mdg_message.[ch]` (message validation, RFC 6121 §8.5 routing, two-account
   archiving in one write transaction, offline store and bounded offline
   delivery step), `mdg_router.[ch]` (pure IQ routing/error rules,
@@ -54,8 +56,9 @@ are linked PRIVATE.
   keys). Test-only `mdg_test_template.[ch]` builds seeded auth / migrated
   persistence SQLite templates once per process and copies them per fixture.
   `bench/bench_registry.c` is the black-box registry benchmark;
-  `bench/bench_recipient_list.c` and `bench/bench_out.c` are GCC/Clang-only
-  microbenchmarks of the presence `recipient_list` helpers and the `mdg_out`
+  `bench/bench_recipient_list.c`, `bench/bench_directed_list.c` and
+  `bench/bench_out.c` are GCC/Clang-only microbenchmarks of the presence
+  `recipient_list` helpers, the directed target list helpers and the `mdg_out`
   append list (all built only with `-DMDG_BUILD_BENCHMARKS=ON`, not registered
   with CTest).
 - **Presets/options:** `linux-debug`, `linux-release` (asserts on), `linux-asan`,

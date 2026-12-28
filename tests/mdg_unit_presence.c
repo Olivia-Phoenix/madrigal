@@ -3265,6 +3265,113 @@ static void test_directed_limits_and_targets(void)
     fixture_destroy(&f);
 }
 
+static void test_directed_large_set(void)
+{
+    enum { N = 40, DROP = 17 };
+    fixture f;
+    mdg_out res;
+    mdg_session *caps[N];
+    int conns[N];
+    size_t i;
+
+    /* Exercises the hashed representation above the direct-list threshold:
+     * build past the threshold, reject a duplicate, remove one target, and
+     * confirm session-end delivery preserves the remaining insertion order. */
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    memset(caps, 0, sizeof caps);
+    memset(conns, 0, sizeof conns);
+    for (i = 0; i < N; i++) {
+        char resource[32];
+        mdg_session *old = NULL;
+        int n;
+
+        n = snprintf(resource, sizeof resource, "r%lularge",
+                     (unsigned long)(i + 1));
+        CHECK(n > 0 && (size_t)n < sizeof resource);
+        CHECK(mdg_registry_bind(f.reg, "carol", "example.test", resource,
+                                &conns[i], NULL, NULL, &caps[i],
+                                &old) == MDG_BIND_OK);
+        CHECK(caps[i] != NULL && old == NULL);
+        if (!caps[i]) {
+            break;
+        }
+        mdg_session_activate(caps[i]);
+        CHECK(presence_handle_xml(&f, caps[i], "<presence/>", &res) == 0);
+        mdg_out_free(&res);
+    }
+    make_available(&f, f.alice_r1);
+    for (i = 0; i < N && caps[i]; i++) {
+        char xml[96];
+        int n;
+
+        n = snprintf(xml, sizeof xml,
+                     "<presence to='carol@example.test/%s'/>",
+                     caps[i]->resource);
+        CHECK(n > 0 && (size_t)n < sizeof xml);
+        CHECK(presence_handle_xml(&f, f.alice_r1, xml, &res) == 0);
+        CHECK(res.count == 1);
+        if (res.count == 1) {
+            CHECK(res.items[0].conn == &conns[i]);
+        }
+        mdg_out_free(&res);
+    }
+    if (caps[0]) {
+        char xml[96];
+        int n;
+
+        n = snprintf(xml, sizeof xml,
+                     "<presence to='carol@example.test/%s'/>",
+                     caps[0]->resource);
+        CHECK(n > 0 && (size_t)n < sizeof xml);
+        CHECK(presence_handle_xml(&f, f.alice_r1, xml, &res) == 0);
+        CHECK(res.count == 1);
+        mdg_out_free(&res);
+    }
+    if (caps[DROP]) {
+        char xml[128];
+        int n;
+
+        n = snprintf(xml, sizeof xml,
+                     "<presence type='unavailable'"
+                     " to='carol@example.test/%s'/>",
+                     caps[DROP]->resource);
+        CHECK(n > 0 && (size_t)n < sizeof xml);
+        CHECK(presence_handle_xml(&f, f.alice_r1, xml, &res) == 0);
+        CHECK(res.count == 1);
+        mdg_out_free(&res);
+    }
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, f.alice_r1, &res) == 0);
+    CHECK(res.count == N - 1);
+    if (res.count == N - 1) {
+        size_t j;
+
+        for (j = 0; j < res.count; j++) {
+            size_t expected = j < DROP ? j : j + 1;
+            int matched = -1;
+            size_t idx;
+
+            for (idx = 0; idx < N; idx++) {
+                if (res.items[j].conn == &conns[idx]) {
+                    matched = (int)idx;
+                    break;
+                }
+            }
+            CHECK(matched == (int)expected);
+        }
+    }
+    mdg_out_free(&res);
+    for (i = 0; i < N && caps[i]; i++) {
+        mdg_registry_release(f.reg, caps[i]);
+        mdg_session_free(caps[i]);
+    }
+    fixture_destroy(&f);
+}
+
 static void test_probe_bare_and_full(void)
 {
     fixture f;
@@ -5677,6 +5784,7 @@ int main(void)
     test_directed_available_unavailable();
     test_directed_self();
     test_directed_limits_and_targets();
+    test_directed_large_set();
     test_probe_bare_and_full();
     test_probe_self();
     test_probe_errors();

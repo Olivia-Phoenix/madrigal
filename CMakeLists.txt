@@ -219,6 +219,21 @@ if(MDG_BUILD_BENCHMARKS)
         target_link_options(bench_recipient_list PRIVATE -Wl,--gc-sections)
         mdg_enable_warnings(bench_recipient_list)
 
+        add_executable(bench_directed_list bench/bench_directed_list.c)
+        target_include_directories(bench_directed_list PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${XMPP_CONNECTION_DIR}/include
+            ${XMPP_AUTH_DIR}/include
+            ${XMPP_PLATFORM_DIR}/include
+            ${XMPP_PERSISTENCE_DIR}/include
+            ${XMPP_I18N_DIR}/include
+            ${OP_HASHTABLE_DIR}/include
+            ${_mdg_ws}/StanzaParser/include
+            ${_mdg_ws}/StanzaGenerator/include)
+        target_compile_options(bench_directed_list PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(bench_directed_list PRIVATE -Wl,--gc-sections)
+        mdg_enable_warnings(bench_directed_list)
+
         add_executable(bench_out bench/bench_out.c)
         target_include_directories(bench_out PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
