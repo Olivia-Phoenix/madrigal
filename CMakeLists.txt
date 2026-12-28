@@ -184,4 +184,14 @@ if(MDG_BUILD_TESTS)
         MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
     mdg_enable_warnings(test_mdg_presence_it)
     add_test(NAME mdg_presence_it COMMAND test_mdg_presence_it)
+
+    add_executable(test_mdg_message_it tests/mdg_it_message.c tests/mdg_test_client.c
+        tests/mdg_test_support.c tests/mdg_test_template.c)
+    target_link_libraries(test_mdg_message_it PRIVATE madrigal_core xmpp_persistence
+        xmppconnection xmpp_auth xmpp_platform xmpp_i18n op_hashtable)
+    target_compile_definitions(test_mdg_message_it PRIVATE
+        MDG_BINARY="$<TARGET_FILE:madrigald>"
+        MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
+    mdg_enable_warnings(test_mdg_message_it)
+    add_test(NAME mdg_message_it COMMAND test_mdg_message_it)
 endif()

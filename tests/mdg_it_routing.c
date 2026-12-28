@@ -916,10 +916,12 @@ static void test_errors(void)
                 healthy_exchange(a, b, "after address errors", "h8", "8",
                                  "9");
 
-                /* 11. message is dropped silently (presence is covered by
-                 * presence_it). */
+                /* 11. Body-bearing chat to admin has no available resource,
+                 * so it is stored offline for admin and never reaches b;
+                 * the sender receives no reply. */
                 send_message(a, "drop message", "admin@example.test");
                 expect_no_stanza(b, "drop target", 250);
+                expect_no_stanza(a, "drop sender", 250);
                 CHECK(mdg_tc_is_ready(a));
                 CHECK(!mdg_tc_had_error(a));
                 healthy_exchange(a, b, "after drop", "h11", "10", "11");

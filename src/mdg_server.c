@@ -13,6 +13,7 @@
 #include "mdg_auth.h"
 #include "mdg_jid.h"
 #include "mdg_log.h"
+#include "mdg_message.h"
 #include "mdg_presence.h"
 #include "mdg_registry.h"
 #include "mdg_roster.h"
@@ -36,6 +37,9 @@
 #define MDG_SRV_IN_CAP 16384u
 #define MDG_SRV_OUT_CAP (256u * 1024u)
 #define MDG_SRV_XM_OUT_CAP (64u * 1024u)
+#define MDG_SRV_OFFLINE_LOW_WATER 16384u
+#define MDG_SRV_OFFLINE_BATCH_ITEMS 16u
+#define MDG_SRV_OFFLINE_BATCH_BYTES 24576u
 #define MDG_SRV_MAX_FILE (1024u * 1024u)
 #define MDG_SRV_DRAIN_MS 2000u
 #define MDG_SRV_WRITE_STALL_MS 5000u
@@ -73,6 +77,7 @@ struct mdg_conn {
     int draining;
     int close_submitted;
     int needs_drive;
+    int offline_drain;
     int read_again; /* transport read returned would-block in this drive */
     uint64_t write_blocked_ms; /* nonzero while the out queue is at cap */
     uint64_t drain_deadline_ms; /* nonzero while draining toward a close */
@@ -90,6 +95,7 @@ struct mdg_server {
     mdg_router router;
     mdg_roster roster;
     mdg_presence presence;
+    mdg_message messages;
     xm_tls *tls;
     xm_rng *rng;
     xp_io *loop;
@@ -275,6 +281,7 @@ static void mdg_conn_submit_close(mdg_conn *c)
     mdg_conn_cancel_timer(c);
     c->out_off = 0;
     c->out_len = 0;
+    c->offline_drain = 0;
     c->close_submitted = 1;
     if (c->stream) {
         xp_io_error e = xp_io_close(c->srv->loop, c->stream, c);
@@ -366,6 +373,7 @@ static void mdg_conn_try_recv(mdg_conn *c)
 
 static void mdg_conn_release_session(mdg_conn *c)
 {
+    c->offline_drain = 0;
     if (c->session) {
         mdg_out out;
         size_t i;
@@ -390,6 +398,7 @@ static void mdg_conn_release_session(mdg_conn *c)
 
 static void mdg_conn_force_close(mdg_conn *c, const char *reason)
 {
+    c->offline_drain = 0;
     if (c->close_submitted) {
         return;
     }
@@ -408,6 +417,7 @@ static void mdg_conn_force_close(mdg_conn *c, const char *reason)
 
 static void mdg_conn_finalize_closed(mdg_conn *c)
 {
+    c->offline_drain = 0;
     if (c->xm) {
         xm_destroy(c->xm);
         c->xm = NULL;
@@ -418,6 +428,48 @@ static void mdg_conn_finalize_closed(mdg_conn *c)
     c->draining = 1;
     mdg_conn_arm_drain_deadline(c);
     mdg_conn_drain_step(c);
+}
+
+static void mdg_conn_drain_offline(mdg_conn *c)
+{
+    mdg_server *srv = c->srv;
+
+    while (c->offline_drain && c->session && c->xm && !c->xm_closed &&
+           !c->draining && !c->close_submitted &&
+           xm_out_pending(c->xm) + c->out_len < MDG_SRV_OFFLINE_LOW_WATER) {
+        int avail = 0, prio = 0, has_more = 0, rc;
+        mdg_out out;
+        size_t i, count;
+
+        if (!mdg_presence_session_status(&srv->presence, c->session, &avail,
+                                         &prio) ||
+            !avail || prio < 0) {
+            c->offline_drain = 0;
+            break;
+        }
+        memset(&out, 0, sizeof out);
+        rc = mdg_message_offline_step(&srv->messages, c->session,
+                                      MDG_SRV_OFFLINE_BATCH_ITEMS,
+                                      MDG_SRV_OFFLINE_BATCH_BYTES, &out,
+                                      &has_more);
+        if (rc != 0) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "offline message step failed");
+            mdg_out_free(&out);
+            c->offline_drain = 0;
+            break;
+        }
+        count = out.count;
+        for (i = 0; i < count; i++) {
+            mdg_conn_deliver((mdg_conn *)out.items[i].conn,
+                             out.items[i].stanza);
+        }
+        mdg_out_free(&out);
+        if (!has_more) {
+            c->offline_drain = 0;
+            break;
+        }
+    }
 }
 
 static void mdg_conn_schedule(mdg_conn *c)
@@ -445,6 +497,7 @@ static void mdg_conn_schedule(mdg_conn *c)
         mdg_conn_force_close(c, "transport error");
         return;
     }
+    mdg_conn_drain_offline(c);
     now = xp_io_now_ms(c->srv->loop);
     if (c->drain_deadline_ms == 0) {
         if (c->out_len < c->out_cap) {
@@ -780,12 +833,44 @@ static void mdg_conn_event(void *user, const xm_event *ev)
             strcmp(ev->root->local, "presence") == 0) {
             mdg_out out;
             size_t i;
+            int was_avail = 0, was_prio = 0;
 
             memset(&out, 0, sizeof out);
+            (void)mdg_presence_session_status(&srv->presence, c->session,
+                                              &was_avail, &was_prio);
+            (void)was_prio;
             if (mdg_presence_handle(&srv->presence, c->session, ev->root,
                                     &out) != 0) {
                 mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                         "presence handling failed");
+            } else {
+                int now_avail = 0, now_prio = 0;
+
+                for (i = 0; i < out.count; i++) {
+                    mdg_conn_deliver((mdg_conn *)out.items[i].conn,
+                                     out.items[i].stanza);
+                }
+                if (mdg_presence_session_status(&srv->presence, c->session,
+                                                &now_avail, &now_prio) &&
+                    !was_avail && now_avail && now_prio >= 0) {
+                    c->offline_drain = 1;
+                    c->needs_drive = 1;
+                }
+            }
+            mdg_out_free(&out);
+            break;
+        }
+        if (ev->root && ev->root->ns &&
+            strcmp(ev->root->ns, "jabber:client") == 0 && ev->root->local &&
+            strcmp(ev->root->local, "message") == 0) {
+            mdg_out out;
+            size_t i;
+
+            memset(&out, 0, sizeof out);
+            if (mdg_message_handle(&srv->messages, c->session, ev->root,
+                                   &out) != 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "message handling failed");
             } else {
                 for (i = 0; i < out.count; i++) {
                     mdg_conn_deliver((mdg_conn *)out.items[i].conn,
@@ -1243,6 +1328,8 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
     mdg_presence_init(&srv->presence, store, db, srv->registry, &srv->roster,
                       srv->cfg.domain);
     mdg_roster_set_presence(&srv->roster, &srv->presence);
+    mdg_message_init(&srv->messages, store, db, srv->registry, &srv->presence,
+                     srv->cfg.domain);
 
     if (mdg_read_pem_file(cfg->ca, "ca", &ca, &ca_len, err, err_cap) != 0 ||
         mdg_read_pem_file(cfg->cert, "cert", &cert, &cert_len, err,
