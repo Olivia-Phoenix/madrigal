@@ -240,6 +240,525 @@ static sg_node *build_fin_iq(const char *id, const char *from, const char *to,
     return iq;
 }
 
+/* ---- query parsing ------------------------------------------------------ */
+
+typedef struct {
+    char with_buf[MDG_JID_MAX];
+    bool has_with;
+    bool has_start;
+    int64_t start_ms;
+    bool has_end;
+    int64_t end_ms; /* already end + 1 ms (store end is exclusive) */
+    const char *filter_after_id;
+    const char *filter_before_id;
+    const char **filter_ids;
+    size_t filter_id_count;
+    const char *rsm_after;
+    const char *rsm_before;
+    bool rsm_last_page;
+    size_t limit;
+    bool flip_page;
+} mam_query_spec;
+
+static void mam_spec_init(mam_query_spec *s)
+{
+    memset(s, 0, sizeof *s);
+    s->limit = MDG_MAM_PAGE_MAX_DEFAULT;
+}
+
+static void mam_spec_free(mam_query_spec *s)
+{
+    if (!s) {
+        return;
+    }
+    free((void *)s->filter_ids);
+    memset(s, 0, sizeof *s);
+}
+
+static int parse_digits(const char *s, size_t n, unsigned *out)
+{
+    size_t i;
+    unsigned v = 0;
+
+    for (i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') {
+            return -1;
+        }
+        v = v * 10u + (unsigned)(s[i] - '0');
+    }
+    *out = v;
+    return 0;
+}
+
+static int is_leap_year(int y)
+{
+    return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+
+static int days_in_month(int y, unsigned m)
+{
+    static const int days[12] = {31, 28, 31, 30, 31, 30,
+                                 31, 31, 30, 31, 30, 31};
+
+    if (m == 2 && is_leap_year(y)) {
+        return 29;
+    }
+    return days[m - 1];
+}
+
+static int64_t days_from_civil(int y, unsigned m, unsigned d)
+{
+    int64_t yy = y;
+    int64_t era;
+    unsigned yoe;
+    unsigned doy;
+    unsigned doe;
+
+    yy -= m <= 2;
+    era = (yy >= 0 ? yy : yy - 399) / 400;
+    yoe = (unsigned)(yy - era * 400);
+    doy = (153u * (m + (m > 2 ? (unsigned)-3 : 9u)) + 2u) / 5u + d - 1u;
+    doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+/* XEP-0082 DateTime: YYYY-MM-DDThh:mm:ss[.fff](Z|+-hh:mm) -> UTC ms. */
+static int mam_parse_datetime(const char *text, int64_t *out_ms)
+{
+    unsigned year, mon, day, hour, min, sec;
+    unsigned fh, fm;
+    int64_t days, ms;
+    int frac_ms = 0;
+    int sign = 0;
+    size_t i;
+
+    if (!text || strlen(text) < 20) {
+        return -1;
+    }
+    if (parse_digits(text, 4, &year) != 0 || text[4] != '-' ||
+        parse_digits(text + 5, 2, &mon) != 0 || text[7] != '-' ||
+        parse_digits(text + 8, 2, &day) != 0 || text[10] != 'T' ||
+        parse_digits(text + 11, 2, &hour) != 0 || text[13] != ':' ||
+        parse_digits(text + 14, 2, &min) != 0 || text[16] != ':' ||
+        parse_digits(text + 17, 2, &sec) != 0) {
+        return -1;
+    }
+    i = 19;
+    if (text[i] == '.') {
+        size_t digits = 0;
+        int mult = 100;
+
+        i++;
+        while (text[i] >= '0' && text[i] <= '9') {
+            if (digits == 3) {
+                return -1;
+            }
+            frac_ms += (int)(text[i] - '0') * mult;
+            mult /= 10;
+            digits++;
+            i++;
+        }
+        if (digits == 0) {
+            return -1;
+        }
+    }
+    if (text[i] == 'Z') {
+        i++;
+    } else if (text[i] == '+' || text[i] == '-') {
+        sign = text[i] == '+' ? 1 : -1;
+        if (parse_digits(text + i + 1, 2, &fh) != 0 ||
+            text[i + 3] != ':' ||
+            parse_digits(text + i + 4, 2, &fm) != 0 || fh > 23 || fm > 59) {
+            return -1;
+        }
+        i += 6;
+    } else {
+        return -1;
+    }
+    if (text[i] != '\0') {
+        return -1;
+    }
+    if (mon < 1 || mon > 12 || day < 1 ||
+        day > (unsigned)days_in_month((int)year, mon) || hour > 23 ||
+        min > 59 || sec > 59) {
+        return -1;
+    }
+    days = days_from_civil((int)year, mon, day);
+    ms = (((days * 24 + (int64_t)hour) * 60 + (int64_t)min) * 60 +
+          (int64_t)sec) * 1000 + frac_ms;
+    if (sign > 0) {
+        ms -= ((int64_t)fh * 60 + (int64_t)fm) * 60000;
+    } else if (sign < 0) {
+        ms += ((int64_t)fh * 60 + (int64_t)fm) * 60000;
+    }
+    *out_ms = ms;
+    return 0;
+}
+
+static int rsm_child_ok(const sp_node *c)
+{
+    if (c->attr_count != 0 || c->child_count != 0) {
+        return 0;
+    }
+    if (!c->ns || strcmp(c->ns, MDG_MAM_RSM_NS) != 0 || !c->local) {
+        return 0;
+    }
+    return 1;
+}
+
+static int mam_parse_rsm(const sp_node *set, mam_query_spec *s)
+{
+    size_t i;
+    int seen_max = 0;
+    int seen_after = 0;
+    int seen_before = 0;
+
+    if (set->attr_count != 0) {
+        return -1;
+    }
+    if (set->child_count > 0 && !set->children) {
+        return -1;
+    }
+    for (i = 0; i < set->child_count; i++) {
+        const sp_node *c = &set->children[i];
+        const char *text;
+
+        if (!rsm_child_ok(c)) {
+            return -1;
+        }
+        text = c->text ? c->text : "";
+        if (strcmp(c->local, "max") == 0) {
+            size_t j;
+            size_t val = 0;
+
+            if (seen_max || text[0] == '\0') {
+                return -1;
+            }
+            seen_max = 1;
+            for (j = 0; text[j] != '\0'; j++) {
+                if (text[j] < '0' || text[j] > '9') {
+                    return -1;
+                }
+                if (val <= MDG_MAM_PAGE_LIMIT_MAX) {
+                    val = val * 10u + (size_t)(text[j] - '0');
+                }
+            }
+            if (val == 0) {
+                return -1;
+            }
+            if (val > MDG_MAM_PAGE_LIMIT_MAX) {
+                val = MDG_MAM_PAGE_LIMIT_MAX;
+            }
+            s->limit = val;
+        } else if (strcmp(c->local, "after") == 0) {
+            if (seen_after || text[0] == '\0') {
+                return -1;
+            }
+            seen_after = 1;
+            s->rsm_after = text;
+        } else if (strcmp(c->local, "before") == 0) {
+            if (seen_before) {
+                return -1;
+            }
+            seen_before = 1;
+            if (text[0] == '\0') {
+                s->rsm_last_page = true;
+            } else {
+                s->rsm_before = text;
+            }
+        } else {
+            return -1;
+        }
+    }
+    if (s->rsm_after && (s->rsm_before || s->rsm_last_page)) {
+        return -1;
+    }
+    return 0;
+}
+
+static void free_strv(const char **v)
+{
+    free((void *)v);
+}
+
+static int form_field_attr_ok(const sp_node *field, const char **var)
+{
+    size_t i;
+    const char *v = NULL;
+
+    *var = NULL;
+    if (field->attr_count > 0 && !field->attrs) {
+        return -1;
+    }
+    for (i = 0; i < field->attr_count; i++) {
+        const sp_attr *a = &field->attrs[i];
+        const char *ans = a->ns ? a->ns : "";
+
+        if (ans[0] != '\0' || !a->local) {
+            return -1;
+        }
+        if (strcmp(a->local, "var") == 0 && !v) {
+            v = a->value;
+        } else if (strcmp(a->local, "type") == 0) {
+            /* echoed field type from the discovery form; ignored */
+        } else {
+            return -1;
+        }
+    }
+    if (!v || v[0] == '\0') {
+        return -1;
+    }
+    *var = v;
+    return 0;
+}
+
+static int collect_values(const sp_node *field, const char ***out,
+                          size_t *out_count)
+{
+    const char **vals = NULL;
+    size_t count = 0;
+    size_t i;
+
+    if (field->child_count > 0 && !field->children) {
+        return -1;
+    }
+    for (i = 0; i < field->child_count; i++) {
+        const sp_node *c = &field->children[i];
+        const char **grown;
+
+        if (!c->ns || strcmp(c->ns, MDG_MAM_DATA_NS) != 0 || !c->local ||
+            strcmp(c->local, "value") != 0 || c->attr_count != 0 ||
+            c->child_count != 0) {
+            free_strv(vals);
+            return -1;
+        }
+        grown = realloc((void *)vals, (count + 1) * sizeof *grown);
+        if (!grown) {
+            free_strv(vals);
+            return -1;
+        }
+        vals = grown;
+        vals[count++] = c->text ? c->text : "";
+    }
+    if (count == 0) {
+        free_strv(vals);
+        return -1;
+    }
+    *out = vals;
+    *out_count = count;
+    return 0;
+}
+
+enum {
+    FF_FORM_TYPE = 1 << 0,
+    FF_WITH = 1 << 1,
+    FF_START = 1 << 2,
+    FF_END = 1 << 3,
+    FF_AFTER_ID = 1 << 4,
+    FF_BEFORE_ID = 1 << 5,
+    FF_IDS = 1 << 6
+};
+
+static int form_field_bit(const char *var)
+{
+    if (strcmp(var, "FORM_TYPE") == 0) {
+        return FF_FORM_TYPE;
+    }
+    if (strcmp(var, "with") == 0) {
+        return FF_WITH;
+    }
+    if (strcmp(var, "start") == 0) {
+        return FF_START;
+    }
+    if (strcmp(var, "end") == 0) {
+        return FF_END;
+    }
+    if (strcmp(var, "after-id") == 0) {
+        return FF_AFTER_ID;
+    }
+    if (strcmp(var, "before-id") == 0) {
+        return FF_BEFORE_ID;
+    }
+    if (strcmp(var, "ids") == 0) {
+        return FF_IDS;
+    }
+    return 0;
+}
+
+static int mam_parse_form(const sp_node *x, mam_query_spec *s)
+{
+    const char *type;
+    size_t i;
+    unsigned seen = 0;
+
+    if (x->attr_count > 0 && !x->attrs) {
+        return -1;
+    }
+    type = mdg_sp_attr(x, "type");
+    if (!type || strcmp(type, "submit") != 0) {
+        return -1;
+    }
+    for (i = 0; i < x->attr_count; i++) {
+        const sp_attr *a = &x->attrs[i];
+        const char *ans = a->ns ? a->ns : "";
+
+        if (ans[0] != '\0' || !a->local || strcmp(a->local, "type") != 0) {
+            return -1;
+        }
+    }
+    if (x->child_count > 0 && !x->children) {
+        return -1;
+    }
+    for (i = 0; i < x->child_count; i++) {
+        const sp_node *f = &x->children[i];
+        const char *var = NULL;
+        const char **vals = NULL;
+        size_t val_count = 0;
+        int bit;
+
+        if (!f->ns || strcmp(f->ns, MDG_MAM_DATA_NS) != 0 || !f->local ||
+            strcmp(f->local, "field") != 0) {
+            return -1;
+        }
+        if (form_field_attr_ok(f, &var) != 0) {
+            return -1;
+        }
+        bit = form_field_bit(var);
+        if (bit == 0 || (seen & (unsigned)bit)) {
+            return -1;
+        }
+        seen |= (unsigned)bit;
+        if (collect_values(f, &vals, &val_count) != 0) {
+            return -1;
+        }
+        if (bit != FF_IDS && val_count != 1) {
+            free_strv(vals);
+            return -1;
+        }
+        switch (bit) {
+        case FF_FORM_TYPE:
+            if (strcmp(vals[0], MDG_MAM_NS) != 0) {
+                free_strv(vals);
+                return -1;
+            }
+            break;
+        case FF_WITH: {
+            mdg_jid jid;
+
+            if (vals[0][0] == '\0' ||
+                mdg_jid_parse(vals[0], &jid) != MDG_JID_OK ||
+                !jid.has_localpart || jid.has_resource) {
+                free_strv(vals);
+                return -1;
+            }
+            memcpy(s->with_buf, jid.bare, sizeof s->with_buf);
+            s->has_with = true;
+            break;
+        }
+        case FF_START:
+        case FF_END: {
+            int64_t ms;
+
+            if (vals[0][0] == '\0' ||
+                mam_parse_datetime(vals[0], &ms) != 0) {
+                free_strv(vals);
+                return -1;
+            }
+            if (bit == FF_START) {
+                s->has_start = true;
+                s->start_ms = ms;
+            } else {
+                s->has_end = true;
+                s->end_ms = ms + 1;
+            }
+            break;
+        }
+        case FF_AFTER_ID:
+            if (vals[0][0] == '\0') {
+                free_strv(vals);
+                return -1;
+            }
+            s->filter_after_id = vals[0];
+            break;
+        case FF_BEFORE_ID:
+            if (vals[0][0] == '\0') {
+                free_strv(vals);
+                return -1;
+            }
+            s->filter_before_id = vals[0];
+            break;
+        case FF_IDS: {
+            size_t j;
+
+            for (j = 0; j < val_count; j++) {
+                if (vals[j][0] == '\0') {
+                    free_strv(vals);
+                    return -1;
+                }
+            }
+            s->filter_ids = vals;
+            s->filter_id_count = val_count;
+            vals = NULL;
+            break;
+        }
+        default:
+            break;
+        }
+        free_strv(vals);
+    }
+    if ((seen & FF_FORM_TYPE) == 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int mam_parse_query(const sp_node *query, mam_query_spec *s)
+{
+    size_t i;
+    int seen_form = 0;
+    int seen_set = 0;
+    int seen_flip = 0;
+
+    mam_spec_init(s);
+    if (query->child_count > 0 && !query->children) {
+        return -1;
+    }
+    for (i = 0; i < query->child_count; i++) {
+        const sp_node *c = &query->children[i];
+        const char *cns = c->ns ? c->ns : "";
+        const char *clocal = c->local ? c->local : "";
+
+        if (strcmp(cns, MDG_MAM_DATA_NS) == 0 && strcmp(clocal, "x") == 0) {
+            if (seen_form) {
+                return -1;
+            }
+            seen_form = 1;
+            if (mam_parse_form(c, s) != 0) {
+                return -1;
+            }
+        } else if (strcmp(cns, MDG_MAM_RSM_NS) == 0 &&
+                   strcmp(clocal, "set") == 0) {
+            if (seen_set) {
+                return -1;
+            }
+            seen_set = 1;
+            if (mam_parse_rsm(c, s) != 0) {
+                return -1;
+            }
+        } else if ((cns[0] == '\0' || strcmp(cns, MDG_MAM_NS) == 0) &&
+                   strcmp(clocal, "flip-page") == 0) {
+            if (seen_flip || c->attr_count != 0 || c->child_count != 0) {
+                return -1;
+            }
+            seen_flip = 1;
+            s->flip_page = true;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /* ---- handlers ----------------------------------------------------------- */
 
 static int handle_query_set(mdg_mam *m, const mdg_session *sender,
@@ -251,26 +770,46 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
     xmp_archive_query q;
     xmp_archive_page page;
     xmp_status st;
+    mam_query_spec spec;
     sg_node *iq;
+    int rc;
 
-    (void)query;
-    memset(&q, 0, sizeof q);
     memset(&page, 0, sizeof page);
+    if (mam_parse_query(query, &spec) != 0) {
+        mam_spec_free(&spec);
+        return fail_with_error(out, sender, root, "modify", "bad-request",
+                               "mam query malformed");
+    }
+    memset(&q, 0, sizeof q);
+    q.with_jid = spec.has_with ? spec.with_buf : NULL;
+    q.has_start = spec.has_start;
+    q.start = spec.start_ms;
+    q.has_end = spec.has_end;
+    q.end = spec.end_ms;
+    q.filter_ids = (const char *const *)spec.filter_ids;
+    q.filter_id_count = spec.filter_id_count;
+    q.filter_after_id = spec.filter_after_id;
+    q.filter_before_id = spec.filter_before_id;
+    q.rsm_after = spec.rsm_after;
+    q.rsm_before = spec.rsm_before;
+    q.rsm_last_page = spec.rsm_last_page;
     q.include_groupchat = XMP_GC_EXCLUDE;
-    q.limit = MDG_MAM_PAGE_MAX_DEFAULT;
+    q.limit = spec.limit;
 
     xmp_error_clear(&err);
     st = xmp_read_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         log_store_error("read begin", st);
+        mam_spec_free(&spec);
         return fail_with_error(out, sender, root, "wait",
                                "internal-server-error", "mam read failed");
     }
     st = xmp_page(tx, sender->bare, &q, &page, &err);
     xmp_rollback(tx);
+    mam_spec_free(&spec);
     if (st != XMP_OK) {
         xmp_archive_page_free(&page);
-        if (st == XMP_NOT_FOUND) {
+        if (st == XMP_NOT_FOUND || st == XMP_INVALID_ARGUMENT) {
             return fail_with_error(out, sender, root, "cancel",
                                    "item-not-found", "mam cursor unknown");
         }
@@ -280,7 +819,8 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
     }
 
     iq = build_fin_iq(error_id(root), sender->bare, sender->full, NULL,
-                      page.complete, NULL, NULL);
+                      page.complete, page.has_items ? page.first_uid : NULL,
+                      page.has_items ? page.last_uid : NULL);
     xmp_archive_page_free(&page);
     if (!iq) {
         mdg_out_free(out);
@@ -291,9 +831,10 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
         mdg_out_free(out);
         return -1;
     }
+    rc = 0;
     mdg_log(MDG_LOG_DEBUG, MDG_MAM_COMPONENT, "serving mam query for %s",
             sender->full);
-    return 0;
+    return rc;
 }
 
 void mdg_mam_init(mdg_mam *m, xmp_persistence *store)
