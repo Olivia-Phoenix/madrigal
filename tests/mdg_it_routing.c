@@ -881,6 +881,11 @@ static void test_errors(void)
                        "3");
                 expect_error(a, "domain to", 3000, "cancel", "example.test",
                              afull, "s3", "service-unavailable", "3");
+                send_q(a, "domain to get", "get", "s4", NULL, "Example.TEST",
+                       "4");
+                expect_error(a, "domain to get", 3000, "cancel",
+                             "Example.TEST", afull, "s4",
+                             "service-unavailable", "4");
                 send_ping(a, "ping", "example.test", "ping1");
                 expect_ping_result(a, "ping", "ping1");
 

@@ -1029,13 +1029,21 @@ static void test_bare_and_domain_only_to(void)
     check_server(&res, "server_own_bare");
     mdg_router_result_free(&res);
 
-    /* Local domain-only: original raw to bytes are echoed as from. */
+    /* Local domain-only get/set: server-handled (disco/legacy server path). */
     CHECK(route_xml(&f.router, f.alice,
                     "<iq from='alice@example.test/ResA' to='Example.TEST'"
                     " id='bj4' type='set'/>",
                     &res) == 0);
-    check_error_shape(&res, &f, "cancel", "service-unavailable",
-                      "Example.TEST", "alice@example.test/ResA", "bj4");
+    check_server(&res, "server_domain");
+    mdg_router_result_free(&res);
+
+    CHECK(route_xml(&f.router, f.alice,
+                    "<iq from='alice@example.test/ResA' to='example.test'"
+                    " id='bj4g' type='get'>"
+                    "<query xmlns='http://jabber.org/protocol/disco#info'/>"
+                    "</iq>",
+                    &res) == 0);
+    check_server(&res, "server_domain");
     mdg_router_result_free(&res);
 
     /* result/error to local bare or domain-only are dropped. */
@@ -1049,6 +1057,13 @@ static void test_bare_and_domain_only_to(void)
     CHECK(route_xml(&f.router, f.alice,
                     "<iq from='alice@example.test/ResA' to='example.test'"
                     " id='bj6' type='error'/>",
+                    &res) == 0);
+    check_dropped(&res, NULL);
+    mdg_router_result_free(&res);
+
+    CHECK(route_xml(&f.router, f.alice,
+                    "<iq from='alice@example.test/ResA' to='example.test'"
+                    " id='bj6r' type='result'/>",
                     &res) == 0);
     check_dropped(&res, NULL);
     mdg_router_result_free(&res);

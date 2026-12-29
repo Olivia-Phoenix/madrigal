@@ -38,17 +38,20 @@ local 1:1 messaging with a durable offline archive
   when a recipient opted out), durable pending offline storage for body-bearing `normal`/`chat`,
   and bounded delivery on the recipient's next non-negative available presence
   with XEP-0203 `<delay/>`.
+- XEP-0030 service discovery for the server domain (`<domain>`) and the
+  requester's own account; domain-only IQs are dispatched to the server path.
 - Durable roster and message store in `madrigal_db` (`xmpp-persistence` schema
   v5); roster items, pending-subscription state, MAM preferences and message
   archives (including pending offline rows) survive server restart.
 - `madrigald` admin CLI for bootstrap and account creation/password reset.
 
 Out of scope for now: pre-approval (the `approved` attribute and RFC 6121
-§3.4), offline presence storage, roster versioning (XEP-0237), MAM query
-(`urn:xmpp:mam:2`), message carbons/receipts, MUC, S2S/federation, disco,
-self-registration, in-band commands, stream-management resumption,
-EXTERNAL/mTLS, virtual hosting, io_uring/IOCP proactor backends, worker pools,
-packaging and a command-line client. Live presence state is RAM-only; the
+§3.4), offline presence storage, roster versioning (XEP-0237),
+message carbons/receipts, S2S/federation, MUC service/room discovery (follows
+in the MUC discovery task), self-registration, in-band commands,
+stream-management resumption, EXTERNAL/mTLS, virtual hosting, io_uring/IOCP
+proactor backends, worker pools, packaging and a command-line client. Live
+presence state is RAM-only; the
 roster store persists `subscription`/`ask` and pending-subscription state, and
 the message store persists delivered and pending offline archive rows. See the
 roadmap in
@@ -108,7 +111,7 @@ cmake --preset win-debug; cmake --build --preset win-debug; ctest --preset win-d
 
 The whole workspace matrix is run with `../xmpp-build/scripts/run-tests.sh`
 (Linux) or `../xmpp-build/scripts/run-tests.ps1` (Windows); `madrigal` is the
-last runner item. The fifteen CTest targets are:
+last runner item. The twenty-one CTest targets are:
 
 | Test | Kind |
 | --- | --- |
@@ -122,11 +125,17 @@ last runner item. The fifteen CTest targets are:
 | `mdg_presence` | unit: presence broadcast/directed/probe rules, subscription transitions, priority, budgets and removal side effects |
 | `mdg_message` | unit: message validation/errors, RFC 6121 §8.5 routing, archive rows/stanza-ids, offline storage and `mdg_message_offline_step` |
 | `mdg_router` | unit: IQ routing, server-addressed classification and error table |
+| `mdg_mam` | unit: MAM query/filters/RSM/metadata, MAM preferences IQ and serialized budgets |
+| `mdg_disco` | unit: server/account disco#info and disco#items, validation, budgets and error shapes |
+| `mdg_muc` | unit: MUC rooms, configuration, moderation, groupchat reflection and room MAM |
 | `mdg_server_it` | integration: real loopback listeners, TLS, SASL, bind, shutdown |
 | `mdg_routing_it` | integration: end-to-end IQ routing between bound sessions |
 | `mdg_roster_it` | integration: roster IQ over loopback, multi-resource pushes, large roster and restart persistence |
 | `mdg_presence_it` | integration: presence and subscription flows over loopback, probes, errors, supersession and restart persistence |
 | `mdg_message_it` | integration: message exchange, priority/full-JID routing, offline store/delivery/restart, drain lifecycle, errors and archive rows on disk |
+| `mdg_mam_it` | integration: MAM queries, preferences and archive decisions over loopback and restart |
+| `mdg_muc_it` | integration: MUC rooms, configuration, groupchat, moderation and room MAM over loopback |
+| `mdg_disco_it` | integration: server/account service discovery and domain-only legacy errors over loopback |
 
 Focused run example: `ctest --preset linux-debug -R '^mdg_router$'`. The
 integration tests spawn the built `madrigald` on loopback with temporary auth
@@ -412,6 +421,30 @@ madrigald --config madrigal.conf
   at info, store/budget failures at error. Preferences are persisted in
   `madrigal_db` schema v5 and applied to future 1:1 sender/recipient archive
   decisions and offline delivery as described under Messaging.
+- **Service discovery (`http://jabber.org/protocol/disco#info` / `#items`,
+  XEP-0030):** a `get` with a direct disco `query` child is dispatched as
+  server-side IQ handling; validation requires `type='get'`, exactly one disco
+  `query` child (mixed or multiple IQ children and non-whitespace query text or
+  child elements -> `modify`/`bad-request`), and only the `node` attribute
+  (any `node` value -> `cancel`/`item-not-found`, other attributes ->
+  `modify`/`bad-request`). Errors use `from` = addressed entity JID, `to` =
+  sender full, and echo id and payload; results use the same from/to/id with a
+  bare `<query xmlns='...'/>` (no `node`). Server-domain disco#info returns
+  identity `category='server' type='im' name='<local domain>'` and features
+  `disco#info`, `disco#items`, `urn:xmpp:mam:2`, `urn:xmpp:mam:2#extended`,
+  `urn:xmpp:sid:0`, plus `urn:xmpp:mam:2#groupchat-available` only when MUC is
+  enabled; server-domain disco#items is empty or one item for the MUC domain
+  when MUC is enabled. Own-account disco#info returns identity
+  `category='account' type='registered'` and the same feature list;
+  own-account disco#items returns one `<item jid='<full>'/>` per active session
+  of the requester's bare JID sorted ascending by full JID. Results must
+  serialize within `MDG_DISCO_XML_MAX` (32768 bytes), else
+  `cancel`/`resource-constraint` with no partial result; successes log at debug
+  and rejects at info. Domain-only get/set IQs route to the server path; a
+  domain-only non-disco IQ keeps the legacy `cancel`/`service-unavailable`
+  error (`from` = raw `to`, `to` = sender full, echo id and payload).
+  `mdg_disco_handle_muc` is the declared MUC service/room entry point (a
+  temporary `service-unavailable` stub until the MUC discovery task).
 - **Presence (`jabber:client`):** presence from a bound active session may be
   available (no `type`), `unavailable`, `subscribe`, `subscribed`,
   `unsubscribe`, `unsubscribed` or `probe`; `type='error'` is dropped silently
@@ -585,7 +618,8 @@ madrigald --config madrigal.conf
   `MDG_ROSTER_GROUP_MAX` 1024 bytes, `MDG_ROSTER_GROUPS_MAX` 64,
   `MDG_ROSTER_ITEM_XML_MAX` 8192 bytes, `MDG_ROSTER_QUERY_XML_MAX` 32768
   bytes; MAM preferences `MDG_MAM_PREFS_MAX_JIDS` 64 per list and
-  `MDG_MAM_PREFS_XML_MAX` 32768 bytes serialized; presence
+  `MDG_MAM_PREFS_XML_MAX` 32768 bytes serialized; disco results
+  `MDG_DISCO_XML_MAX` 32768 bytes; presence
   `MDG_PRESENCE_XML_MAX` 32768 bytes and
   `MDG_PRESENCE_DIRECTED_MAX` 1024 directed targets per resource; message
   `MDG_MESSAGE_XML_MAX` 32768 bytes; offline drain low water
@@ -608,8 +642,12 @@ the presence and subscription slice is specified in
 and the 1:1 messaging and offline archive slice is specified in
 [`../Research/2026-12-27-madrigal-messaging-design.md`](../Research/2026-12-27-madrigal-messaging-design.md)
 (plan: [`../Research/2026-12-27-madrigal-messaging-plan.md`](../Research/2026-12-27-madrigal-messaging-plan.md)).
-The roster IQ slice, durable roster and message store (schema v4), local
-presence and subscription flows and local 1:1 messaging with offline archive
-are implemented; later slices cover MAM (`urn:xmpp:mam:2`), MUC, S2S, disco,
-virtual hosting, worker pool, io_uring/IOCP proactor backends, packaging,
-policy enforcement, pre-approval, offline presence and more.
+The roster IQ slice, durable roster and message store (schema v5), local
+presence and subscription flows, local 1:1 messaging with offline archive,
+MAM (`urn:xmpp:mam:2`) with XEP-0441 preferences, core MUC and server/account
+service discovery are implemented; see the MAM preferences and service
+discovery design
+[`../Research/2026-12-29-madrigal-mam-prefs-disco-design.md`](../Research/2026-12-29-madrigal-mam-prefs-disco-design.md).
+Later slices cover MUC service/room discovery completion, S2S, virtual hosting,
+worker pool, io_uring/IOCP proactor backends, packaging, policy enforcement,
+pre-approval, offline presence and more.

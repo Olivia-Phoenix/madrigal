@@ -47,6 +47,13 @@ are linked PRIVATE.
   before roster for `urn:xmpp:mam:2` `query`/`metadata`/`prefs` children;
   user-archive form includes `include-groupchat`; room-archive entry
   `mdg_mam_handle_archive` takes the archive id, wire `from` and room mode),
+  `mdg_disco.[ch]` (XEP-0030 service discovery: `mdg_disco_is_query`,
+  `mdg_disco_handle_server` for the configured local server domain and the
+  requester's own bare account with exact identity/feature/item sets,
+  `<feature var/>` order and sorted active-resource items via
+  `mdg_registry_visit_bare`; `MDG_DISCO_XML_MAX` 32768-byte result cap;
+  `mdg_disco_handle_muc` is declared for MUC service/room discovery and is a
+  temporary service-unavailable stub until the MUC discovery task),
   `mdg_muc.[ch]` (XEP-0045 core MUC slice: RAM rooms/occupants over the
   persistence room store, locked-room lifecycle with 60 s sweep timer,
   presence join/create/leave/nick change, owner `muc#owner` config and
@@ -94,11 +101,11 @@ are linked PRIVATE.
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
   `run-tests.ps1` (`madrigal` is the last runner item).
-- **Tests (19):** `mdg_settings`, `mdg_auth`, `mdg_cli_it`, `mdg_jid`,
+- **Tests (21):** `mdg_settings`, `mdg_auth`, `mdg_cli_it`, `mdg_jid`,
   `mdg_stanza`, `mdg_registry`, `mdg_roster`, `mdg_presence`, `mdg_message`,
-  `mdg_router`, `mdg_mam`, `mdg_muc`, `mdg_server_it`, `mdg_routing_it`,
-  `mdg_roster_it`, `mdg_presence_it`, `mdg_message_it`, `mdg_mam_it`,
-  `mdg_muc_it`.
+  `mdg_router`, `mdg_mam`, `mdg_disco`, `mdg_muc`, `mdg_server_it`,
+  `mdg_routing_it`, `mdg_roster_it`, `mdg_presence_it`, `mdg_message_it`,
+  `mdg_mam_it`, `mdg_muc_it`, `mdg_disco_it`.
   Integration tests spawn `madrigald` over loopback with temp auth +
   `madrigal_db` databases and the cert fixtures.
 - **Config (`key = value`, `--config PATH` required, no default paths):**
@@ -150,16 +157,25 @@ are linked PRIVATE.
   stays IQ-only;
   `get`/`set` with
   absent/empty `to` or `to` canonicalizing to the sender's own bare local JID
-  -> `MDG_ROUTE_SERVER` (`server_no_to`/`server_own_bare`); `get`/`set` to other
-  active local full JIDs (self allowed); mismatched `from` ->
-  `<not-authorized/>`; malformed `to`/`from` on `get`/`set` ->
-  `<jid-malformed/>`; other bare local JID, local domain-only or unknown local
-  full target -> `<service-unavailable/>`; non-local domain ->
-  `<remote-server-not-found/>`; undeliverable/malformed/mismatched
-  `result`/`error` dropped silently; forwarding preserves everything except
-  `from`. Server IQ dispatch (`mdg_roster_handle`, `MDG_ROUTE_SERVER`): no
-  roster query -> legacy `cancel`/`service-unavailable` (`from` = raw `to` when
-  present and non-empty else sender bare, `to` = sender full, echo id+payload);
+  -> `MDG_ROUTE_SERVER` (`server_no_to`/`server_own_bare`); `get`/`set` with a
+  local domain-only `to` (no localpart, no resource) -> `MDG_ROUTE_SERVER`
+  (`server_domain`); `get`/`set` to other active local full JIDs (self
+  allowed); mismatched `from` -> `<not-authorized/>`; malformed `to`/`from`
+  on `get`/`set` -> `<jid-malformed/>`; other bare local JID, local
+  domain-with-resource or unknown local full target ->
+  `<service-unavailable/>`; non-local domain -> `<remote-server-not-found/>`;
+  undeliverable/malformed/mismatched `result`/`error` (including local bare
+  and domain-only `to`) dropped silently; forwarding preserves everything
+  except `from`. Server IQ dispatch (`MDG_ROUTE_SERVER`): for reason
+  `server_domain`, a disco query child (`mdg_disco_is_query`) is answered by
+  `mdg_disco_handle_server` for the server domain, otherwise the legacy
+  `cancel`/`service-unavailable` error is emitted directly to the sender
+  (`from` = raw `to`, `to` = sender full, echo id+payload) without
+  MAM/roster; for `server_no_to`/`server_own_bare`, a disco query child is
+  answered for the own account, else `mdg_mam_is_request` -> `mdg_mam_handle`,
+  else roster `mdg_roster_handle`: no roster query -> legacy
+  `cancel`/`service-unavailable` (`from` = raw `to` when present and non-empty
+  else sender bare, `to` = sender full, echo id+payload);
   roster query plus any extra IQ child, malformed get (query children),
   malformed set (not exactly one item child, missing/invalid/non-bare `jid`,
   `ask` present, `subscription` other than `remove`, name > 1024 bytes, empty
@@ -466,13 +482,34 @@ are linked PRIVATE.
   limits: lock timeout 300000 ms, sweep interval 60000 ms, max occupants 1000,
   groupchat/room IQ serialized cap 32768 bytes, room text 1024 bytes, admin
   batch 64.
+  Service discovery (XEP-0030 `disco#info`/`disco#items`): a `get` with a
+  direct disco `query` child is dispatched as described above; validation
+  requires `type='get'`, exactly one disco `query` child (mixed or multiple IQ
+  children and non-whitespace query text or child elements -> `modify`/
+  `bad-request`), only the `node` attribute accepted (any `node` value ->
+  `cancel`/`item-not-found`, other attributes -> `modify`/`bad-request`).
+  Errors use `from` = addressed entity JID, `to` = sender full, echo
+  id+payload; results use the same from/to/id with a bare `<query xmlns='...'/>`
+  (no `node`). Server-domain disco#info returns identity `server`/`im` named
+  after the local domain and features `disco#info`, `disco#items`,
+  `urn:xmpp:mam:2`, `urn:xmpp:mam:2#extended`, `urn:xmpp:sid:0`, plus
+  `urn:xmpp:mam:2#groupchat-available` only when MUC is enabled; server-domain
+  disco#items is empty or one item for the MUC domain when MUC is enabled.
+  Own-account disco#info returns identity `account`/`registered` and the same
+  feature list; own-account disco#items returns one item per active session of
+  the requester's bare JID sorted ascending by full JID. Results must serialize
+  within `MDG_DISCO_XML_MAX` (32768 bytes), else `cancel`/`resource-constraint`
+  with no partial result; successes log at debug, rejects at info.
+  `mdg_disco_handle_muc` is the declared MUC service/room entry point
+  (temporary `service-unavailable` stub until the MUC discovery task).
   SIGINT/SIGTERM or Windows console control triggers graceful stop (drain to
   close completions within 2 s, destroy server, close persistence store and auth
   DB, exit 0). Limits: localpart/domain/resource/path 1024, JID 3073; roster
   name/group raw max 1024 bytes, groups max 64, serialized item max 8192 bytes,
   roster query max 32768 bytes; MAM preferences max 64 JIDs per list
   (`MDG_MAM_PREFS_MAX_JIDS`), serialized prefs max 32768 bytes
-  (`MDG_MAM_PREFS_XML_MAX`); presence max serialized stanza 32768 bytes
+  (`MDG_MAM_PREFS_XML_MAX`), disco result max 32768 bytes
+  (`MDG_DISCO_XML_MAX`); presence max serialized stanza 32768 bytes
   (`MDG_PRESENCE_XML_MAX`), directed targets max `directed_max` per resource
   (default `MDG_PRESENCE_DIRECTED_MAX` 1024); message max normalized stanza
   32768 bytes (`MDG_MESSAGE_XML_MAX`, before fixed server stanza-id/delay
@@ -502,7 +539,10 @@ are linked PRIVATE.
   `../Research/2026-12-28-madrigal-muc-plan.md`).
   MAM preferences and service discovery slice:
   `../Research/2026-12-29-madrigal-mam-prefs-disco-design.md` (XEP-0441
-  preferences IQ handling and archive decisions, now implemented).
+  preferences IQ handling and archive decisions, server/account XEP-0030
+  discovery and domain-only server routing, now implemented; MUC service/room
+  discovery handlers are declared in `mdg_disco.[ch]` for the MUC discovery
+  task).
   Still later: disco advertisement, MUC invitations/PMs/
   passwords/registration/history/status propagation/admin orphan tools, S2S,
   disco, virtual hosting, EXTERNAL/mTLS,

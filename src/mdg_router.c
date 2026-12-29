@@ -192,6 +192,12 @@ int mdg_router_handle(const mdg_router *r, const mdg_session *sender,
             return result_error(out, sender, root, to, sender->full, "cancel",
                                 "remote-server-not-found", "remote_domain");
         }
+        if (!parsed_to.has_localpart && !parsed_to.has_resource) {
+            if (is_result) {
+                return result_drop(out, "bare_jid_dropped");
+            }
+            return result_server(out, "server_domain");
+        }
         if (!parsed_to.has_localpart || !parsed_to.has_resource) {
             if (is_result) {
                 return result_drop(out, "bare_jid_dropped");

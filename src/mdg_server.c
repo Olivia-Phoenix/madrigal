@@ -11,6 +11,7 @@
 #include "mdg_server.h"
 
 #include "mdg_auth.h"
+#include "mdg_disco.h"
 #include "mdg_jid.h"
 #include "mdg_log.h"
 #include "mdg_mam.h"
@@ -1178,9 +1179,50 @@ static void mdg_conn_event(void *user, const xm_event *ev)
         } else if (res.kind == MDG_ROUTE_SERVER) {
             mdg_out rr;
             size_t i;
-            int rc;
+            int rc = 0;
+            mdg_disco disco;
 
-            if (mdg_mam_is_request(ev->root)) {
+            memset(&rr, 0, sizeof rr);
+            mdg_disco_init(&disco, srv->cfg.domain, &srv->muc, srv->registry);
+            if (res.reason && strcmp(res.reason, "server_domain") == 0) {
+                if (mdg_disco_is_query(ev->root)) {
+                    rc = mdg_disco_handle_server(&disco, c->session, ev->root,
+                                                 MDG_DISCO_SERVER_DOMAIN,
+                                                 &rr);
+                    if (rc != 0) {
+                        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                                "disco handling failed");
+                    }
+                } else {
+                    const char *raw_to = mdg_sp_attr(ev->root, "to");
+                    const char *id = mdg_sp_attr(ev->root, "id");
+                    sg_node *stanza = NULL;
+
+                    if (id && id[0] == '\0') {
+                        id = NULL;
+                    }
+                    if (mdg_sg_iq_error(id, raw_to, c->session->full,
+                                        "cancel", "service-unavailable",
+                                        ev->root, &stanza) != MDG_SG_OK ||
+                        !stanza) {
+                        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                                "cannot build server domain error");
+                    } else {
+                        mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
+                                "sending error to sender: service-unavailable "
+                                "(server_domain)");
+                        mdg_conn_deliver(c, stanza);
+                        mdg_sg_free(stanza);
+                    }
+                }
+            } else if (mdg_disco_is_query(ev->root)) {
+                rc = mdg_disco_handle_server(&disco, c->session, ev->root,
+                                             MDG_DISCO_OWN_ACCOUNT, &rr);
+                if (rc != 0) {
+                    mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                            "disco handling failed");
+                }
+            } else if (mdg_mam_is_request(ev->root)) {
                 rc = mdg_mam_handle(&srv->mam, c->session, ev->root, &rr);
                 if (rc != 0) {
                     mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
