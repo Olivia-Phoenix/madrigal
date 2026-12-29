@@ -513,6 +513,52 @@ static const char *result_id(const mdg_out_item *it)
     return res ? sg_attr_val(res, "id") : NULL;
 }
 
+static int append_gc_row(fixture *f, const char *archive, const char *uid,
+                         int64_t ts, const char *from, const char *room,
+                         const char *body)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_new_message msg;
+    xmp_append_result res;
+    char stanza[1024];
+    int len;
+
+    len = snprintf(stanza, sizeof stanza,
+                   "<message xmlns='jabber:client' from='%s' "
+                   "type='groupchat' id='%s'><body>%s</body>"
+                   "<stanza-id xmlns='urn:xmpp:sid:0' id='%s' by='%s'/>"
+                   "</message>",
+                   from, uid, body, uid, room);
+    if (len < 0 || (size_t)len >= sizeof stanza) {
+        return -1;
+    }
+    memset(&msg, 0, sizeof msg);
+    memset(&res, 0, sizeof res);
+    msg.kind = XMP_KIND_GROUPCHAT;
+    msg.with_jid = room;
+    msg.ts = ts;
+    msg.stanza.data = (const uint8_t *)stanza;
+    msg.stanza.len = (size_t)len;
+    msg.body = body;
+    msg.offline = false;
+    xmp_error_clear(&err);
+    if (xmp_write_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_append(tx, archive, uid, &msg, &res, &err) != XMP_OK ||
+        !res.stored) {
+        xmp_rollback(tx);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_commit(tx, &err) != XMP_OK) {
+        return -1;
+    }
+    return 0;
+}
+
 static int append_raw_row(fixture *f, const char *archive, const char *uid,
                           int64_t ts, const char *with_jid,
                           const char *stanza, bool offline)
@@ -831,7 +877,7 @@ static void test_form_filters(void)
                     FORM_OPEN "<field var='include-groupchat'>"
                     "<value>true</value></field>" FORM_CLOSE,
                     &out) == 0);
-    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "fe4", 1);
+    expect_fin(&out, &f.alice_r1, "fe4", U1, U6, 1);
     mdg_out_free(&out);
     CHECK(run_query(&f, &f.alice_r1, "fe5",
                     FORM_OPEN
@@ -867,6 +913,120 @@ static void test_form_filters(void)
                     FORM_OPEN "<field var='ids'><value/></field>" FORM_CLOSE,
                     &out) == 0);
     expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "fe9", 1);
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+
+    /* include-groupchat over a mixed chat + groupchat archive. */
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(append_raw_row(&f, "alice@example.test", U1, 1700000001000LL,
+                         "bob@example.test",
+                         "<message xmlns='jabber:client' "
+                         "from='bob@example.test' to='alice@example.test/r1' "
+                         "type='chat' id='" U1 "'><body>hi</body>"
+                         "<stanza-id xmlns='urn:xmpp:sid:0' id='" U1
+                         "' by='alice@example.test'/></message>",
+                         false) == 0);
+    CHECK(append_gc_row(&f, "alice@example.test", U2, 1700000002000LL,
+                        "room@conference.example.test/n1",
+                        "room@conference.example.test", "group") == 0);
+
+    /* default: exclude groupchat rows */
+    CHECK(run_query(&f, &f.alice_r1, "ig1", "", &out) == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        CHECK_STR(result_id(&out.items[0]), U1);
+        expect_fin(&out, &f.alice_r1, "ig1", U1, U1, 1);
+    }
+    mdg_out_free(&out);
+    /* include-groupchat=true / 1 / case-insensitive true: both rows in order */
+    {
+        static const char *const on_vals[] = { "true", "1", "TRUE" };
+        size_t k;
+
+        for (k = 0; k < sizeof on_vals / sizeof on_vals[0]; k++) {
+            char inner[512];
+
+            snprintf(inner, sizeof inner,
+                     FORM_OPEN "<field var='include-groupchat'><value>%s"
+                     "</value></field>" FORM_CLOSE,
+                     on_vals[k]);
+            CHECK(run_query(&f, &f.alice_r1, "ig2", inner, &out) == 0);
+            CHECK(out.count == 3);
+            if (out.count == 3) {
+                CHECK_STR(result_id(&out.items[0]), U1);
+                CHECK_STR(result_id(&out.items[1]), U2);
+                expect_fin(&out, &f.alice_r1, "ig2", U1, U2, 1);
+            }
+            mdg_out_free(&out);
+        }
+    }
+    /* include-groupchat=0 / false / case-insensitive FALSE: chat only */
+    {
+        static const char *const off_vals[] = { "0", "false", "FALSE" };
+        size_t k;
+
+        for (k = 0; k < sizeof off_vals / sizeof off_vals[0]; k++) {
+            char inner[512];
+
+            snprintf(inner, sizeof inner,
+                     FORM_OPEN "<field var='include-groupchat'><value>%s"
+                     "</value></field>" FORM_CLOSE,
+                     off_vals[k]);
+            CHECK(run_query(&f, &f.alice_r1, "ig3", inner, &out) == 0);
+            CHECK(out.count == 2);
+            if (out.count == 2) {
+                CHECK_STR(result_id(&out.items[0]), U1);
+                expect_fin(&out, &f.alice_r1, "ig3", U1, U1, 1);
+            }
+            mdg_out_free(&out);
+        }
+    }
+    /* with = room bare matches the groupchat row when included, none when
+     * excluded */
+    CHECK(run_query(&f, &f.alice_r1, "ig4",
+                    FORM_OPEN
+                    "<field var='with'>"
+                    "<value>room@conference.example.test</value></field>"
+                    "<field var='include-groupchat'><value>true</value></field>"
+                    FORM_CLOSE,
+                    &out) == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        CHECK_STR(result_id(&out.items[0]), U2);
+        expect_fin(&out, &f.alice_r1, "ig4", U2, U2, 1);
+    }
+    mdg_out_free(&out);
+    CHECK(run_query(&f, &f.alice_r1, "ig5",
+                    FORM_OPEN
+                    "<field var='with'>"
+                    "<value>room@conference.example.test</value></field>"
+                    FORM_CLOSE,
+                    &out) == 0);
+    expect_fin(&out, &f.alice_r1, "ig5", NULL, NULL, 1);
+    mdg_out_free(&out);
+    /* invalid value */
+    CHECK(run_query(&f, &f.alice_r1, "ig6",
+                    FORM_OPEN "<field var='include-groupchat'>"
+                    "<value>maybe</value></field>" FORM_CLOSE,
+                    &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "ig6", 1);
+    mdg_out_free(&out);
+    /* two values */
+    CHECK(run_query(&f, &f.alice_r1, "ig7",
+                    FORM_OPEN "<field var='include-groupchat'>"
+                    "<value>true</value><value>false</value></field>"
+                    FORM_CLOSE,
+                    &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "ig7", 1);
+    mdg_out_free(&out);
+    /* no value child */
+    CHECK(run_query(&f, &f.alice_r1, "ig8",
+                    FORM_OPEN "<field var='include-groupchat'/>" FORM_CLOSE,
+                    &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "ig8", 1);
     mdg_out_free(&out);
 
     fixture_destroy(&f);
@@ -1491,11 +1651,12 @@ static void test_form_discovery(void)
     const sg_node *query;
     const sg_node *x;
     static const char *const vars[] = {
-        "FORM_TYPE", "with", "start", "end", "before-id", "after-id", "ids",
+        "FORM_TYPE", "with",    "start",     "end",
+        "before-id", "after-id", "ids",      "include-groupchat",
     };
     static const char *const types[] = {
         "hidden", "jid-single", "text-single", "text-single",
-        "text-single", "text-single", "list-multi",
+        "text-single", "text-single", "list-multi", "boolean",
     };
     size_t i;
 
@@ -1522,8 +1683,8 @@ static void test_form_discovery(void)
             CHECK(x != NULL);
             if (x) {
                 CHECK_STR(sg_attr_val(x, "type"), "form");
-                CHECK(x->child_count == 7);
-                for (i = 0; i < 7 && i < x->child_count; i++) {
+                CHECK(x->child_count == 8);
+                for (i = 0; i < 8 && i < x->child_count; i++) {
                     const sg_node *field = &x->children[i];
 
                     CHECK_STR(field->ns, "jabber:x:data");
@@ -1531,7 +1692,7 @@ static void test_form_discovery(void)
                     CHECK_STR(sg_attr_val(field, "var"), vars[i]);
                     CHECK_STR(sg_attr_val(field, "type"), types[i]);
                 }
-                if (x->child_count == 7) {
+                if (x->child_count == 8) {
                     const sg_node *ft = &x->children[0];
                     const sg_node *val =
                         sg_child(ft, "jabber:x:data", "value");
@@ -1558,6 +1719,16 @@ static void test_form_discovery(void)
                                            "xdata-validate",
                                            "open") != NULL);
                         }
+                    }
+                    {
+                        const sg_node *gcf = &x->children[7];
+
+                        CHECK_STR(gcf->ns, "jabber:x:data");
+                        CHECK_STR(gcf->local, "field");
+                        CHECK_STR(sg_attr_val(gcf, "var"),
+                                  "include-groupchat");
+                        CHECK_STR(sg_attr_val(gcf, "type"), "boolean");
+                        CHECK(gcf->child_count == 0);
                     }
                 }
                 CHECK(!has_descendant_named(x, "required"));

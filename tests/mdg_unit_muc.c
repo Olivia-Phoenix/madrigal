@@ -3559,6 +3559,427 @@ static void test_voice_and_moderator_roles(void)
     fixture_destroy(&f);
 }
 
+/* ---- room MAM tests ----------------------------------------------------- */
+
+static void check_mam_result_msg(const sg_node *msg, const char *room,
+                                 const char *to_full, const char *uid,
+                                 const char *from_occ, const char *body)
+{
+    const sg_node *res;
+    const sg_node *fwd;
+    const sg_node *delay;
+    const sg_node *inner;
+    const sg_node *b;
+    const sg_node *sid;
+
+    CHECK(msg != NULL);
+    if (!msg) {
+        return;
+    }
+    CHECK_STR(msg->ns, "jabber:client");
+    CHECK_STR(msg->local, "message");
+    CHECK_STR(sf_attr(msg, "from"), room);
+    CHECK_STR(sf_attr(msg, "to"), to_full);
+    CHECK(sf_attr(msg, "type") == NULL);
+    CHECK(sf_attr(msg, "id") == NULL);
+    CHECK(msg->attr_count == 2);
+    res = sf_child(msg, MDG_MAM_NS, "result");
+    CHECK(res != NULL);
+    if (!res) {
+        return;
+    }
+    CHECK_STR(sf_attr(res, "id"), uid);
+    CHECK(sf_attr(res, "queryid") == NULL);
+    fwd = sf_child(res, "urn:xmpp:forward:0", "forwarded");
+    CHECK(fwd != NULL);
+    if (!fwd) {
+        return;
+    }
+    CHECK(fwd->child_count == 2);
+    delay = sf_child(fwd, "urn:xmpp:delay", "delay");
+    CHECK(delay != NULL);
+    CHECK(sf_attr(delay, "stamp") != NULL);
+    inner = sf_child(fwd, "jabber:client", "message");
+    CHECK(inner != NULL);
+    if (inner) {
+        CHECK_STR(sf_attr(inner, "from"), from_occ);
+        CHECK_STR(sf_attr(inner, "type"), "groupchat");
+        CHECK(sf_attr(inner, "to") == NULL);
+        b = sf_child(inner, "jabber:client", "body");
+        CHECK(b != NULL);
+        CHECK_STR(b ? b->text : NULL, body);
+        sid = sf_child(inner, "urn:xmpp:sid:0", "stanza-id");
+        CHECK(sid != NULL);
+        CHECK_STR(sid ? sf_attr(sid, "by") : NULL, room);
+        CHECK_STR(sid ? sf_attr(sid, "id") : NULL, uid);
+    }
+}
+
+static void test_room_mam_and_access(void)
+{
+    fixture f;
+    mdg_out out;
+    const char *room = "room@conference.example.test";
+    const char *members_room = "members@conference.example.test";
+    static const field_pair persist[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+    };
+    static const field_pair members[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+        { "muc#roomconfig_membersonly", "1" },
+    };
+    static const char *const vars[] = {
+        "FORM_TYPE", "with",    "start",     "end",
+        "before-id", "after-id", "ids",
+    };
+    static const char *const types[] = {
+        "hidden", "jid-single", "text-single", "text-single",
+        "text-single", "text-single", "list-multi",
+    };
+    char u1[XMP_UID_BUF];
+    char u2[XMP_UID_BUF];
+    char xml[2048];
+    const sg_node *fin;
+    const sg_node *set;
+    const sg_node *first;
+    const sg_node *last;
+    const sg_node *query;
+    const sg_node *x;
+    const sg_node *md;
+    const sg_node *start;
+    const sg_node *end;
+    size_t i;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(seed_room_raw(f.store, room, "alice@example.test",
+                        (int64_t)xp_wall_ms(), MDG_MUC_LOCK_TIMEOUT_MS,
+                        persist, 1, 1) == 0);
+    CHECK(seed_room_raw(f.store, members_room, "alice@example.test",
+                        (int64_t)xp_wall_ms(), MDG_MUC_LOCK_TIMEOUT_MS,
+                        members, 2, 1) == 0);
+    CHECK(mdg_muc_restore(&f.muc) == 0);
+    join_ok(&f, &f.alice_r1, room, "n1", &out);
+    drop_out(&out);
+    join_ok(&f, &f.bob_r1, room, "n2", &out);
+    drop_out(&out);
+
+    /* Two groupchat messages archived in the room archive. */
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='g1'>"
+                         "<body>one</body></message>",
+                         &out) == 0);
+    CHECK(out.count == 2);
+    drop_out(&out);
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='g2'>"
+                         "<body>two</body></message>",
+                         &out) == 0);
+    CHECK(out.count == 2);
+    drop_out(&out);
+
+    /* Room archive query: results from room bare, forwarded stored blobs. */
+    u1[0] = '\0';
+    u2[0] = '\0';
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='rq1' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='urn:xmpp:mam:2'/></iq>",
+                    &out) == 0);
+    CHECK(out.count == 3);
+    if (out.count == 3) {
+        const sg_node *r0 = sf_child(out.items[0].stanza, MDG_MAM_NS, "result");
+        const sg_node *r1 = sf_child(out.items[1].stanza, MDG_MAM_NS, "result");
+
+        CHECK(out.items[0].conn == &f.conn_alice_r1);
+        CHECK(out.items[1].conn == &f.conn_alice_r1);
+        CHECK(out.items[2].conn == &f.conn_alice_r1);
+        if (r0 && sf_attr(r0, "id")) {
+            snprintf(u1, sizeof u1, "%s", sf_attr(r0, "id"));
+        }
+        if (r1 && sf_attr(r1, "id")) {
+            snprintf(u2, sizeof u2, "%s", sf_attr(r1, "id"));
+        }
+        CHECK(u1[0] != '\0' && u2[0] != '\0' && strcmp(u1, u2) != 0);
+        check_mam_result_msg(out.items[0].stanza, room,
+                             "alice@example.test/r1", u1,
+                             "room@conference.example.test/n1", "one");
+        check_mam_result_msg(out.items[1].stanza, room,
+                             "alice@example.test/r1", u2,
+                             "room@conference.example.test/n1", "two");
+        check_iq_node(out.items[2].stanza, "result", "rq1", room,
+                      "alice@example.test/r1");
+        fin = sf_child(out.items[2].stanza, MDG_MAM_NS, "fin");
+        CHECK(fin != NULL);
+        if (fin) {
+            CHECK_STR(sf_attr(fin, "complete"), "true");
+            set = sf_child(fin, "http://jabber.org/protocol/rsm", "set");
+            CHECK(set != NULL);
+            first = set ? sf_child(set, "http://jabber.org/protocol/rsm",
+                                   "first")
+                        : NULL;
+            last = set ? sf_child(set, "http://jabber.org/protocol/rsm",
+                                  "last")
+                       : NULL;
+            CHECK(first && last);
+            if (first && last) {
+                CHECK_STR(first->text, u1);
+                CHECK_STR(last->text, u2);
+            }
+        }
+    }
+    drop_out(&out);
+
+    /* RSM max=1 then after works. */
+    snprintf(xml, sizeof xml,
+             "<iq type='set' id='rq2' to='%s'>"
+             "<query xmlns='urn:xmpp:mam:2'>"
+             "<set xmlns='http://jabber.org/protocol/rsm'><max>1</max></set>"
+             "</query></iq>",
+             room);
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        check_mam_result_msg(out.items[0].stanza, room,
+                             "alice@example.test/r1", u1,
+                             "room@conference.example.test/n1", "one");
+        check_iq_node(out.items[1].stanza, "result", "rq2", room,
+                      "alice@example.test/r1");
+        fin = sf_child(out.items[1].stanza, MDG_MAM_NS, "fin");
+        CHECK(fin != NULL);
+        if (fin) {
+            const char *c = sf_attr(fin, "complete");
+
+            CHECK(c == NULL || strcmp(c, "false") == 0);
+            set = sf_child(fin, "http://jabber.org/protocol/rsm", "set");
+            first = set ? sf_child(set, "http://jabber.org/protocol/rsm",
+                                   "first")
+                        : NULL;
+            last = set ? sf_child(set, "http://jabber.org/protocol/rsm",
+                                  "last")
+                       : NULL;
+            CHECK(first && last);
+            if (first && last) {
+                CHECK_STR(first->text, u1);
+                CHECK_STR(last->text, u1);
+            }
+        }
+    }
+    drop_out(&out);
+
+    snprintf(xml, sizeof xml,
+             "<iq type='set' id='rq3' to='%s'>"
+             "<query xmlns='urn:xmpp:mam:2'>"
+             "<set xmlns='http://jabber.org/protocol/rsm'><max>10</max>"
+             "<after>%s</after></set></query></iq>",
+             room, u1);
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        check_mam_result_msg(out.items[0].stanza, room,
+                             "alice@example.test/r1", u2,
+                             "room@conference.example.test/n1", "two");
+        check_iq_node(out.items[1].stanza, "result", "rq3", room,
+                      "alice@example.test/r1");
+        fin = sf_child(out.items[1].stanza, MDG_MAM_NS, "fin");
+        CHECK(fin != NULL);
+        if (fin) {
+            CHECK_STR(sf_attr(fin, "complete"), "true");
+            set = sf_child(fin, "http://jabber.org/protocol/rsm", "set");
+            first = set ? sf_child(set, "http://jabber.org/protocol/rsm",
+                                   "first")
+                        : NULL;
+            last = set ? sf_child(set, "http://jabber.org/protocol/rsm",
+                                  "last")
+                       : NULL;
+            CHECK(first && last);
+            if (first && last) {
+                CHECK_STR(first->text, u2);
+                CHECK_STR(last->text, u2);
+            }
+        }
+    }
+    drop_out(&out);
+
+    /* Discovery form for the room archive: 7 fields, no include-groupchat. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='d1' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='urn:xmpp:mam:2'/></iq>",
+                    &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_iq_node(out.items[0].stanza, "result", "d1", room,
+                      "alice@example.test/r1");
+        query = sf_child(out.items[0].stanza, MDG_MAM_NS, "query");
+        CHECK(query != NULL);
+        x = query ? sf_child(query, "jabber:x:data", "x") : NULL;
+        CHECK(x != NULL);
+        if (x) {
+            CHECK_STR(sf_attr(x, "type"), "form");
+            CHECK(x->child_count == 7);
+            for (i = 0; i < 7 && i < x->child_count; i++) {
+                const sg_node *field = &x->children[i];
+
+                CHECK_STR(field->ns, "jabber:x:data");
+                CHECK_STR(field->local, "field");
+                CHECK_STR(sf_attr(field, "var"), vars[i]);
+                CHECK_STR(sf_attr(field, "type"), types[i]);
+            }
+            CHECK(field_node(x, "include-groupchat") == NULL);
+        }
+    }
+    drop_out(&out);
+
+    /* Room archive metadata: start/end ids of the room archive. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='md1' "
+                    "to='room@conference.example.test'>"
+                    "<metadata xmlns='urn:xmpp:mam:2'/></iq>",
+                    &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_iq_node(out.items[0].stanza, "result", "md1", room,
+                      "alice@example.test/r1");
+        md = sf_child(out.items[0].stanza, MDG_MAM_NS, "metadata");
+        CHECK(md != NULL);
+        start = md ? sf_child(md, MDG_MAM_NS, "start") : NULL;
+        end = md ? sf_child(md, MDG_MAM_NS, "end") : NULL;
+        CHECK(start && end);
+        if (start && end) {
+            CHECK_STR(sf_attr(start, "id"), u1);
+            CHECK_STR(sf_attr(end, "id"), u2);
+            CHECK(sf_attr(start, "timestamp") != NULL);
+            CHECK(sf_attr(end, "timestamp") != NULL);
+        }
+    }
+    drop_out(&out);
+
+    /* Unknown cursor error: from = room bare, id echoed, payload echoed. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='rqe' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='urn:xmpp:mam:2'>"
+                    "<set xmlns='http://jabber.org/protocol/rsm'>"
+                    "<after>nope</after></set></query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "rqe", "cancel", "item-not-found", room,
+                  1);
+    drop_out(&out);
+
+    /* include-groupchat form field rejected for room queries. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='rqf' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='urn:xmpp:mam:2'>"
+                    "<x xmlns='jabber:x:data' type='submit'>"
+                    "<field var='FORM_TYPE' type='hidden'>"
+                    "<value>urn:xmpp:mam:2</value></field>"
+                    "<field var='include-groupchat'><value>true</value>"
+                    "</field></x></query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "rqf", "modify", "bad-request", room, 1);
+    drop_out(&out);
+
+    /* Non-MAM child to a room bare still service-unavailable. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='nm1' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='jabber:iq:roster'/></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "nm1", "cancel", "service-unavailable",
+                  room, 1);
+    drop_out(&out);
+
+    /* Nonexistent room -> item-not-found. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='acc1' "
+                    "to='nope@conference.example.test'>"
+                    "<query xmlns='urn:xmpp:mam:2'/></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "acc1", "cancel", "item-not-found",
+                  "nope@conference.example.test", 1);
+    drop_out(&out);
+
+    /* Locked room -> item-not-found (even for the owner occupant). */
+    CHECK(handle_presence(&f, &f.alice_r1,
+                          "<presence to='locked@conference.example.test/l1'>"
+                          "<x xmlns='http://jabber.org/protocol/muc'/>"
+                          "</presence>",
+                          &out) == 0);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='acc2' "
+                    "to='locked@conference.example.test'>"
+                    "<query xmlns='urn:xmpp:mam:2'/></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "acc2", "cancel", "item-not-found",
+                  "locked@conference.example.test", 1);
+    drop_out(&out);
+
+    /* Members-only room: non-member bob forbidden on query/metadata/form. */
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='set' id='acc3' "
+                    "to='members@conference.example.test'>"
+                    "<query xmlns='urn:xmpp:mam:2'/></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.bob_r1, "acc3", "auth", "forbidden", members_room,
+                  1);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='get' id='acc4' "
+                    "to='members@conference.example.test'>"
+                    "<metadata xmlns='urn:xmpp:mam:2'/></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.bob_r1, "acc4", "auth", "forbidden", members_room,
+                  1);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='get' id='acc5' "
+                    "to='members@conference.example.test'>"
+                    "<query xmlns='urn:xmpp:mam:2'/></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.bob_r1, "acc5", "auth", "forbidden", members_room,
+                  1);
+    drop_out(&out);
+
+    /* Owner member alice may query the members-only room (empty archive). */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='acc6' "
+                    "to='members@conference.example.test'>"
+                    "<query xmlns='urn:xmpp:mam:2'/></iq>",
+                    &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_iq_node(out.items[0].stanza, "result", "acc6", members_room,
+                      "alice@example.test/r1");
+    }
+    drop_out(&out);
+
+    /* Outcast bob forbidden even in an open room. */
+    store_set_aff(&f, room, "bob@example.test", XMP_AFF_OUTCAST,
+                  XMP_NICK_KEEP, NULL);
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='set' id='acc7' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='urn:xmpp:mam:2'/></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.bob_r1, "acc7", "auth", "forbidden", room, 1);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='get' id='acc8' "
+                    "to='room@conference.example.test'>"
+                    "<metadata xmlns='urn:xmpp:mam:2'/></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.bob_r1, "acc8", "auth", "forbidden", room, 1);
+    drop_out(&out);
+
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_target_classification();
@@ -3577,6 +3998,7 @@ int main(void)
     test_affiliation_lists_and_changes();
     test_kick_ban_and_atomicity();
     test_voice_and_moderator_roles();
+    test_room_mam_and_access();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

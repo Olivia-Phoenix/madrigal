@@ -6,6 +6,7 @@
 #include "mdg_stanza.h"
 #include "xmpp_persistence.h"
 
+#include <stdbool.h>
 #include <stddef.h>
 
 #define MDG_MAM_NS "urn:xmpp:mam:2"
@@ -29,5 +30,15 @@ int mdg_mam_is_request(const sp_node *iq);
  * only on invalid arguments/allocation failure (caller frees out). */
 int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
                    const sp_node *root, mdg_out *out);
+
+/* Room-archive entry for the same MAM IQ children. archive is the live
+ * room archive id (e.g. "room@conference.example.test#3"), wire_from is the
+ * room bare JID used as from on results/fin/errors and to = sender full.
+ * room_mode=1: pass include_groupchat XMP_GC_NONE, reject the
+ * include-groupchat form field, discovery form omits it. */
+int mdg_mam_handle_archive(mdg_mam *m, const mdg_session *sender,
+                           const sp_node *root, const char *archive,
+                           const char *wire_from, bool room_mode,
+                           mdg_out *out);
 
 #endif

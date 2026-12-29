@@ -188,14 +188,15 @@ static void log_store_error(const char *what, xmp_status st)
 }
 
 static int mam_error(mdg_out *out, const mdg_session *sender,
-                     const sp_node *root, const char *err_type,
-                     const char *condition, const char *reason)
+                     const sp_node *root, const char *wire_from,
+                     const char *err_type, const char *condition,
+                     const char *reason)
 {
     sg_node *stanza = NULL;
 
     mdg_log(MDG_LOG_INFO, MDG_MAM_COMPONENT,
             "sending error to sender: %s (%s)", condition, reason);
-    if (mdg_sg_iq_error(error_id(root), sender->bare, sender->full, err_type,
+    if (mdg_sg_iq_error(error_id(root), wire_from, sender->full, err_type,
                         condition, root, &stanza) != MDG_SG_OK ||
         !stanza) {
         return -1;
@@ -208,10 +209,12 @@ static int mam_error(mdg_out *out, const mdg_session *sender,
 }
 
 static int fail_with_error(mdg_out *out, const mdg_session *sender,
-                           const sp_node *root, const char *err_type,
-                           const char *condition, const char *reason)
+                           const sp_node *root, const char *wire_from,
+                           const char *err_type, const char *condition,
+                           const char *reason)
 {
-    if (mam_error(out, sender, root, err_type, condition, reason) != 0) {
+    if (mam_error(out, sender, root, wire_from, err_type, condition,
+                  reason) != 0) {
         mdg_out_free(out);
         return -1;
     }
@@ -370,6 +373,7 @@ typedef struct {
     bool rsm_last_page;
     size_t limit;
     bool flip_page;
+    bool include_groupchat;
 } mam_query_spec;
 
 static void mam_spec_init(mam_query_spec *s)
@@ -668,8 +672,30 @@ enum {
     FF_END = 1 << 3,
     FF_AFTER_ID = 1 << 4,
     FF_BEFORE_ID = 1 << 5,
-    FF_IDS = 1 << 6
+    FF_IDS = 1 << 6,
+    FF_INCLUDE_GROUPCHAT = 1 << 7
 };
+
+static int ascii_ieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char ca = *a;
+        char cb = *b;
+
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = (char)(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = (char)(cb - 'A' + 'a');
+        }
+        if (ca != cb) {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
 
 static int form_field_bit(const char *var)
 {
@@ -694,10 +720,13 @@ static int form_field_bit(const char *var)
     if (strcmp(var, "ids") == 0) {
         return FF_IDS;
     }
+    if (strcmp(var, "include-groupchat") == 0) {
+        return FF_INCLUDE_GROUPCHAT;
+    }
     return 0;
 }
 
-static int mam_parse_form(const sp_node *x, mam_query_spec *s)
+static int mam_parse_form(const sp_node *x, mam_query_spec *s, bool room_mode)
 {
     const char *type;
     size_t i;
@@ -736,7 +765,8 @@ static int mam_parse_form(const sp_node *x, mam_query_spec *s)
             return -1;
         }
         bit = form_field_bit(var);
-        if (bit == 0 || (seen & (unsigned)bit)) {
+        if (bit == 0 || (seen & (unsigned)bit) ||
+            (bit == FF_INCLUDE_GROUPCHAT && room_mode)) {
             return -1;
         }
         seen |= (unsigned)bit;
@@ -813,6 +843,17 @@ static int mam_parse_form(const sp_node *x, mam_query_spec *s)
             vals = NULL;
             break;
         }
+        case FF_INCLUDE_GROUPCHAT:
+            if (strcmp(vals[0], "1") == 0 || ascii_ieq(vals[0], "true")) {
+                s->include_groupchat = true;
+            } else if (strcmp(vals[0], "0") == 0 ||
+                       ascii_ieq(vals[0], "false")) {
+                s->include_groupchat = false;
+            } else {
+                free_strv(vals);
+                return -1;
+            }
+            break;
         default:
             break;
         }
@@ -824,7 +865,8 @@ static int mam_parse_form(const sp_node *x, mam_query_spec *s)
     return 0;
 }
 
-static int mam_parse_query(const sp_node *query, mam_query_spec *s)
+static int mam_parse_query(const sp_node *query, mam_query_spec *s,
+                           bool room_mode)
 {
     size_t i;
     int seen_form = 0;
@@ -845,7 +887,7 @@ static int mam_parse_query(const sp_node *query, mam_query_spec *s)
                 return -1;
             }
             seen_form = 1;
-            if (mam_parse_form(c, s) != 0) {
+            if (mam_parse_form(c, s, room_mode) != 0) {
                 return -1;
             }
         } else if (strcmp(cns, MDG_MAM_RSM_NS) == 0 &&
@@ -875,7 +917,9 @@ static int mam_parse_query(const sp_node *query, mam_query_spec *s)
 
 static int handle_query_set(mdg_mam *m, const mdg_session *sender,
                             const sp_node *root, const sp_node *query,
-                            const char *queryid, mdg_out *out)
+                            const char *queryid, const char *archive,
+                            const char *wire_from, bool room_mode,
+                            mdg_out *out)
 {
     xmp_txn *tx = NULL;
     xmp_error err;
@@ -895,10 +939,10 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
 
     memset(&page, 0, sizeof page);
     memset(&spec, 0, sizeof spec);
-    if (mam_parse_query(query, &spec) != 0) {
+    if (mam_parse_query(query, &spec, room_mode) != 0) {
         mam_spec_free(&spec);
-        return fail_with_error(out, sender, root, "modify", "bad-request",
-                               "mam query malformed");
+        return fail_with_error(out, sender, root, wire_from, "modify",
+                               "bad-request", "mam query malformed");
     }
     backward = spec.rsm_before != NULL || spec.rsm_last_page;
     flip = spec.flip_page;
@@ -915,7 +959,10 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
     q.rsm_after = spec.rsm_after;
     q.rsm_before = spec.rsm_before;
     q.rsm_last_page = spec.rsm_last_page;
-    q.include_groupchat = XMP_GC_EXCLUDE;
+    q.include_groupchat = room_mode
+                              ? XMP_GC_NONE
+                              : (spec.include_groupchat ? XMP_GC_INCLUDE
+                                                        : XMP_GC_EXCLUDE);
     q.limit = spec.limit;
 
     xmp_error_clear(&err);
@@ -923,20 +970,20 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
     if (st != XMP_OK || !tx) {
         log_store_error("read begin", st);
         mam_spec_free(&spec);
-        return fail_with_error(out, sender, root, "wait",
+        return fail_with_error(out, sender, root, wire_from, "wait",
                                "internal-server-error", "mam read failed");
     }
-    st = xmp_page(tx, sender->bare, &q, &page, &err);
+    st = xmp_page(tx, archive, &q, &page, &err);
     xmp_rollback(tx);
     mam_spec_free(&spec);
     if (st != XMP_OK) {
         xmp_archive_page_free(&page);
         if (st == XMP_NOT_FOUND || st == XMP_INVALID_ARGUMENT) {
-            return fail_with_error(out, sender, root, "cancel",
+            return fail_with_error(out, sender, root, wire_from, "cancel",
                                    "item-not-found", "mam cursor unknown");
         }
         log_store_error("page", st);
-        return fail_with_error(out, sender, root, "wait",
+        return fail_with_error(out, sender, root, wire_from, "wait",
                                "internal-server-error", "mam page failed");
     }
 
@@ -950,7 +997,7 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
                 char *bytes = NULL;
                 size_t blen = 0;
 
-                if (mam_build_result_message(sender->bare, sender->full,
+                if (mam_build_result_message(wire_from, sender->full,
                                              queryid, &page.items[i],
                                              &nodes[i]) != 0 ||
                     mdg_sg_serialize(nodes[i], &bytes, &blen) != MDG_SG_OK) {
@@ -996,7 +1043,7 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
             start = 0;
             end = i;
         }
-        iq = build_fin_iq(error_id(root), sender->bare, sender->full, queryid,
+        iq = build_fin_iq(error_id(root), wire_from, sender->full, queryid,
                           page.complete && (end - start) == page.count,
                           end > start ? page.items[start].uid : NULL,
                           end > start ? page.items[end - 1].uid : NULL);
@@ -1012,7 +1059,7 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
         free(nodes);
         free(lens);
         xmp_archive_page_free(&page);
-        return fail_with_error(out, sender, root, "wait",
+        return fail_with_error(out, sender, root, wire_from, "wait",
                                "internal-server-error",
                                "mam response build failed");
     }
@@ -1081,7 +1128,7 @@ static int add_form_field(sg_node *x, const char *var, const char *type)
 }
 
 static sg_node *build_form_discovery_iq(const char *id, const char *from,
-                                        const char *to)
+                                        const char *to, bool room_mode)
 {
     sg_node *iq;
     sg_node *query = NULL;
@@ -1134,6 +1181,10 @@ static sg_node *build_form_discovery_iq(const char *id, const char *from,
         goto fail;
     }
     validate = NULL;
+    if (!room_mode &&
+        add_form_field(x, "include-groupchat", "boolean") != 0) {
+        goto fail;
+    }
     if (node_add_child(query, x) != 0) {
         goto fail;
     }
@@ -1209,15 +1260,17 @@ fail:
 }
 
 static int handle_query_get(const mdg_session *sender, const sp_node *root,
-                            const sp_node *query, mdg_out *out)
+                            const sp_node *query, const char *wire_from,
+                            bool room_mode, mdg_out *out)
 {
     sg_node *iq;
 
     if (mdg_sp_attr(query, "queryid") != NULL || query->child_count > 0) {
-        return fail_with_error(out, sender, root, "modify", "bad-request",
-                               "mam query get malformed");
+        return fail_with_error(out, sender, root, wire_from, "modify",
+                               "bad-request", "mam query get malformed");
     }
-    iq = build_form_discovery_iq(error_id(root), sender->bare, sender->full);
+    iq = build_form_discovery_iq(error_id(root), wire_from, sender->full,
+                                 room_mode);
     if (!iq) {
         mdg_out_free(out);
         return -1;
@@ -1234,6 +1287,7 @@ static int handle_query_get(const mdg_session *sender, const sp_node *root,
 
 static int handle_metadata_get(mdg_mam *m, const mdg_session *sender,
                                const sp_node *root, const sp_node *metadata,
+                               const char *archive, const char *wire_from,
                                mdg_out *out)
 {
     xmp_txn *tx = NULL;
@@ -1244,28 +1298,28 @@ static int handle_metadata_get(mdg_mam *m, const mdg_session *sender,
     sg_node *iq;
 
     if (metadata->child_count > 0) {
-        return fail_with_error(out, sender, root, "modify", "bad-request",
-                               "mam metadata has children");
+        return fail_with_error(out, sender, root, wire_from, "modify",
+                               "bad-request", "mam metadata has children");
     }
     memset(&bounds, 0, sizeof bounds);
     xmp_error_clear(&err);
     st = xmp_read_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         log_store_error("read begin", st);
-        return fail_with_error(out, sender, root, "wait",
+        return fail_with_error(out, sender, root, wire_from, "wait",
                                "internal-server-error", "mam read failed");
     }
-    st = xmp_bounds(tx, sender->bare, &bounds, &has_bounds, &err);
+    st = xmp_bounds(tx, archive, &bounds, &has_bounds, &err);
     xmp_rollback(tx);
     if (st != XMP_OK) {
         log_store_error("bounds", st);
-        return fail_with_error(out, sender, root, "wait",
+        return fail_with_error(out, sender, root, wire_from, "wait",
                                "internal-server-error", "mam bounds failed");
     }
-    iq = build_metadata_iq(error_id(root), sender->bare, sender->full,
-                           &bounds, has_bounds);
+    iq = build_metadata_iq(error_id(root), wire_from, sender->full, &bounds,
+                           has_bounds);
     if (!iq) {
-        return fail_with_error(out, sender, root, "wait",
+        return fail_with_error(out, sender, root, wire_from, "wait",
                                "internal-server-error",
                                "mam metadata build failed");
     }
@@ -1306,8 +1360,10 @@ int mdg_mam_is_request(const sp_node *iq)
     return 0;
 }
 
-int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
-                   const sp_node *root, mdg_out *out)
+int mdg_mam_handle_archive(mdg_mam *m, const mdg_session *sender,
+                           const sp_node *root, const char *archive,
+                           const char *wire_from, bool room_mode,
+                           mdg_out *out)
 {
     const char *type;
     const sp_node *child;
@@ -1321,15 +1377,16 @@ int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
         return -1;
     }
     memset(out, 0, sizeof *out);
-    if (!m || !m->store || !sender || !root) {
+    if (!m || !m->store || !sender || !root || !archive || archive[0] == '\0' ||
+        !wire_from || wire_from[0] == '\0') {
         return -1;
     }
     if (root->child_count > 0 && !root->children) {
         return -1;
     }
     if (root->child_count != 1) {
-        return fail_with_error(out, sender, root, "modify", "bad-request",
-                               "mam iq must have exactly one child");
+        return fail_with_error(out, sender, root, wire_from, "modify",
+                               "bad-request", "mam iq must have exactly one child");
     }
     child = &root->children[0];
     cns = child->ns ? child->ns : "";
@@ -1338,8 +1395,8 @@ int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
     is_meta = strcmp(cns, MDG_MAM_NS) == 0 &&
               strcmp(clocal, "metadata") == 0;
     if (!is_query && !is_meta) {
-        return fail_with_error(out, sender, root, "modify", "bad-request",
-                               "unexpected mam child");
+        return fail_with_error(out, sender, root, wire_from, "modify",
+                               "bad-request", "unexpected mam child");
     }
 
     /* Attribute scan. */
@@ -1356,7 +1413,7 @@ int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
             const char *ans = a->ns ? a->ns : "";
 
             if (ans[0] != '\0' || !a->local) {
-                return fail_with_error(out, sender, root, "modify",
+                return fail_with_error(out, sender, root, wire_from, "modify",
                                        "bad-request", "mam attribute ns");
             }
             if (is_query && strcmp(a->local, "queryid") == 0 &&
@@ -1367,31 +1424,48 @@ int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
                        !seen_node) {
                 seen_node = 1;
             } else {
-                return fail_with_error(out, sender, root, "modify",
+                return fail_with_error(out, sender, root, wire_from, "modify",
                                        "bad-request",
                                        "mam attribute rejected");
             }
         }
         if (seen_node) {
-            return fail_with_error(out, sender, root, "cancel",
+            return fail_with_error(out, sender, root, wire_from, "cancel",
                                    "item-not-found", "mam node unsupported");
         }
     }
 
     type = mdg_sp_attr(root, "type");
     if (!type || (strcmp(type, "get") != 0 && strcmp(type, "set") != 0)) {
-        return fail_with_error(out, sender, root, "modify", "bad-request",
-                               "unsupported iq type");
+        return fail_with_error(out, sender, root, wire_from, "modify",
+                               "bad-request", "unsupported iq type");
     }
     if (is_meta) {
         if (strcmp(type, "set") == 0) {
-            return fail_with_error(out, sender, root, "modify", "bad-request",
-                                   "mam metadata set");
+            return fail_with_error(out, sender, root, wire_from, "modify",
+                                   "bad-request", "mam metadata set");
         }
-        return handle_metadata_get(m, sender, root, child, out);
+        return handle_metadata_get(m, sender, root, child, archive, wire_from,
+                                   out);
     }
     if (strcmp(type, "get") == 0) {
-        return handle_query_get(sender, root, child, out);
+        return handle_query_get(sender, root, child, wire_from, room_mode,
+                                out);
     }
-    return handle_query_set(m, sender, root, child, queryid, out);
+    return handle_query_set(m, sender, root, child, queryid, archive,
+                            wire_from, room_mode, out);
+}
+
+int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
+                   const sp_node *root, mdg_out *out)
+{
+    if (!out) {
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    if (!m || !m->store || !sender || !root) {
+        return -1;
+    }
+    return mdg_mam_handle_archive(m, sender, root, sender->bare, sender->bare,
+                                  false, out);
 }

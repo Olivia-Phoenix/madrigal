@@ -2906,6 +2906,79 @@ bad:
     return 0;
 }
 
+static int room_store_affiliation(mdg_muc *m, const char *room,
+                                  const char *bare, xmp_affiliation *out)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_status st;
+
+    *out = XMP_AFF_NONE;
+    xmp_error_clear(&err);
+    st = xmp_read_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc mam access read begin failed (status %d)", (int)st);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    st = xmp_room_affiliation(tx, room, bare, out, &err);
+    xmp_rollback(tx);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc mam access affiliation failed (status %d)", (int)st);
+        return -1;
+    }
+    return 0;
+}
+
+static int handle_mam_iq(mdg_muc *m, const mdg_session *sender,
+                         const sp_node *root, const char *room_bare,
+                         mdg_out *out)
+{
+    mdg_muc_room *r;
+    xmp_affiliation aff = XMP_AFF_NONE;
+
+    if (!m->mam) {
+        if (iq_reject(out, sender, root, room_bare, "cancel",
+                      "service-unavailable", "mam unavailable") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    r = room_find(m, room_bare);
+    if (!r || r->state != XMP_ROOM_ACTIVE || !r->archive ||
+        r->archive[0] == '\0') {
+        if (iq_reject(out, sender, root, room_bare, "cancel",
+                      "item-not-found", "no active room") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (room_store_affiliation(m, room_bare, sender->bare, &aff) != 0) {
+        if (iq_reject(out, sender, root, room_bare, "wait",
+                      "internal-server-error", "muc store failure") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (aff == XMP_AFF_OUTCAST ||
+        (r->cfg.membersonly && aff != XMP_AFF_MEMBER &&
+         aff != XMP_AFF_ADMIN && aff != XMP_AFF_OWNER)) {
+        if (iq_reject(out, sender, root, room_bare, "auth", "forbidden",
+                      "room archive forbidden") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    return mdg_mam_handle_archive(m->mam, sender, root, r->archive, r->bare,
+                                  true, out);
+}
+
 int mdg_muc_handle_iq(mdg_muc *m, const mdg_session *sender,
                       const sp_node *root, mdg_out *out)
 {
@@ -3004,6 +3077,11 @@ int mdg_muc_handle_iq(mdg_muc *m, const mdg_session *sender,
     if (child->ns && strcmp(child->ns, MDG_MUC_ADMIN_NS) == 0 && child->local &&
         strcmp(child->local, "query") == 0) {
         return handle_admin_iq(m, sender, root, to.bare, child, out);
+    }
+    if (child->ns && strcmp(child->ns, MDG_MAM_NS) == 0 && child->local &&
+        (strcmp(child->local, "query") == 0 ||
+         strcmp(child->local, "metadata") == 0)) {
+        return handle_mam_iq(m, sender, root, to.bare, out);
     }
     if (iq_reject(out, sender, root, to.bare, "cancel",
                   "service-unavailable", "unsupported room query") != 0) {

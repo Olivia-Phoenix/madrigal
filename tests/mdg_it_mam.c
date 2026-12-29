@@ -1168,13 +1168,13 @@ static void test_mam_filters_and_errors(void)
                 }
                 free_msgs(msgs, nmsg);
 
-                /* unsupported include-groupchat field -> bad-request */
+                /* invalid include-groupchat value -> bad-request */
                 send_iq(a, "alice groupchat field", "e4", NULL,
                         "<query xmlns='urn:xmpp:mam:2'>"
                         "<x xmlns='jabber:x:data' type='submit'>"
                         FORM_TYPE_FIELD
                         "<field var='include-groupchat'>"
-                        "<value>true</value></field>"
+                        "<value>maybe</value></field>"
                         "</x></query>");
                 iq = collect_iq(a, "alice groupchat field", "e4", msgs, &nmsg,
                                 32);
@@ -1274,7 +1274,7 @@ static void test_mam_filters_and_errors(void)
                     }
                     CHECK(saw_form_type && saw_with && saw_start && saw_end &&
                           saw_before && saw_after && saw_ids &&
-                          !saw_groupchat);
+                          saw_groupchat);
                     mdg_tc_stanza_free(iq);
                 }
                 free_msgs(msgs, nmsg);
