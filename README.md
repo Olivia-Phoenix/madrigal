@@ -217,7 +217,7 @@ configured canonical domain and at least one active admin account
 (`xa_has_active_admin`). A fresh or unbootstrapped database is refused with a
 message pointing at `madrigald bootstrap`; a domain mismatch is refused naming
 both domains. It then opens/creates `madrigal_db` through `xmpp-persistence`
-(schema v4) using the configured `db_sync` mode; if that fails it reports
+(schema v5) using the configured `db_sync` mode; if that fails it reports
 `madrigald: cannot open madrigal db '<path>' (status <n>)` on stderr and exits
 1. Then TLS is loaded, listeners are bound, the info line
 `domain <domain>, auth db <auth_db>, madrigal db <madrigal_db>` is logged, and

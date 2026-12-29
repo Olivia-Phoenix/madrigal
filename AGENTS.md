@@ -567,7 +567,7 @@ are linked PRIVATE.
   preferences IQ handling and archive decisions, server/account/MUC
   service/room XEP-0030 discovery and domain-only server routing, now
   implemented).
-  Still later: disco advertisement, MUC invitations/PMs/
+  Still later: entity capabilities (XEP-0115), MUC invitations/PMs/
   passwords/registration/history/status propagation/admin orphan tools, S2S,
   virtual hosting, EXTERNAL/mTLS,
   self-registration, config-in-DB, SM resumption, roster versioning,
