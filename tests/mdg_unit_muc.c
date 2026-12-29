@@ -1499,7 +1499,7 @@ static void test_config_defaults_and_instant(void)
                     "<query xmlns='http://jabber.org/protocol/muc#admin'>"
                     "<item affiliation='member'/></query></iq>",
                     &out) == 0);
-    expect_iq_err(&out, &f.alice_r1, "ad", "cancel", "service-unavailable",
+    expect_iq_err(&out, &f.alice_r1, "ad", "cancel", "item-not-found",
                   "room@conference.example.test", 1);
     drop_out(&out);
     CHECK(handle_iq(&f, &f.alice_r1,
@@ -2847,6 +2847,718 @@ static void test_subject_changes(void)
     fixture_destroy(&f);
 }
 
+/* ---- admin test helpers ------------------------------------------------- */
+
+static xmp_affiliation store_aff(fixture *f, const char *room,
+                                 const char *bare)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_affiliation a = XMP_AFF_NONE;
+
+    xmp_error_clear(&err);
+    if (xmp_read_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        return XMP_AFF_NONE;
+    }
+    xmp_error_clear(&err);
+    (void)xmp_room_affiliation(tx, room, bare, &a, &err);
+    xmp_rollback(tx);
+    return a;
+}
+
+static void store_set_aff(fixture *f, const char *room, const char *bare,
+                          xmp_affiliation aff, xmp_nick_action na,
+                          const char *nick)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f->store, &tx, &err) == XMP_OK && tx);
+    if (tx) {
+        xmp_error_clear(&err);
+        CHECK(xmp_room_set_affiliation(tx, room, bare, aff, na, nick, &err) ==
+              XMP_OK);
+        xmp_error_clear(&err);
+        CHECK(xmp_commit(tx, &err) == XMP_OK);
+    }
+}
+
+static void admin_set_xml(char *buf, size_t cap, const char *id,
+                          const char *room, const char *items)
+{
+    snprintf(buf, cap,
+             "<iq type='set' id='%s' to='%s'>"
+             "<query xmlns='http://jabber.org/protocol/muc#admin'>%s</query>"
+             "</iq>",
+             id, room, items);
+}
+
+static const sg_node *admin_result_query(const mdg_out *out, size_t idx,
+                                         const mdg_session *sender,
+                                         const char *id, const char *room)
+{
+    const sg_node *iq;
+
+    CHECK(idx < out->count);
+    if (idx >= out->count) {
+        return NULL;
+    }
+    CHECK(out->items[idx].conn == sender->conn);
+    iq = out->items[idx].stanza;
+    check_iq_node(iq, "result", id, room, sender->full);
+    return sf_child(iq, MDG_MUC_ADMIN_NS, "query");
+}
+
+static const sg_node *query_find_item(const sg_node *query, const char *attr,
+                                      const char *value)
+{
+    size_t i;
+
+    if (!query) {
+        return NULL;
+    }
+    for (i = 0; i < query->child_count; i++) {
+        const sg_node *it = &query->children[i];
+        const char *v = sf_attr(it, attr);
+
+        if (is_ns(it->ns, MDG_MUC_ADMIN_NS) && it->local &&
+            strcmp(it->local, "item") == 0 && v && strcmp(v, value) == 0) {
+            return it;
+        }
+    }
+    return NULL;
+}
+
+static void test_affiliation_lists_and_changes(void)
+{
+    fixture f;
+    mdg_out out;
+    const char *room = "room@conference.example.test";
+    static const field_pair persist[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+    };
+    const sg_node *q;
+    const sg_node *it;
+    const sg_node *err;
+    size_t i;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(seed_room_raw(f.store, room, "alice@example.test",
+                        (int64_t)xp_wall_ms(), MDG_MUC_LOCK_TIMEOUT_MS, persist,
+                        1, 1) == 0);
+    store_set_aff(&f, room, "bob@example.test", XMP_AFF_ADMIN,
+                  XMP_NICK_KEEP, NULL);
+    store_set_aff(&f, room, "carol@example.test", XMP_AFF_MEMBER, XMP_NICK_SET,
+                  "nC");
+    store_set_aff(&f, room, "erin@example.test", XMP_AFF_OUTCAST,
+                  XMP_NICK_KEEP, NULL);
+    CHECK(mdg_muc_restore(&f.muc) == 0);
+    join_ok(&f, &f.alice_r1, room, "nA", &out);
+    drop_out(&out);
+    join_ok(&f, &f.bob_r1, room, "nB", &out);
+    drop_out(&out);
+    join_ok(&f, &f.carol_r1, room, "nC", &out);
+    drop_out(&out);
+
+    /* Affiliation lists: member list sorted by jid, nick when reserved. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='m0' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='member' jid='dave@example.test'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    CHECK(out.count == 1);
+    check_iq_ok(&out, 0, &f.alice_r1, "m0", room);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='get' id='g1' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='member'/></query></iq>",
+                    &out) == 0);
+    CHECK(out.count == 1);
+    q = admin_result_query(&out, 0, &f.bob_r1, "g1", room);
+    CHECK(q && q->child_count == 2);
+    if (q && q->child_count == 2) {
+        it = &q->children[0];
+        CHECK_STR(sf_attr(it, "jid"), "carol@example.test");
+        CHECK_STR(sf_attr(it, "affiliation"), "member");
+        CHECK_STR(sf_attr(it, "nick"), "nC");
+        it = &q->children[1];
+        CHECK_STR(sf_attr(it, "jid"), "dave@example.test");
+        CHECK_STR(sf_attr(it, "affiliation"), "member");
+        CHECK(sf_attr(it, "nick") == NULL);
+    }
+    drop_out(&out);
+
+    /* Owner / admin / outcast lists. */
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='get' id='g2' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='owner'/></query></iq>",
+                    &out) == 0);
+    q = admin_result_query(&out, 0, &f.bob_r1, "g2", room);
+    CHECK(q && q->child_count == 1);
+    if (q && q->child_count == 1) {
+        CHECK_STR(sf_attr(&q->children[0], "jid"), "alice@example.test");
+    }
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='g3' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='outcast'/></query></iq>",
+                    &out) == 0);
+    q = admin_result_query(&out, 0, &f.alice_r1, "g3", room);
+    CHECK(q && q->child_count == 1);
+    if (q && q->child_count == 1) {
+        CHECK_STR(sf_attr(&q->children[0], "jid"), "erin@example.test");
+    }
+    drop_out(&out);
+
+    /* Non-admin forbidden; invalid list queries bad-request. */
+    CHECK(handle_iq(&f, &f.carol_r1,
+                    "<iq type='get' id='g4' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='member'/></query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.carol_r1, "g4", "auth", "forbidden", room, 1);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='g5' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='none'/></query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "g5", "modify", "bad-request", room, 1);
+    drop_out(&out);
+
+    /* Role list: alice moderator sees carol as participant. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='g6' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item role='participant'/></query></iq>",
+                    &out) == 0);
+    q = admin_result_query(&out, 0, &f.alice_r1, "g6", room);
+    CHECK(q && q->child_count == 1);
+    if (q && q->child_count == 1) {
+        CHECK_STR(sf_attr(&q->children[0], "nick"), "nC");
+        CHECK_STR(sf_attr(&q->children[0], "role"), "participant");
+        CHECK_STR(sf_attr(&q->children[0], "affiliation"), "member");
+        CHECK_STR(sf_attr(&q->children[0], "jid"), "carol@example.test/r1");
+    }
+    drop_out(&out);
+
+    /* Grant membership with a reserved nick to a non-occupant. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='m1' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='member' jid='dave@example.test' "
+                    "nick='Dave'/></query></iq>",
+                    &out) == 0);
+    CHECK(out.count == 1);
+    check_iq_ok(&out, 0, &f.alice_r1, "m1", room);
+    drop_out(&out);
+    CHECK(store_aff(&f, room, "dave@example.test") == XMP_AFF_MEMBER);
+
+    /* dave must use his reserved nick. */
+    {
+        mdg_session dave;
+        int conn_d = 0;
+
+        make_session(&dave, "dave", "example.test", "r1", &conn_d);
+        CHECK(handle_presence(&f, &dave,
+                              "<presence to='room@conference.example.test/Other'>"
+                              "<x xmlns='http://jabber.org/protocol/muc'/>"
+                              "</presence>",
+                              &out) == 0);
+        expect_pres_error(&out, &dave,
+                          "room@conference.example.test/Other", NULL, "cancel",
+                          "not-acceptable");
+        drop_out(&out);
+    }
+
+    /* Hierarchy errors. */
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='set' id='e1' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='admin' jid='dave@example.test'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.bob_r1, "e1", "auth", "forbidden", room, 1);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='set' id='e2' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='outcast' jid='alice@example.test'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.bob_r1, "e2", "cancel", "not-allowed", room, 1);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='e3' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='outcast' jid='alice@example.test'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "e3", "cancel", "conflict", room, 1);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='e4' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='none' jid='alice@example.test'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "e4", "cancel", "conflict", room, 1);
+    drop_out(&out);
+
+    /* Malformed items. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='e5' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='member' jid='dave@example.test/r1'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "e5", "modify", "bad-request", room, 1);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='e6' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='outcast' jid='dave@example.test' "
+                    "nick='x'/></query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "e6", "modify", "bad-request", room, 1);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='e7' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='boss' jid='dave@example.test'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "e7", "modify", "bad-request", room, 1);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='e8' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='member' jid='dave@example.test'/>"
+                    "<item affiliation='none' jid='dave@example.test'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "e8", "modify", "bad-request", room, 1);
+    drop_out(&out);
+
+    /* Multi-item all-or-nothing: valid ban of dave + forbidden admin grant by
+     * bob; dave stays member. */
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='set' id='e9' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='outcast' jid='dave@example.test'/>"
+                    "<item affiliation='admin' jid='carol@example.test'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.bob_r1, "e9", "auth", "forbidden", room, 1);
+    drop_out(&out);
+    CHECK(store_aff(&f, room, "dave@example.test") == XMP_AFF_MEMBER);
+
+    /* Ban an occupant: result IQ, self unavailable 110+301, then remaining
+     * occupants with 301. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='b1' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='outcast' jid='carol@example.test'>"
+                    "<reason>bye</reason></item></query></iq>",
+                    &out) == 0);
+    CHECK(out.count == 4);
+    if (out.count == 4) {
+        const sg_node *item2;
+
+        check_iq_ok(&out, 0, &f.alice_r1, "b1", room);
+        CHECK(out.items[1].conn == &f.conn_carol_r1);
+        item2 = check_pres(out.items[1].stanza, "room@conference.example.test/nC",
+                           "carol@example.test/r1", 1, "outcast", "none");
+        CHECK(pres_has_code(out.items[1].stanza, 301));
+        CHECK(!pres_has_code(out.items[1].stanza, 110));
+        CHECK(item2 && sf_child(item2, MDG_MUC_USER_NS, "reason") != NULL);
+        CHECK(out.items[2].conn == &f.conn_alice_r1);
+        check_pres(out.items[2].stanza, "room@conference.example.test/nC",
+                   "alice@example.test/r1", 1, "outcast", "none");
+        CHECK(pres_has_code(out.items[2].stanza, 301));
+        CHECK(out.items[3].conn == &f.conn_bob_r1);
+        check_pres(out.items[3].stanza, "room@conference.example.test/nC",
+                   "bob@example.test/r1", 1, "outcast", "none");
+        CHECK(pres_has_code(out.items[3].stanza, 301));
+    }
+    drop_out(&out);
+    CHECK(store_aff(&f, room, "carol@example.test") == XMP_AFF_OUTCAST);
+    CHECK(mdg_muc_occupant_count(&f.muc, room) == 2);
+    CHECK(handle_presence(&f, &f.carol_r1,
+                          "<presence to='room@conference.example.test/nC2'>"
+                          "<x xmlns='http://jabber.org/protocol/muc'/>"
+                          "</presence>",
+                          &out) == 0);
+    expect_pres_error(&out, &f.carol_r1,
+                      "room@conference.example.test/nC2", NULL, "auth",
+                      "forbidden");
+    drop_out(&out);
+
+    /* Occupant affiliation change (owner demotes admin bob to member):
+     * result IQ then presence updates to each occupant (110 on bob's copy). */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='a1' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='member' jid='bob@example.test'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    CHECK(out.count == 3);
+    if (out.count == 3) {
+        const sg_node *p;
+
+        check_iq_ok(&out, 0, &f.alice_r1, "a1", room);
+        CHECK(out.items[1].conn == &f.conn_alice_r1);
+        it = check_pres(out.items[1].stanza,
+                        "room@conference.example.test/nB",
+                        "alice@example.test/r1", 0, "member", "participant");
+        CHECK(it && sf_attr(it, "jid") &&
+              strcmp(sf_attr(it, "jid"), "bob@example.test/r1") == 0);
+        CHECK(out.items[2].conn == &f.conn_bob_r1);
+        it = check_pres(out.items[2].stanza,
+                        "room@conference.example.test/nB",
+                        "bob@example.test/r1", 0, "member", "participant");
+        CHECK(it && sf_attr(it, "jid") == NULL);
+        p = out.items[2].stanza;
+        CHECK(pres_has_code(p, 110));
+    }
+    drop_out(&out);
+    CHECK(store_aff(&f, room, "bob@example.test") == XMP_AFF_MEMBER);
+    /* Bob lost admin privileges. */
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='get' id='g7' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='member'/></query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.bob_r1, "g7", "auth", "forbidden", room, 1);
+    drop_out(&out);
+    (void)err;
+    (void)i;
+    fixture_destroy(&f);
+}
+
+static void test_kick_ban_and_atomicity(void)
+{
+    fixture f;
+    mdg_out out;
+    char xml[2048];
+    const char *room = "room@conference.example.test";
+    static const field_pair persist[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+    };
+    const sg_node *iq;
+    const sg_node *err;
+    const sg_node *it;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    drop_room_setup(&f, &out, room, "alice@example.test", persist, 1);
+    join_ok(&f, &f.carol_r1, room, "n3", &out);
+    drop_out(&out);
+
+    /* Kick bob (n2): kicked unavailable, result IQ, remaining unavailables. */
+    admin_set_xml(xml, sizeof xml, "k1", room,
+                  "<item nick='n2' role='none'><reason>out</reason></item>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 4);
+    if (out.count == 4) {
+        check_pres(out.items[0].stanza, "room@conference.example.test/n2",
+                   "bob@example.test/r1", 1, "none", "none");
+        CHECK(pres_has_code(out.items[0].stanza, 110));
+        CHECK(pres_has_code(out.items[0].stanza, 307));
+        it = pres_item(out.items[0].stanza);
+        CHECK(it && sf_child(it, MDG_MUC_USER_NS, "actor") &&
+              strcmp(sf_attr(sf_child(it, MDG_MUC_USER_NS, "actor"), "nick"),
+                     "n1") == 0);
+        CHECK(it && sf_child(it, MDG_MUC_USER_NS, "reason") &&
+              strcmp(sf_child(it, MDG_MUC_USER_NS, "reason")->text, "out") ==
+                  0);
+        check_iq_ok(&out, 1, &f.alice_r1, "k1", room);
+        CHECK(out.items[2].conn == &f.conn_alice_r1);
+        check_pres(out.items[2].stanza, "room@conference.example.test/n2",
+                   "alice@example.test/r1", 1, "none", "none");
+        CHECK(pres_has_code(out.items[2].stanza, 307));
+        CHECK(!pres_has_code(out.items[2].stanza, 110));
+        CHECK(out.items[3].conn == &f.conn_carol_r1);
+        check_pres(out.items[3].stanza, "room@conference.example.test/n2",
+                   "carol@example.test/r1", 1, "none", "none");
+    }
+    drop_out(&out);
+    CHECK(mdg_muc_occupant_count(&f.muc, room) == 2);
+
+    /* Non-moderator cannot kick. */
+    admin_set_xml(xml, sizeof xml, "k2", room,
+                  "<item nick='n1' role='none'/>");
+    CHECK(handle_iq(&f, &f.carol_r1, xml, &out) == 0);
+    expect_iq_err(&out, &f.carol_r1, "k2", "auth", "forbidden", room, 1);
+    drop_out(&out);
+    /* Missing nick / self kick. */
+    admin_set_xml(xml, sizeof xml, "k3", room,
+                  "<item nick='nobody' role='none'/>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "k3", "cancel", "item-not-found", room,
+                  1);
+    drop_out(&out);
+    admin_set_xml(xml, sizeof xml, "k4", room,
+                  "<item nick='n1' role='none'/>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "k4", "cancel", "conflict", room, 1);
+    drop_out(&out);
+
+    /* Submitting a 'note' style unknown child is bad-request. */
+    admin_set_xml(xml, sizeof xml, "k5", room,
+                  "<item nick='n3' role='participant'><note>x</note></item>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "k5", "modify", "bad-request", room, 1);
+    drop_out(&out);
+
+    /* Mixed role + affiliation items -> bad-request. */
+    admin_set_xml(xml, sizeof xml, "k6", room,
+                  "<item nick='n3' role='participant'/>"
+                  "<item affiliation='member' jid='dave@example.test'/>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "k6", "modify", "bad-request", room, 1);
+    drop_out(&out);
+
+    /* Carol (participant) still occupant; grant carol moderator then carol
+     * cannot kick owner or demote owner. */
+    admin_set_xml(xml, sizeof xml, "m1", room,
+                  "<item nick='n3' role='moderator'/>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 3);
+    if (out.count == 3) {
+        check_iq_ok(&out, 0, &f.alice_r1, "m1", room);
+    }
+    drop_out(&out);
+    admin_set_xml(xml, sizeof xml, "k7", room,
+                  "<item nick='n1' role='none'/>");
+    CHECK(handle_iq(&f, &f.carol_r1, xml, &out) == 0);
+    expect_iq_err(&out, &f.carol_r1, "k7", "cancel", "not-allowed", room, 1);
+    drop_out(&out);
+
+    /* All-or-nothing multi-item roles: carol cannot demote owner; carol's own
+     * demotion must not apply. */
+    admin_set_xml(xml, sizeof xml, "k8", room,
+                  "<item nick='n1' role='visitor'/>"
+                  "<item nick='n3' role='participant'/>");
+    CHECK(handle_iq(&f, &f.carol_r1, xml, &out) == 0);
+    expect_iq_err(&out, &f.carol_r1, "k8", "cancel", "not-allowed", room, 1);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='g1' to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item role='moderator'/></query></iq>",
+                    &out) == 0);
+    {
+        const sg_node *q = admin_result_query(&out, 0, &f.alice_r1, "g1", room);
+
+        CHECK(q && query_find_item(q, "nick", "n3") != NULL);
+    }
+    drop_out(&out);
+
+    /* Non-persistent room emptied by an owner-absent ban is destroyed. */
+    fixture_destroy(&f);
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    {
+        const char *room2 = "tmp@conference.example.test";
+
+        join_ok(&f, &f.alice_r1, room2, "nA", &out);
+        drop_out(&out);
+        CHECK(handle_iq(&f, &f.alice_r1,
+                        "<iq type='set' id='i1' to='tmp@conference.example.test'>"
+                        "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                        "<x xmlns='jabber:x:data' type='submit'/></query></iq>",
+                        &out) == 0);
+        CHECK(out.count == 1);
+        drop_out(&out);
+        join_ok(&f, &f.bob_r1, room2, "nB", &out);
+        drop_out(&out);
+        CHECK(handle_presence(&f, &f.alice_r1,
+                              "<presence type='unavailable' "
+                              "to='tmp@conference.example.test/nA'/>",
+                              &out) == 0);
+        drop_out(&out);
+        /* Only bob remains; owner alice (absent) bans bob -> room empty. */
+        admin_set_xml(xml, sizeof xml, "b2", room2,
+                      "<item affiliation='outcast' jid='bob@example.test'/>");
+        CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+        CHECK(out.count == 2);
+        if (out.count == 2) {
+            check_iq_ok(&out, 0, &f.alice_r1, "b2", room2);
+            check_pres(out.items[1].stanza,
+                       "tmp@conference.example.test/nB",
+                       "bob@example.test/r1", 1, "outcast", "none");
+        }
+        drop_out(&out);
+        CHECK(mdg_muc_room_exists(&f.muc, room2) == 0);
+        {
+            bool found = false;
+
+            CHECK(store_room_exists(f.store, room2, &found) == 0);
+            CHECK(!found);
+        }
+    }
+    (void)iq;
+    (void)err;
+    fixture_destroy(&f);
+}
+
+static void test_voice_and_moderator_roles(void)
+{
+    fixture f;
+    mdg_out out;
+    char xml[2048];
+    const char *room = "room@conference.example.test";
+    static const field_pair mod_room[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+        { "muc#roomconfig_moderatedroom", "1" },
+    };
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(seed_room_raw(f.store, room, "alice@example.test",
+                        (int64_t)xp_wall_ms(), MDG_MUC_LOCK_TIMEOUT_MS,
+                        mod_room, 2, 1) == 0);
+    store_set_aff(&f, room, "bob@example.test", XMP_AFF_ADMIN,
+                  XMP_NICK_KEEP, NULL);
+    store_set_aff(&f, room, "carol@example.test", XMP_AFF_MEMBER,
+                  XMP_NICK_KEEP, NULL);
+    CHECK(mdg_muc_restore(&f.muc) == 0);
+    join_ok(&f, &f.alice_r1, room, "nA", &out);
+    drop_out(&out);
+    join_ok(&f, &f.bob_r1, room, "nB", &out);
+    drop_out(&out);
+    join_ok(&f, &f.carol_r1, room, "nC", &out);
+    CHECK(out.count == 6);
+    if (out.count == 6) {
+        const sg_node *it = check_pres(out.items[2].stanza,
+                                       "room@conference.example.test/nC",
+                                       "carol@example.test/r1", 0, "member",
+                                       "visitor");
+
+        CHECK(it != NULL);
+        CHECK(pres_has_code(out.items[2].stanza, 110));
+    }
+    drop_out(&out);
+
+    /* Visitor cannot send groupchat; grant voice then can. */
+    CHECK(handle_message(&f, &f.carol_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat'><body>x</body></message>",
+                         &out) == 0);
+    CHECK(out.count == 1);
+    drop_out(&out);
+
+    admin_set_xml(xml, sizeof xml, "v1", room,
+                  "<item nick='nC' role='participant'><reason>ok</reason>"
+                  "</item>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 4);
+    if (out.count == 4) {
+        const sg_node *it;
+
+        check_iq_ok(&out, 0, &f.alice_r1, "v1", room);
+        it = check_pres(out.items[1].stanza,
+                        "room@conference.example.test/nC",
+                        "alice@example.test/r1", 0, "member", "participant");
+        CHECK(it && sf_attr(it, "jid") &&
+              strcmp(sf_attr(it, "jid"), "carol@example.test/r1") == 0);
+        it = check_pres(out.items[2].stanza,
+                        "room@conference.example.test/nC",
+                        "bob@example.test/r1", 0, "member", "participant");
+        CHECK(it != NULL);
+        it = check_pres(out.items[3].stanza,
+                        "room@conference.example.test/nC",
+                        "carol@example.test/r1", 0, "member", "participant");
+        CHECK(it != NULL);
+        CHECK(pres_has_code(out.items[3].stanza, 110));
+        CHECK(it && sf_child(it, MDG_MUC_USER_NS, "reason") != NULL);
+    }
+    drop_out(&out);
+
+    CHECK(handle_message(&f, &f.carol_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat'><body>x</body></message>",
+                         &out) == 0);
+    CHECK(out.count == 3);
+    drop_out(&out);
+
+    /* Revoke voice -> visitor presence updates. */
+    admin_set_xml(xml, sizeof xml, "v2", room,
+                  "<item nick='nC' role='visitor'/>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 4);
+    if (out.count == 4) {
+        check_pres(out.items[1].stanza, "room@conference.example.test/nC",
+                   "alice@example.test/r1", 0, "member", "visitor");
+    }
+    drop_out(&out);
+    CHECK(handle_message(&f, &f.carol_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat'><body>x</body></message>",
+                         &out) == 0);
+    CHECK(out.count == 1);
+    drop_out(&out);
+
+    /* No-op same role: result IQ only. */
+    admin_set_xml(xml, sizeof xml, "v3", room,
+                  "<item nick='nC' role='visitor'/>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 1);
+    check_iq_ok(&out, 0, &f.alice_r1, "v3", room);
+    drop_out(&out);
+
+    /* Bob (admin) grants carol moderator; carol (member moderator) cannot
+     * revoke voice from admin bob nor grant moderator to someone else. */
+    admin_set_xml(xml, sizeof xml, "v4", room,
+                  "<item nick='nC' role='moderator'/>");
+    CHECK(handle_iq(&f, &f.bob_r1, xml, &out) == 0);
+    CHECK(out.count == 4);
+    drop_out(&out);
+    admin_set_xml(xml, sizeof xml, "v5", room,
+                  "<item nick='nB' role='visitor'/>");
+    CHECK(handle_iq(&f, &f.carol_r1, xml, &out) == 0);
+    expect_iq_err(&out, &f.carol_r1, "v5", "cancel", "not-allowed", room, 1);
+    drop_out(&out);
+    admin_set_xml(xml, sizeof xml, "v6", room,
+                  "<item nick='nC' role='participant'/>");
+    CHECK(handle_iq(&f, &f.carol_r1, xml, &out) == 0);
+    expect_iq_err(&out, &f.carol_r1, "v6", "auth", "forbidden", room, 1);
+    drop_out(&out);
+    /* Admin (bob) cannot demote owner alice's role. */
+    admin_set_xml(xml, sizeof xml, "v7", room,
+                  "<item nick='nA' role='visitor'/>");
+    CHECK(handle_iq(&f, &f.bob_r1, xml, &out) == 0);
+    expect_iq_err(&out, &f.bob_r1, "v7", "cancel", "not-allowed", room, 1);
+    drop_out(&out);
+    /* Missing nick for role item: bad-request. */
+    admin_set_xml(xml, sizeof xml, "v8", room,
+                  "<item role='participant'/>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "v8", "modify", "bad-request", room, 1);
+    drop_out(&out);
+    /* Admin query on a locked/nonexistent room -> item-not-found. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='v9' to='nope@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='member'/></query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "v9", "cancel", "item-not-found",
+                  "nope@conference.example.test", 1);
+    drop_out(&out);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_target_classification();
@@ -2862,6 +3574,9 @@ int main(void)
     test_groupchat_archive_and_mirrors();
     test_groupchat_plain_and_stripping();
     test_subject_changes();
+    test_affiliation_lists_and_changes();
+    test_kick_ban_and_atomicity();
+    test_voice_and_moderator_roles();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
