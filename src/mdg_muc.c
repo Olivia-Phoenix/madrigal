@@ -311,7 +311,8 @@ static sg_node *node_new(const char *ns, const char *local)
     return n;
 }
 
-static int node_add_attr(sg_node *n, const char *local, const char *value)
+static int node_add_attr_ns(sg_node *n, const char *ns, const char *local,
+                            const char *value)
 {
     sg_attr *grown;
     sg_attr *a;
@@ -324,9 +325,9 @@ static int node_add_attr(sg_node *n, const char *local, const char *value)
     n->attrs = grown;
     a = (sg_attr *)&n->attrs[n->attr_count];
     memset(a, 0, sizeof *a);
-    a->ns = dup_str("");
+    a->ns = dup_str(ns ? ns : "");
     a->local = dup_str(local);
-    a->value = dup_str(value);
+    a->value = dup_str(value ? value : "");
     if (!a->ns || !a->local || !a->value) {
         free((void *)a->ns);
         free((void *)a->local);
@@ -336,6 +337,11 @@ static int node_add_attr(sg_node *n, const char *local, const char *value)
     }
     n->attr_count++;
     return 0;
+}
+
+static int node_add_attr(sg_node *n, const char *local, const char *value)
+{
+    return node_add_attr_ns(n, "", local, value);
 }
 
 static int node_add_child(sg_node *parent, sg_node *child)
@@ -2993,6 +2999,742 @@ int mdg_muc_handle_iq(mdg_muc *m, const mdg_session *sender,
     }
     if (iq_reject(out, sender, root, to.bare, "cancel",
                   "service-unavailable", "unsupported room query") != 0) {
+        mdg_out_free(out);
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- groupchat messages ------------------------------------------------- */
+
+static int message_fail(mdg_out *out, const mdg_session *sender,
+                        const sp_node *root, const char *from,
+                        const char *err_type, const char *cond,
+                        const char *reason)
+{
+    sg_node *node = NULL;
+    const char *id = root ? mdg_sp_attr(root, "id") : NULL;
+
+    if (id && id[0] == '\0') {
+        id = NULL;
+    }
+    mdg_log(MDG_LOG_INFO, MDG_MUC_COMPONENT,
+            "sending error to sender: %s (%s)", cond, reason);
+    if (mdg_sg_message_error(id, from, sender->full, err_type, cond,
+                             &node) != MDG_SG_OK ||
+        !node) {
+        return -1;
+    }
+    if (mdg_out_add(out, sender->conn, node) != 0) {
+        mdg_sg_free(node);
+        return -1;
+    }
+    return 0;
+}
+
+/* Deep copy an sp subtree into an sg_node. At the message root, skip the
+ * from/to/type attributes and strip direct stanza-id and muc#user children. */
+static sg_node *clone_sp_filtered(const sp_node *src, int root_level)
+{
+    sg_node *n;
+    size_t i;
+
+    if (!src) {
+        return NULL;
+    }
+    n = node_new(src->ns ? src->ns : "", src->local ? src->local : "");
+    if (!n) {
+        return NULL;
+    }
+    if (src->attr_count > 0 && !src->attrs) {
+        mdg_sg_free(n);
+        return NULL;
+    }
+    for (i = 0; i < src->attr_count; i++) {
+        const sp_attr *a = &src->attrs[i];
+        const char *ans = a->ns ? a->ns : "";
+
+        if (root_level && ans[0] == '\0' && a->local &&
+            (strcmp(a->local, "from") == 0 ||
+             strcmp(a->local, "to") == 0 ||
+             strcmp(a->local, "type") == 0)) {
+            continue;
+        }
+        if (node_add_attr_ns(n, ans, a->local ? a->local : "",
+                             a->value ? a->value : "") != 0) {
+            mdg_sg_free(n);
+            return NULL;
+        }
+    }
+    if (src->text) {
+        n->text = dup_str(src->text);
+        if (!n->text) {
+            mdg_sg_free(n);
+            return NULL;
+        }
+    }
+    if (src->child_count > 0 && !src->children) {
+        mdg_sg_free(n);
+        return NULL;
+    }
+    for (i = 0; i < src->child_count; i++) {
+        const sp_node *c = &src->children[i];
+        const char *cns = c->ns ? c->ns : "";
+        sg_node *child;
+
+        if (root_level &&
+            ((strcmp(cns, "urn:xmpp:sid:0") == 0 && c->local &&
+              strcmp(c->local, "stanza-id") == 0) ||
+             (strcmp(cns, MDG_MUC_USER_NS) == 0 && c->local &&
+              strcmp(c->local, "x") == 0))) {
+            continue;
+        }
+        child = clone_sp_filtered(c, 0);
+        if (!child) {
+            mdg_sg_free(n);
+            return NULL;
+        }
+        if (node_add_child(n, child) != 0) {
+            mdg_sg_free(child);
+            mdg_sg_free(n);
+            return NULL;
+        }
+    }
+    return n;
+}
+
+static sg_node *sg_clone(const sg_node *src)
+{
+    sg_node *n;
+    size_t i;
+
+    if (!src) {
+        return NULL;
+    }
+    n = node_new(src->ns ? src->ns : "", src->local ? src->local : "");
+    if (!n) {
+        return NULL;
+    }
+    for (i = 0; i < src->attr_count; i++) {
+        const sg_attr *a = &src->attrs[i];
+
+        if (node_add_attr_ns(n, a->ns ? a->ns : "",
+                             a->local ? a->local : "",
+                             a->value ? a->value : "") != 0) {
+            mdg_sg_free(n);
+            return NULL;
+        }
+    }
+    if (src->text) {
+        n->text = dup_str(src->text);
+        if (!n->text) {
+            mdg_sg_free(n);
+            return NULL;
+        }
+    }
+    for (i = 0; i < src->child_count; i++) {
+        sg_node *c = sg_clone(&src->children[i]);
+
+        if (!c) {
+            mdg_sg_free(n);
+            return NULL;
+        }
+        if (node_add_child(n, c) != 0) {
+            mdg_sg_free(c);
+            mdg_sg_free(n);
+            return NULL;
+        }
+    }
+    return n;
+}
+
+static int append_stanza_id(sg_node *msg, const char *uid, const char *by)
+{
+    sg_node *sid = node_new("urn:xmpp:sid:0", "stanza-id");
+
+    if (!sid) {
+        return -1;
+    }
+    if (node_add_attr(sid, "id", uid) != 0 ||
+        node_add_attr(sid, "by", by) != 0) {
+        mdg_sg_free(sid);
+        return -1;
+    }
+    if (node_add_child(msg, sid) != 0) {
+        mdg_sg_free(sid);
+        return -1;
+    }
+    return 0;
+}
+
+static int append_anon_item(sg_node *msg, xmp_affiliation aff, xmp_role role,
+                            const char *real_jid)
+{
+    sg_node *x = node_new(MDG_MUC_USER_NS, "x");
+    sg_node *item = NULL;
+
+    if (!x) {
+        return -1;
+    }
+    item = node_new(MDG_MUC_USER_NS, "item");
+    if (!item) {
+        mdg_sg_free(x);
+        return -1;
+    }
+    if (node_add_attr(item, "affiliation", aff_name(aff)) != 0 ||
+        node_add_attr(item, "role", role_name(role)) != 0 ||
+        node_add_attr(item, "jid", real_jid) != 0) {
+        mdg_sg_free(item);
+        mdg_sg_free(x);
+        return -1;
+    }
+    if (node_add_child(x, item) != 0) {
+        mdg_sg_free(item);
+        mdg_sg_free(x);
+        return -1;
+    }
+    if (node_add_child(msg, x) != 0) {
+        mdg_sg_free(x);
+        return -1;
+    }
+    return 0;
+}
+
+static sg_node *build_groupchat_blob(const sp_node *src, const char *from_jid,
+                                     const char *to_jid)
+{
+    sg_node *msg = clone_sp_filtered(src, 1);
+
+    if (!msg) {
+        return NULL;
+    }
+    if (node_add_attr(msg, "from", from_jid) != 0 ||
+        (to_jid && node_add_attr(msg, "to", to_jid) != 0) ||
+        node_add_attr(msg, "type", "groupchat") != 0) {
+        mdg_sg_free(msg);
+        return NULL;
+    }
+    return msg;
+}
+
+static int serialize_sg(const sg_node *n, char **bytes, size_t *len)
+{
+    *bytes = NULL;
+    *len = 0;
+    if (mdg_sg_serialize(n, bytes, len) != MDG_SG_OK || !*bytes) {
+        free(*bytes);
+        *bytes = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static int append_groupchat_row(xmp_txn *tx, const char *archive,
+                                const char *uid, const char *with_jid,
+                                int64_t ts, const char *stanza, size_t len,
+                                const char *body, const xmp_mirror_ref *mirror,
+                                xmp_error *err)
+{
+    xmp_new_message msg;
+    xmp_append_result res;
+
+    memset(&msg, 0, sizeof msg);
+    memset(&res, 0, sizeof res);
+    msg.kind = XMP_KIND_GROUPCHAT;
+    msg.with_jid = with_jid;
+    msg.ts = ts;
+    msg.stanza.data = (const uint8_t *)stanza;
+    msg.stanza.len = len;
+    msg.body = body;
+    msg.mirror_of = mirror;
+    msg.offline = false;
+    if (xmp_append(tx, archive, uid, &msg, &res, err) != XMP_OK ||
+        !res.stored) {
+        return -1;
+    }
+    return 0;
+}
+
+static int handle_groupchat_body(mdg_muc *m, const mdg_session *sender,
+                                 const sp_node *root, mdg_muc_room *r,
+                                 const mdg_muc_occupant *occ,
+                                 const char *body_text, mdg_out *out)
+{
+    size_t n = r->occ_count;
+    const char **distinct = NULL;
+    size_t *occ_idx = NULL;
+    char (*leaf_uids)[XMP_UID_BUF] = NULL;
+    sg_node **leaf_blobs = NULL;
+    size_t dcount = 0;
+    char from[MDG_JID_MAX + 4];
+    char room_uid[XMP_UID_BUF];
+    sg_node *blob = NULL;
+    char *room_bytes = NULL;
+    size_t room_len = 0;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_status st;
+    int64_t now = (int64_t)xp_wall_ms();
+    size_t i;
+    int rc = -1;
+
+    if (build_from_jid(from, sizeof from, r->bare, occ->nick) != 0) {
+        return -1;
+    }
+    distinct = calloc(n, sizeof *distinct);
+    occ_idx = calloc(n, sizeof *occ_idx);
+    leaf_uids = calloc(n, sizeof *leaf_uids);
+    leaf_blobs = calloc(n, sizeof *leaf_blobs);
+    if (!distinct || !occ_idx || !leaf_uids || !leaf_blobs) {
+        goto done;
+    }
+    blob = build_groupchat_blob(root, from, NULL);
+    if (!blob) {
+        goto done;
+    }
+    if (r->cfg.whois_anyone &&
+        append_anon_item(blob, occ->affiliation, occ->role,
+                         sender->full) != 0) {
+        goto done;
+    }
+    xmp_error_clear(&err);
+    if (xmp_new_uid(m->store, room_uid, &err) != XMP_OK) {
+        goto done;
+    }
+    if (append_stanza_id(blob, room_uid, r->bare) != 0 ||
+        serialize_sg(blob, &room_bytes, &room_len) != 0) {
+        goto done;
+    }
+    for (i = 0; i < n; i++) {
+        const char *bare = r->occ[i].session->bare;
+        size_t j;
+        int found = 0;
+
+        for (j = 0; j < dcount; j++) {
+            if (strcmp(distinct[j], bare) == 0) {
+                occ_idx[i] = j;
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            distinct[dcount] = bare;
+            occ_idx[i] = dcount;
+            dcount++;
+        }
+    }
+    for (i = 0; i < dcount; i++) {
+        xmp_error_clear(&err);
+        if (xmp_new_uid(m->store, leaf_uids[i], &err) != XMP_OK) {
+            goto done;
+        }
+        leaf_blobs[i] = sg_clone(blob);
+        if (!leaf_blobs[i] ||
+            append_stanza_id(leaf_blobs[i], leaf_uids[i], distinct[i]) != 0) {
+            goto done;
+        }
+    }
+
+    xmp_error_clear(&err);
+    st = xmp_write_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc message write begin failed (status %d)", (int)st);
+        goto store_fail;
+    }
+    xmp_error_clear(&err);
+    if (append_groupchat_row(tx, r->archive, room_uid, sender->bare, now,
+                             room_bytes, room_len, body_text, NULL, &err) !=
+        0) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc room archive append failed");
+        goto store_fail;
+    }
+    for (i = 0; i < dcount; i++) {
+        char *bytes = NULL;
+        size_t len = 0;
+        xmp_mirror_ref mirror;
+
+        if (serialize_sg(leaf_blobs[i], &bytes, &len) != 0) {
+            free(bytes);
+            goto store_fail;
+        }
+        memset(&mirror, 0, sizeof mirror);
+        mirror.archive = r->archive;
+        copy_str(mirror.uid, sizeof mirror.uid, room_uid);
+        xmp_error_clear(&err);
+        st = append_groupchat_row(tx, distinct[i], leaf_uids[i], r->bare, now,
+                                  bytes, len, body_text, &mirror, &err);
+        free(bytes);
+        if (st != 0) {
+            mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                    "muc mirror archive append failed for %s", distinct[i]);
+            goto store_fail;
+        }
+    }
+    xmp_error_clear(&err);
+    st = xmp_commit(tx, &err);
+    tx = NULL;
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc message commit failed (status %d)", (int)st);
+        goto store_fail;
+    }
+
+    for (i = 0; i < n; i++) {
+        sg_node *wire = sg_clone(leaf_blobs[occ_idx[i]]);
+
+        if (!wire ||
+            node_add_attr(wire, "to", r->occ[i].session->full) != 0) {
+            mdg_sg_free(wire);
+            goto done;
+        }
+        if (mdg_out_add(out, r->occ[i].session->conn, wire) != 0) {
+            mdg_sg_free(wire);
+            goto done;
+        }
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "groupchat from %s in %s",
+            sender->full, r->bare);
+    rc = 0;
+    goto done;
+
+store_fail:
+    if (tx) {
+        xmp_rollback(tx);
+        tx = NULL;
+    }
+    if (message_fail(out, sender, root, r->bare, "wait",
+                     "internal-server-error", "muc store failure") != 0) {
+        rc = -1;
+    } else {
+        rc = 0;
+    }
+done:
+    free(room_bytes);
+    if (leaf_blobs) {
+        for (i = 0; i < n; i++) {
+            mdg_sg_free(leaf_blobs[i]);
+        }
+    }
+    free(leaf_blobs);
+    free(leaf_uids);
+    free(occ_idx);
+    free((void *)distinct);
+    mdg_sg_free(blob);
+    return rc;
+}
+
+static int handle_groupchat_subject(mdg_muc *m, const mdg_session *sender,
+                                    const sp_node *root, mdg_muc_room *r,
+                                    const mdg_muc_occupant *occ,
+                                    const char *subject_text, mdg_out *out)
+{
+    char from[MDG_JID_MAX + 4];
+    char room_uid[XMP_UID_BUF];
+    sg_node *blob = NULL;
+    char *room_bytes = NULL;
+    size_t room_len = 0;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_status st;
+    bool changed = false;
+    int64_t now = (int64_t)xp_wall_ms();
+    size_t i;
+    int rc = -1;
+
+    if (strlen(subject_text) > MDG_MUC_TEXT_MAX) {
+        if (message_fail(out, sender, root, r->bare, "modify", "bad-request",
+                         "subject too long") != 0) {
+            return -1;
+        }
+        return 0;
+    }
+    if (build_from_jid(from, sizeof from, r->bare, occ->nick) != 0) {
+        return -1;
+    }
+    blob = build_groupchat_blob(root, from, NULL);
+    if (!blob) {
+        goto done;
+    }
+    if (r->cfg.whois_anyone &&
+        append_anon_item(blob, occ->affiliation, occ->role,
+                         sender->full) != 0) {
+        goto done;
+    }
+    xmp_error_clear(&err);
+    if (xmp_new_uid(m->store, room_uid, &err) != XMP_OK ||
+        append_stanza_id(blob, room_uid, r->bare) != 0 ||
+        serialize_sg(blob, &room_bytes, &room_len) != 0) {
+        goto done;
+    }
+    xmp_error_clear(&err);
+    st = xmp_write_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc subject write begin failed (status %d)", (int)st);
+        goto store_fail;
+    }
+    xmp_error_clear(&err);
+    st = xmp_room_set_subject(tx, r->bare, subject_text, now, &changed, &err);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc subject store failed (status %d)", (int)st);
+        goto store_fail;
+    }
+    xmp_error_clear(&err);
+    if (append_groupchat_row(tx, r->archive, room_uid, sender->bare, now,
+                             room_bytes, room_len, NULL, NULL, &err) != 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc subject archive append failed");
+        goto store_fail;
+    }
+    xmp_error_clear(&err);
+    st = xmp_commit(tx, &err);
+    tx = NULL;
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc subject commit failed (status %d)", (int)st);
+        goto store_fail;
+    }
+    free(r->subject);
+    r->subject = subject_text[0] != '\0' ? dup_str(subject_text) : NULL;
+    if (subject_text[0] != '\0' && !r->subject) {
+        goto done;
+    }
+    r->has_subject_ts = 1;
+    r->subject_ts = now;
+    for (i = 0; i < r->occ_count; i++) {
+        sg_node *wire = sg_clone(blob);
+
+        if (!wire ||
+            node_add_attr(wire, "to", r->occ[i].session->full) != 0) {
+            mdg_sg_free(wire);
+            goto done;
+        }
+        if (mdg_out_add(out, r->occ[i].session->conn, wire) != 0) {
+            mdg_sg_free(wire);
+            goto done;
+        }
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "subject change in %s",
+            r->bare);
+    rc = 0;
+    goto done;
+store_fail:
+    if (tx) {
+        xmp_rollback(tx);
+        tx = NULL;
+    }
+    if (message_fail(out, sender, root, r->bare, "wait",
+                     "internal-server-error", "muc store failure") != 0) {
+        rc = -1;
+    } else {
+        rc = 0;
+    }
+done:
+    free(room_bytes);
+    mdg_sg_free(blob);
+    return rc;
+}
+
+static int handle_groupchat_plain(mdg_muc *m, const mdg_session *sender,
+                                  const sp_node *root, mdg_muc_room *r,
+                                  const mdg_muc_occupant *occ, mdg_out *out)
+{
+    char from[MDG_JID_MAX + 4];
+    sg_node *blob;
+    size_t i;
+
+    (void)m;
+    (void)sender;
+    if (build_from_jid(from, sizeof from, r->bare, occ->nick) != 0) {
+        return -1;
+    }
+    blob = build_groupchat_blob(root, from, NULL);
+    if (!blob) {
+        return -1;
+    }
+    for (i = 0; i < r->occ_count; i++) {
+        sg_node *wire = sg_clone(blob);
+
+        if (!wire ||
+            node_add_attr(wire, "to", r->occ[i].session->full) != 0) {
+            mdg_sg_free(wire);
+            mdg_sg_free(blob);
+            return -1;
+        }
+        if (mdg_out_add(out, r->occ[i].session->conn, wire) != 0) {
+            mdg_sg_free(wire);
+            mdg_sg_free(blob);
+            return -1;
+        }
+    }
+    mdg_sg_free(blob);
+    return 0;
+}
+
+int mdg_muc_handle_message(mdg_muc *m, const mdg_session *sender,
+                           const sp_node *root, mdg_out *out)
+{
+    mdg_jid to;
+    const char *to_attr;
+    const char *type;
+    const char *err_type = NULL;
+    const char *cond = NULL;
+    const char *err_from;
+    sg_node *clone = NULL;
+    int fits;
+    mdg_muc_room *r;
+    mdg_muc_occupant *occ;
+    int has_body = 0;
+    int has_subject = 0;
+    const char *body_text = NULL;
+    const char *subject_text = NULL;
+    size_t i;
+    int rc;
+
+    if (!out) {
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    if (!m || !sender || !root) {
+        return -1;
+    }
+    if (!m->enabled) {
+        return 0;
+    }
+    to_attr = mdg_sp_attr(root, "to");
+    if (!to_attr || mdg_jid_parse(to_attr, &to) != MDG_JID_OK ||
+        !mdg_domain_equal(to.domain, m->muc_domain)) {
+        return 0;
+    }
+    err_from = to.has_localpart
+                   ? (to.has_resource ? to.full : to.bare)
+                   : to_attr;
+    if (!check_sender_from(root, sender, &err_type, &cond)) {
+        if (message_fail(out, sender, root, err_from, err_type, cond,
+                         "bad sender from") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (!to.has_localpart) {
+        if (message_fail(out, sender, root, to_attr, "cancel",
+                         "service-unavailable", "no room") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (mdg_sg_from_sp(root, NULL, &clone) != MDG_SG_OK || !clone) {
+        mdg_sg_free(clone);
+        return -1;
+    }
+    fits = mdg_sg_measure(clone, MDG_MUC_MESSAGE_XML_MAX);
+    mdg_sg_free(clone);
+    if (fits == 0) {
+        if (message_fail(out, sender, root, err_from, "cancel",
+                         "resource-constraint", "stanza too large") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (fits < 0) {
+        return -1;
+    }
+    type = mdg_sp_attr(root, "type");
+    if (to.has_resource) {
+        if (type && strcmp(type, "groupchat") == 0) {
+            if (message_fail(out, sender, root, to.full, "modify",
+                             "bad-request", "groupchat to occupant JID") !=
+                0) {
+                mdg_out_free(out);
+                return -1;
+            }
+            return 0;
+        }
+        if (message_fail(out, sender, root, to.full, "cancel",
+                         "feature-not-implemented",
+                         "private messages unsupported") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (!type || strcmp(type, "groupchat") != 0) {
+        if (message_fail(out, sender, root, to.bare, "modify", "bad-request",
+                         "not groupchat") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    r = room_find(m, to.bare);
+    if (!r) {
+        if (message_fail(out, sender, root, to.bare, "modify",
+                         "not-acceptable", "no such room") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    occ = occ_find_session(r, sender);
+    if (!occ) {
+        if (message_fail(out, sender, root, to.bare, "modify",
+                         "not-acceptable", "not an occupant") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (occ->role == XMP_ROLE_VISITOR) {
+        if (message_fail(out, sender, root, to.bare, "auth", "forbidden",
+                         "no voice") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    for (i = 0; i < root->child_count; i++) {
+        const sp_node *c = &root->children[i];
+        const char *cns = c->ns ? c->ns : "";
+
+        if ((cns[0] == '\0' || strcmp(cns, MDG_MUC_CLIENT_NS) == 0) &&
+            c->local) {
+            if (strcmp(c->local, "body") == 0) {
+                if (!has_body) {
+                    body_text = c->text;
+                }
+                has_body = 1;
+            } else if (strcmp(c->local, "subject") == 0) {
+                if (!has_subject) {
+                    subject_text = c->text ? c->text : "";
+                }
+                has_subject = 1;
+            }
+        }
+    }
+    if (has_body) {
+        rc = handle_groupchat_body(m, sender, root, r, occ, body_text, out);
+    } else if (has_subject) {
+        if (!(occ->role == XMP_ROLE_MODERATOR ||
+              (r->cfg.changesubject && occ->role == XMP_ROLE_PARTICIPANT))) {
+            if (message_fail(out, sender, root, to.bare, "auth", "forbidden",
+                             "cannot change subject") != 0) {
+                mdg_out_free(out);
+                return -1;
+            }
+            return 0;
+        }
+        rc = handle_groupchat_subject(m, sender, root, r, occ, subject_text,
+                                      out);
+    } else {
+        rc = handle_groupchat_plain(m, sender, root, r, occ, out);
+    }
+    if (rc != 0) {
         mdg_out_free(out);
         return -1;
     }

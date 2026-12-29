@@ -63,6 +63,8 @@ int mdg_muc_handle_presence(mdg_muc *m, const mdg_session *sender,
                             const sp_node *root, mdg_out *out);
 int mdg_muc_handle_iq(mdg_muc *m, const mdg_session *sender,
                       const sp_node *root, mdg_out *out);
+int mdg_muc_handle_message(mdg_muc *m, const mdg_session *sender,
+                           const sp_node *root, mdg_out *out);
 int mdg_muc_session_leave_all(mdg_muc *m, const mdg_session *session,
                               mdg_out *out);
 void mdg_muc_shutdown(mdg_muc *m, mdg_out *out);

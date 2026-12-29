@@ -2065,6 +2065,788 @@ static void test_config_validation_and_reconfigure(void)
     fixture_destroy(&f);
 }
 
+/* ---- message test helpers ----------------------------------------------- */
+
+static int handle_message(fixture *f, const mdg_session *sender,
+                          const char *xml, mdg_out *out)
+{
+    return handle_fn_xml(&f->muc, sender, xml, mdg_muc_handle_message, out);
+}
+
+static int sg_count_children(const sg_node *n, const char *ns,
+                             const char *local)
+{
+    size_t i;
+    int count = 0;
+
+    if (!n) {
+        return 0;
+    }
+    for (i = 0; i < n->child_count; i++) {
+        const sg_node *c = &n->children[i];
+
+        if (is_ns(c->ns, ns) && c->local && strcmp(c->local, local) == 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static const sg_node *sg_nth_child(const sg_node *n, const char *ns,
+                                   const char *local, int nth)
+{
+    size_t i;
+
+    if (!n) {
+        return NULL;
+    }
+    for (i = 0; i < n->child_count; i++) {
+        const sg_node *c = &n->children[i];
+
+        if (is_ns(c->ns, ns) && c->local && strcmp(c->local, local) == 0) {
+            if (nth == 0) {
+                return c;
+            }
+            nth--;
+        }
+    }
+    return NULL;
+}
+
+static const sp_node *sp_child_ns(const sp_node *n, const char *ns,
+                                  const char *local, int nth)
+{
+    size_t i;
+
+    if (!n) {
+        return NULL;
+    }
+    for (i = 0; i < n->child_count; i++) {
+        const sp_node *c = &n->children[i];
+        const char *cns = c->ns ? c->ns : "";
+
+        if (strcmp(cns, ns) == 0 && c->local &&
+            strcmp(c->local, local) == 0) {
+            if (nth == 0) {
+                return c;
+            }
+            nth--;
+        }
+    }
+    return NULL;
+}
+
+static void fetch_archive(fixture *f, const char *archive,
+                          xmp_archive_page *page)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_archive_query q;
+
+    memset(page, 0, sizeof *page);
+    memset(&q, 0, sizeof q);
+    q.include_groupchat = XMP_GC_NONE;
+    q.limit = 100;
+    xmp_error_clear(&err);
+    if (xmp_read_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        CHECK(0);
+        return;
+    }
+    xmp_error_clear(&err);
+    CHECK(xmp_page(tx, archive, &q, page, &err) == XMP_OK);
+    xmp_rollback(tx);
+}
+
+static void get_room_archive(fixture *f, const char *room_bare,
+                             char *out, size_t cap)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_room r;
+    bool found = false;
+
+    memset(&r, 0, sizeof r);
+    out[0] = '\0';
+    xmp_error_clear(&err);
+    if (xmp_read_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        CHECK(0);
+        return;
+    }
+    xmp_error_clear(&err);
+    CHECK(xmp_room_get(tx, room_bare, &r, &found, &err) == XMP_OK);
+    CHECK(found);
+    if (found && r.archive) {
+        snprintf(out, cap, "%s", r.archive);
+    }
+    xmp_room_free(&r);
+    xmp_rollback(tx);
+}
+
+static int parse_sp_blob(const xmp_archived_message *row, sp_node **out)
+{
+    *out = NULL;
+    if (!row->stanza.data || row->stanza.len == 0) {
+        return -1;
+    }
+    return mdg_sp_parse_stanza(row->stanza.data, row->stanza.len, out) ==
+                   MDG_SG_OK &&
+           *out
+               ? 0
+               : -1;
+}
+
+static void drop_room_setup(fixture *f, mdg_out *out, const char *room,
+                            const char *owner_bare, const field_pair *fields,
+                            size_t nfields)
+{
+    CHECK(seed_room_raw(f->store, room, owner_bare,
+                        (int64_t)xp_wall_ms(), MDG_MUC_LOCK_TIMEOUT_MS, fields,
+                        nfields, 1) == 0);
+    CHECK(mdg_muc_restore(&f->muc) == 0);
+    join_ok(f, &f->alice_r1, room, "n1", out);
+    drop_out(out);
+    join_ok(f, &f->bob_r1, room, "n2", out);
+    drop_out(out);
+}
+
+/* ---- message tests ------------------------------------------------------ */
+
+static void test_groupchat_archive_and_mirrors(void)
+{
+    fixture f;
+    mdg_out out;
+    static const field_pair persist[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+    };
+    static const field_pair anon[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+        { "muc#roomconfig_whois", "anyone" },
+    };
+    const char *room = "room@conference.example.test";
+    char archive[1024];
+    char radir[64];
+    char bdir[64];
+    xmp_archive_page page;
+    const sg_node *m0;
+    const sg_node *m1;
+    const sg_node *sid;
+    const sg_node *body;
+    const sg_node *x;
+    const sg_node *item;
+    sp_node *sp = NULL;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    drop_room_setup(&f, &out, room, "owner@example.test", persist, 1);
+    get_room_archive(&f, room, archive, sizeof archive);
+
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='m1'>"
+                         "<body>hello</body>"
+                         "<stanza-id xmlns='urn:xmpp:sid:0' id='client' "
+                         "by='room@conference.example.test'/>"
+                         "<x xmlns='http://jabber.org/protocol/muc#user'>"
+                         "<item/></x></message>",
+                         &out) == 0);
+    CHECK(out.count == 2);
+    if (out.count != 2) {
+        drop_out(&out);
+        fixture_destroy(&f);
+        return;
+    }
+    CHECK(out.items[0].conn == &f.conn_alice_r1);
+    CHECK(out.items[1].conn == &f.conn_bob_r1);
+    m0 = out.items[0].stanza;
+    m1 = out.items[1].stanza;
+    CHECK_STR(m0->local, "message");
+    CHECK_STR(sf_attr(m0, "from"), "room@conference.example.test/n1");
+    CHECK_STR(sf_attr(m0, "to"), "alice@example.test/r1");
+    CHECK_STR(sf_attr(m0, "type"), "groupchat");
+    CHECK_STR(sf_attr(m0, "id"), "m1");
+    CHECK_STR(sf_attr(m1, "to"), "bob@example.test/r1");
+    CHECK_STR(sf_attr(m1, "from"), "room@conference.example.test/n1");
+    body = sf_child(m0, "jabber:client", "body");
+    CHECK(body && strcmp(body->text ? body->text : "", "hello") == 0);
+    CHECK(sg_count_children(m0, "http://jabber.org/protocol/muc#user", "x") ==
+          0);
+    CHECK(sg_count_children(m0, "urn:xmpp:sid:0", "stanza-id") == 2);
+    CHECK(sg_count_children(m1, "urn:xmpp:sid:0", "stanza-id") == 2);
+    sid = sg_nth_child(m0, "urn:xmpp:sid:0", "stanza-id", 0);
+    CHECK(sid && sf_attr(sid, "by") &&
+          strcmp(sf_attr(sid, "by"), room) == 0);
+    CHECK(sid && sf_attr(sid, "id") &&
+          strcmp(sf_attr(sid, "id"), "client") != 0);
+    {
+        const sg_node *sid2 =
+            sg_nth_child(m0, "urn:xmpp:sid:0", "stanza-id", 1);
+        const sg_node *b_sid1 =
+            sg_nth_child(m1, "urn:xmpp:sid:0", "stanza-id", 1);
+
+        CHECK(sid2 && sf_attr(sid2, "by") &&
+              strcmp(sf_attr(sid2, "by"), "alice@example.test") == 0);
+        CHECK(sid2 && sf_attr(sid2, "id") && sf_attr(sid, "id") &&
+              strcmp(sf_attr(sid2, "id"), sf_attr(sid, "id")) != 0);
+        CHECK(b_sid1 && sf_attr(b_sid1, "by") &&
+              strcmp(sf_attr(b_sid1, "by"), "bob@example.test") == 0);
+        CHECK(b_sid1 && sf_attr(b_sid1, "id") && sf_attr(sid2, "id") &&
+              strcmp(sf_attr(b_sid1, "id"), sf_attr(sid2, "id")) != 0);
+        /* The room uid is the same on both copies. */
+        {
+            const sg_node *b_room =
+                sg_nth_child(m1, "urn:xmpp:sid:0", "stanza-id", 0);
+
+            CHECK(b_room && sf_attr(b_room, "id") && sf_attr(sid, "id") &&
+                  strcmp(sf_attr(b_room, "id"), sf_attr(sid, "id")) == 0);
+        }
+    }
+
+    /* Store: room archive row (room blob without the wire `to`) and one
+     * mirror row per occupant bare. */
+    fetch_archive(&f, archive, &page);
+    CHECK(page.count == 1);
+    if (page.count == 1) {
+        char room_uid[XMP_UID_BUF];
+
+        snprintf(room_uid, sizeof room_uid, "%s",
+                 sf_attr(sg_nth_child(m0, "urn:xmpp:sid:0", "stanza-id", 0),
+                         "id"));
+        CHECK_STR(page.items[0].uid, room_uid);
+        CHECK_STR(page.items[0].with_jid, "alice@example.test");
+        CHECK_STR(page.items[0].body, "hello");
+        CHECK(parse_sp_blob(&page.items[0], &sp) == 0);
+        if (sp) {
+            CHECK(sp_child_ns(sp, "urn:xmpp:sid:0", "stanza-id", 1) == NULL);
+            CHECK(sp_child_ns(sp, "urn:xmpp:sid:0", "stanza-id", 0) != NULL);
+            CHECK(mdg_sp_attr(sp, "to") == NULL);
+            CHECK_STR(mdg_sp_attr(sp, "from"), "room@conference.example.test/n1");
+            CHECK_STR(mdg_sp_attr(sp, "type"), "groupchat");
+            mdg_sp_free(sp);
+            sp = NULL;
+        }
+    }
+    xmp_archive_page_free(&page);
+
+    snprintf(radir, sizeof radir, "%s", "alice@example.test");
+    snprintf(bdir, sizeof bdir, "%s", "bob@example.test");
+    fetch_archive(&f, radir, &page);
+    CHECK(page.count == 1);
+    if (page.count == 1) {
+        const sg_node *leaf_sid =
+            sg_nth_child(m0, "urn:xmpp:sid:0", "stanza-id", 1);
+        char leaf_uid[XMP_UID_BUF];
+
+        snprintf(leaf_uid, sizeof leaf_uid, "%s", sf_attr(leaf_sid, "id"));
+        CHECK_STR(page.items[0].uid, leaf_uid);
+        CHECK_STR(page.items[0].with_jid, room);
+        CHECK_STR(page.items[0].body, "hello");
+        CHECK(parse_sp_blob(&page.items[0], &sp) == 0);
+        if (sp) {
+            CHECK(mdg_sp_attr(sp, "to") == NULL);
+            CHECK(sp_child_ns(sp, "urn:xmpp:sid:0", "stanza-id", 1) != NULL);
+            mdg_sp_free(sp);
+            sp = NULL;
+        }
+    }
+    xmp_archive_page_free(&page);
+    fetch_archive(&f, bdir, &page);
+    CHECK(page.count == 1);
+    if (page.count == 1) {
+        const sg_node *leaf_sid =
+            sg_nth_child(m1, "urn:xmpp:sid:0", "stanza-id", 1);
+        char leaf_uid[XMP_UID_BUF];
+
+        snprintf(leaf_uid, sizeof leaf_uid, "%s", sf_attr(leaf_sid, "id"));
+        CHECK_STR(page.items[0].uid, leaf_uid);
+        CHECK_STR(page.items[0].with_jid, room);
+    }
+    xmp_archive_page_free(&page);
+    drop_out(&out);
+
+    /* Same bare joined with two nicks: one mirror row, same leaf uid on both
+     * sessions. */
+    join_ok(&f, &f.carol_r1, room, "c1", &out);
+    drop_out(&out);
+    {
+        mdg_session carol2;
+        int conn2 = 0;
+
+        make_session(&carol2, "carol", "example.test", "r2", &conn2);
+        join_ok(&f, &carol2, room, "c2", &out);
+        drop_out(&out);
+        CHECK(handle_message(&f, &f.alice_r1,
+                             "<message to='room@conference.example.test' "
+                             "type='groupchat' id='m2'><body>two</body>"
+                             "</message>",
+                             &out) == 0);
+        CHECK(out.count == 4);
+        if (out.count == 4) {
+            const sg_node *c1_sid = NULL;
+            const sg_node *c2_sid = NULL;
+            size_t i;
+
+            for (i = 0; i < out.count; i++) {
+                const sg_node *s = out.items[i].stanza;
+
+                if (out.items[i].conn == &f.conn_carol_r1) {
+                    c1_sid = sg_nth_child(s, "urn:xmpp:sid:0", "stanza-id",
+                                          1);
+                } else if (out.items[i].conn == &conn2) {
+                    c2_sid = sg_nth_child(s, "urn:xmpp:sid:0", "stanza-id",
+                                          1);
+                }
+            }
+            CHECK(c1_sid && c2_sid);
+            if (c1_sid && c2_sid) {
+                CHECK_STR(sf_attr(c1_sid, "id"), sf_attr(c2_sid, "id"));
+                CHECK_STR(sf_attr(c1_sid, "by"), "carol@example.test");
+                CHECK_STR(sf_attr(c2_sid, "by"), "carol@example.test");
+            }
+        }
+        drop_out(&out);
+        fetch_archive(&f, "carol@example.test", &page);
+        CHECK(page.count == 1);
+        xmp_archive_page_free(&page);
+        fetch_archive(&f, archive, &page);
+        CHECK(page.count == 2);
+        xmp_archive_page_free(&page);
+    }
+    fixture_destroy(&f);
+
+    /* Non-anonymous room: x item with real JID before the room stanza-id. */
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    drop_room_setup(&f, &out, room, "owner@example.test", anon, 2);
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='a1'><body>hi</body>"
+                         "<x xmlns='http://jabber.org/protocol/muc#user'>"
+                         "<item/></x></message>",
+                         &out) == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        m0 = out.items[0].stanza;
+        CHECK(sg_count_children(m0, "http://jabber.org/protocol/muc#user",
+                                "x") == 1);
+        x = sf_child(m0, "http://jabber.org/protocol/muc#user", "x");
+        item = x ? sf_child(x, "http://jabber.org/protocol/muc#user",
+                            "item") : NULL;
+        CHECK(item != NULL);
+        CHECK_STR(item ? sf_attr(item, "jid") : NULL,
+                  "alice@example.test/r1");
+        CHECK_STR(item ? sf_attr(item, "affiliation") : NULL, "none");
+        CHECK_STR(item ? sf_attr(item, "role") : NULL, "participant");
+        CHECK(sg_count_children(m0, "urn:xmpp:sid:0", "stanza-id") == 2);
+        /* x must precede the stanza-ids. */
+        CHECK(m0->child_count >= 4);
+        if (m0->child_count >= 4) {
+            CHECK_STR(m0->children[m0->child_count - 3].local, "x");
+            CHECK_STR(m0->children[m0->child_count - 2].local, "stanza-id");
+            CHECK_STR(m0->children[m0->child_count - 1].local, "stanza-id");
+        }
+    }
+    drop_out(&out);
+    fixture_destroy(&f);
+}
+
+static void test_groupchat_plain_and_stripping(void)
+{
+    fixture f;
+    mdg_out out;
+    static const field_pair persist[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+    };
+    static const field_pair moderated[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+        { "muc#roomconfig_moderatedroom", "1" },
+    };
+    const char *room = "room@conference.example.test";
+    char archive[1024];
+    xmp_archive_page page;
+    const sg_node *m0;
+    const sg_node *ext;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    drop_room_setup(&f, &out, room, "owner@example.test", persist, 1);
+    get_room_archive(&f, room, archive, sizeof archive);
+
+    /* Body-less non-subject groupchat: reflected, stripped, not archived. */
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='p1'>"
+                         "<x xmlns='urn:test:ext'><y xmlns='urn:test:ext'/>"
+                         "</x>"
+                         "<stanza-id xmlns='urn:xmpp:sid:0' id='c' "
+                         "by='room@conference.example.test'/>"
+                         "</message>",
+                         &out) == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        m0 = out.items[0].stanza;
+        CHECK_STR(sf_attr(m0, "from"), "room@conference.example.test/n1");
+        CHECK_STR(sf_attr(m0, "type"), "groupchat");
+        CHECK(sg_count_children(m0, "urn:xmpp:sid:0", "stanza-id") == 0);
+        ext = sf_child(m0, "urn:test:ext", "x");
+        CHECK(ext != NULL);
+        CHECK(ext && sf_child(ext, "urn:test:ext", "y") != NULL);
+    }
+    drop_out(&out);
+    fetch_archive(&f, archive, &page);
+    CHECK(page.count == 0);
+    xmp_archive_page_free(&page);
+    fetch_archive(&f, "alice@example.test", &page);
+    CHECK(page.count == 0);
+    xmp_archive_page_free(&page);
+
+    /* Error cases. */
+    /* Non-occupant sender. */
+    CHECK(handle_message(&f, &f.carol_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='e1'><body>x</body></message>",
+                         &out) == 0);
+    {
+        const sg_node *iq = out.count == 1 ? out.items[0].stanza : NULL;
+
+        CHECK(out.count == 1);
+        CHECK(out.items[0].conn == &f.conn_carol_r1);
+        CHECK(iq && strcmp(iq->local, "message") == 0);
+        CHECK_STR(sf_attr(iq, "type"), "error");
+        CHECK_STR(sf_attr(iq, "from"), room);
+        CHECK_STR(sf_attr(iq, "id"), "e1");
+        CHECK(sf_child(iq, "jabber:client", "body") == NULL);
+        {
+            const sg_node *err = sf_child(iq, "jabber:client", "error");
+
+            CHECK(err && sf_attr(err, "type") &&
+                  strcmp(sf_attr(err, "type"), "modify") == 0);
+            CHECK(err && sf_child(err, STANZAS_NS, "not-acceptable") != NULL);
+        }
+    }
+    drop_out(&out);
+
+    /* Non-groupchat type to room bare. */
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='chat' id='e2'><body>x</body></message>",
+                         &out) == 0);
+    {
+        const sg_node *iq = out.count == 1 ? out.items[0].stanza : NULL;
+        const sg_node *err = iq ? sf_child(iq, "jabber:client", "error")
+                                : NULL;
+
+        CHECK(out.count == 1);
+        CHECK_STR(sf_attr(iq, "type"), "error");
+        CHECK_STR(sf_attr(iq, "from"), room);
+        CHECK(err && sf_attr(err, "type") &&
+              strcmp(sf_attr(err, "type"), "modify") == 0);
+        CHECK(err && sf_child(err, STANZAS_NS, "bad-request") != NULL);
+    }
+    drop_out(&out);
+
+    /* Private message targets (room/nick). */
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message to='room@conference.example.test/n2' "
+                         "type='chat' id='e3'><body>x</body></message>",
+                         &out) == 0);
+    {
+        const sg_node *iq = out.count == 1 ? out.items[0].stanza : NULL;
+        const sg_node *err = iq ? sf_child(iq, "jabber:client", "error")
+                                : NULL;
+
+        CHECK(out.count == 1);
+        CHECK_STR(sf_attr(iq, "from"),
+                  "room@conference.example.test/n2");
+        CHECK(err && sf_attr(err, "type") &&
+              strcmp(sf_attr(err, "type"), "cancel") == 0);
+        CHECK(err && sf_child(err, STANZAS_NS, "feature-not-implemented") !=
+              NULL);
+    }
+    drop_out(&out);
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message to='room@conference.example.test/n2' "
+                         "type='groupchat' id='e4'><body>x</body></message>",
+                         &out) == 0);
+    {
+        const sg_node *iq = out.count == 1 ? out.items[0].stanza : NULL;
+        const sg_node *err = iq ? sf_child(iq, "jabber:client", "error")
+                                : NULL;
+
+        CHECK(out.count == 1);
+        CHECK(err && sf_attr(err, "type") &&
+              strcmp(sf_attr(err, "type"), "modify") == 0);
+        CHECK(err && sf_child(err, STANZAS_NS, "bad-request") != NULL);
+    }
+    drop_out(&out);
+
+    /* Wrong from. */
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message from='bob@example.test/r1' "
+                         "to='room@conference.example.test' type='groupchat' "
+                         "id='e5'><body>x</body></message>",
+                         &out) == 0);
+    {
+        const sg_node *iq = out.count == 1 ? out.items[0].stanza : NULL;
+        const sg_node *err = iq ? sf_child(iq, "jabber:client", "error")
+                                : NULL;
+
+        CHECK(out.count == 1);
+        CHECK(err && sf_attr(err, "type") &&
+              strcmp(sf_attr(err, "type"), "auth") == 0);
+        CHECK(err && sf_child(err, STANZAS_NS, "not-authorized") != NULL);
+    }
+    drop_out(&out);
+
+    /* Oversize body -> resource-constraint, nothing reflected/archived. */
+    {
+        char *big = malloc(40000);
+        char *xml = malloc(42000);
+
+        CHECK(big && xml);
+        if (big && xml) {
+            memset(big, 'a', 34000);
+            big[34000] = '\0';
+            snprintf(xml, 42000,
+                     "<message to='room@conference.example.test' "
+                     "type='groupchat' id='e6'><body>%s</body></message>",
+                     big);
+            CHECK(handle_message(&f, &f.alice_r1, xml, &out) == 0);
+            CHECK(out.count == 1);
+            if (out.count == 1) {
+                const sg_node *iq = out.items[0].stanza;
+                const sg_node *err =
+                    iq ? sf_child(iq, "jabber:client", "error") : NULL;
+
+                CHECK(err && sf_attr(err, "type") &&
+                      strcmp(sf_attr(err, "type"), "cancel") == 0);
+                CHECK(err &&
+                      sf_child(err, STANZAS_NS, "resource-constraint") !=
+                          NULL);
+            }
+            drop_out(&out);
+        }
+        free(big);
+        free(xml);
+    }
+    fixture_destroy(&f);
+
+    /* Moderated room: visitor cannot send groupchat. */
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    drop_room_setup(&f, &out, room, "owner@example.test", moderated, 2);
+    CHECK(handle_message(&f, &f.bob_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='v1'><body>x</body></message>",
+                         &out) == 0);
+    {
+        const sg_node *iq = out.count == 1 ? out.items[0].stanza : NULL;
+        const sg_node *err = iq ? sf_child(iq, "jabber:client", "error")
+                                : NULL;
+
+        CHECK(out.count == 1);
+        CHECK(err && sf_attr(err, "type") &&
+              strcmp(sf_attr(err, "type"), "auth") == 0);
+        CHECK(err && sf_child(err, STANZAS_NS, "forbidden") != NULL);
+    }
+    drop_out(&out);
+    fixture_destroy(&f);
+}
+
+static void test_subject_changes(void)
+{
+    fixture f;
+    mdg_out out;
+    static const field_pair persist[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+    };
+    static const field_pair cs_persist[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+        { "muc#roomconfig_changesubject", "1" },
+    };
+    static const field_pair mod_cs[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+        { "muc#roomconfig_moderatedroom", "1" },
+        { "muc#roomconfig_changesubject", "1" },
+    };
+    const char *room = "room@conference.example.test";
+    char archive[1024];
+    xmp_archive_page page;
+    const sg_node *m0;
+    const sg_node *m1;
+    const sg_node *subj;
+    const sg_node *delay;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_room rr;
+    bool found = false;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    drop_room_setup(&f, &out, room, "alice@example.test", persist, 1);
+    get_room_archive(&f, room, archive, sizeof archive);
+
+    /* Default room: participant bob may not change subject. */
+    CHECK(handle_message(&f, &f.bob_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='s0'><subject>Nope</subject>"
+                         "</message>",
+                         &out) == 0);
+    {
+        const sg_node *iq = out.count == 1 ? out.items[0].stanza : NULL;
+        const sg_node *err = iq ? sf_child(iq, "jabber:client", "error")
+                                : NULL;
+
+        CHECK(out.count == 1);
+        CHECK(err && sf_attr(err, "type") &&
+              strcmp(sf_attr(err, "type"), "auth") == 0);
+        CHECK(err && sf_child(err, STANZAS_NS, "forbidden") != NULL);
+    }
+    drop_out(&out);
+
+    /* Owner/moderator changes subject: broadcast with room stanza-id, no
+     * mirror, archived, stored. */
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='s1'><subject>Topic</subject>"
+                         "</message>",
+                         &out) == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        size_t i;
+
+        for (i = 0; i < 2; i++) {
+            m0 = out.items[i].stanza;
+
+            CHECK_STR(m0->local, "message");
+            CHECK_STR(sf_attr(m0, "from"),
+                      "room@conference.example.test/n1");
+            CHECK_STR(sf_attr(m0, "type"), "groupchat");
+            subj = sf_child(m0, "jabber:client", "subject");
+            CHECK(subj && subj->text && strcmp(subj->text, "Topic") == 0);
+            CHECK(sg_count_children(m0, "urn:xmpp:sid:0", "stanza-id") == 1);
+        }
+        CHECK(out.items[0].conn == &f.conn_alice_r1);
+        CHECK(out.items[1].conn == &f.conn_bob_r1);
+    }
+    drop_out(&out);
+    memset(&rr, 0, sizeof rr);
+    xmp_error_clear(&err);
+    CHECK(xmp_read_begin(f.store, &tx, &err) == XMP_OK && tx);
+    if (tx) {
+        xmp_error_clear(&err);
+        CHECK(xmp_room_get(tx, room, &rr, &found, &err) == XMP_OK);
+        CHECK(found);
+        CHECK(rr.subject && strcmp(rr.subject, "Topic") == 0);
+        CHECK(rr.has_subject_changed_ts);
+        xmp_room_free(&rr);
+        xmp_rollback(tx);
+    }
+    fetch_archive(&f, archive, &page);
+    CHECK(page.count == 1);
+    if (page.count == 1) {
+        sp_node *sp = NULL;
+
+        CHECK_STR(page.items[0].with_jid, "alice@example.test");
+        CHECK(page.items[0].body == NULL);
+        CHECK(parse_sp_blob(&page.items[0], &sp) == 0);
+        if (sp) {
+            CHECK(sp_child_ns(sp, "jabber:client", "subject", 0) != NULL);
+            CHECK(sp_child_ns(sp, "jabber:client", "body", 0) == NULL);
+            mdg_sp_free(sp);
+        }
+    }
+    xmp_archive_page_free(&page);
+    fetch_archive(&f, "alice@example.test", &page);
+    CHECK(page.count == 0);
+    xmp_archive_page_free(&page);
+
+    /* New joiner receives the subject with a delay stamp. */
+    join_ok(&f, &f.carol_r1, room, "c1", &out);
+    CHECK(out.count >= 1);
+    if (out.count >= 1) {
+        const sg_node *last = out.items[out.count - 1].stanza;
+
+        CHECK_STR(last->local, "message");
+        CHECK_STR(sf_attr(last, "from"), room);
+        subj = sf_child(last, "jabber:client", "subject");
+        CHECK(subj && subj->text && strcmp(subj->text, "Topic") == 0);
+        delay = sf_child(last, "urn:xmpp:delay", "delay");
+        CHECK(delay != NULL);
+        CHECK_STR(delay ? sf_attr(delay, "from") : NULL, room);
+        CHECK(delay && sf_attr(delay, "stamp") &&
+              strlen(sf_attr(delay, "stamp")) == 20);
+    }
+    drop_out(&out);
+
+    /* Empty subject clears it. */
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='s2'><subject/></message>",
+                         &out) == 0);
+    CHECK(out.count == 3);
+    if (out.count == 3) {
+        m1 = out.items[0].stanza;
+        subj = sf_child(m1, "jabber:client", "subject");
+        CHECK(subj != NULL);
+        CHECK(!subj || subj->text == NULL || subj->text[0] == '\0');
+    }
+    drop_out(&out);
+    memset(&rr, 0, sizeof rr);
+    xmp_error_clear(&err);
+    CHECK(xmp_read_begin(f.store, &tx, &err) == XMP_OK && tx);
+    if (tx) {
+        xmp_error_clear(&err);
+        CHECK(xmp_room_get(tx, room, &rr, &found, &err) == XMP_OK);
+        CHECK(found);
+        CHECK(rr.subject == NULL || rr.subject[0] == '\0');
+        xmp_room_free(&rr);
+        xmp_rollback(tx);
+    }
+    fixture_destroy(&f);
+
+    /* changesubject=1: participant bob may change the subject. */
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    drop_room_setup(&f, &out, room, "alice@example.test", cs_persist, 2);
+    CHECK(handle_message(&f, &f.bob_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='s3'><subject>By Bob</subject>"
+                         "</message>",
+                         &out) == 0);
+    CHECK(out.count == 2);
+    drop_out(&out);
+    fixture_destroy(&f);
+
+    /* Moderated + changesubject: visitor still cannot set subject. */
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    drop_room_setup(&f, &out, room, "alice@example.test", mod_cs, 3);
+    CHECK(handle_message(&f, &f.bob_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='s4'><subject>No</subject>"
+                         "</message>",
+                         &out) == 0);
+    {
+        const sg_node *iq = out.count == 1 ? out.items[0].stanza : NULL;
+        const sg_node *err = iq ? sf_child(iq, "jabber:client", "error")
+                                : NULL;
+
+        CHECK(out.count == 1);
+        CHECK(err && sf_attr(err, "type") &&
+              strcmp(sf_attr(err, "type"), "auth") == 0);
+        CHECK(err && sf_child(err, STANZAS_NS, "forbidden") != NULL);
+    }
+    drop_out(&out);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_target_classification();
@@ -2077,6 +2859,9 @@ int main(void)
     test_session_leave_and_shutdown();
     test_config_defaults_and_instant();
     test_config_validation_and_reconfigure();
+    test_groupchat_archive_and_mirrors();
+    test_groupchat_plain_and_stripping();
+    test_subject_changes();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
