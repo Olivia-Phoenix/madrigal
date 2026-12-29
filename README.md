@@ -1,8 +1,9 @@
 # Madrigal
 
 Madrigal is a cross-platform XMPP chat server. This repository currently holds
-the c2s skeleton, the roster IQ slice, local presence/subscription flows and
-local 1:1 messaging with a durable offline archive
+the c2s skeleton, the roster IQ slice, local presence/subscription flows, local
+1:1 messaging with a durable offline archive, MAM queries with XEP-0441
+preferences, core MUC and XEP-0030 service discovery
 (`madrigald`, library target `madrigal_core`, C prefix `mdg_`), built on
 `XmppConnection`, `xmpp-auth`,
 `xmpp-platform` (including its `xp_io` proactor), `xmpp-i18n`, `xmpp-sqlite`,
@@ -19,13 +20,18 @@ local 1:1 messaging with a durable offline archive
 - Resource binding (multiple resources per account) and an in-memory session
   registry of bound local full JIDs.
 - IQ-only routing between bound local full JIDs, with RFC 6120 IQ errors.
-  `get`/`set` addressed to the sender's own bare JID or with absent/empty `to`
-  are dispatched to the server IQ path: `jabber:iq:roster` get/set/remove is
-  served by the roster module with pushes to the account's active resources,
-  while non-roster payloads keep the legacy `<service-unavailable/>` error.
+  `get`/`set` addressed to the sender's own bare JID or with absent/empty `to`,
+  and domain-only IQs to the local domain, are dispatched to the server IQ path:
+  `jabber:iq:roster` get/set/remove is served by the roster module with pushes
+  to the account's active resources; `urn:xmpp:mam:2` `query`/`metadata` and
+  XEP-0441 `<prefs/>` are served by the MAM module; XEP-0030 disco queries to
+  the server domain or own account are served by the discovery module; other
+  server-path payloads keep the legacy `<service-unavailable/>` error.
   `jabber:client` `presence` is dispatched to the presence module and
   `jabber:client` `message` to the message module before the IQ router (which
-  stays IQ-only); the ping is answered by `XmppConnection`.
+  stays IQ-only); a configured `muc_domain` routes MUC-addressed
+  presence/message/IQ to the MUC module; the ping is answered by
+  `XmppConnection`.
 - Local 1:1 presence (available/unavailable broadcasts, directed presence,
   probes, session-end unavailable) and local subscription management
   (`subscribe`/`subscribed`/`unsubscribe`/`unsubscribed`, pending inbound
@@ -38,6 +44,15 @@ local 1:1 messaging with a durable offline archive
   when a recipient opted out), durable pending offline storage for body-bearing `normal`/`chat`,
   and bounded delivery on the recipient's next non-negative available presence
   with XEP-0203 `<delay/>`.
+- MAM (`urn:xmpp:mam:2`, XEP-0313): own-archive `query` with `jabber:x:data`
+  filters, RSM and `flip-page`, form discovery and archive metadata, 48 KiB
+  response cap with paging-aware truncation, plus XEP-0441 `<prefs/>` get/set
+  persisted in schema v5.
+- Core MUC (XEP-0045, when `muc_domain` is configured): RAM rooms/occupants
+  over the persistence room store, locked-room lifecycle with a 60 s sweep
+  timer, join/leave/nick/subject, owner configuration/destroy, admin lists and
+  moderation, groupchat reflection with room archive + user-archive mirrors,
+  room MAM and MUC service/room discovery.
 - XEP-0030 service discovery for the server domain (`<domain>`), the
   requester's own account, the MUC service (`<muc_domain>`) and active MUC
   rooms; domain-only IQs are dispatched to the server path.
@@ -291,10 +306,13 @@ madrigald --config madrigal.conf
   bound full JID on `get`/`set` is rejected with `<not-authorized/>`; malformed
   JIDs on `get`/`set` yield `<jid-malformed/>`. `get`/`set` with no or empty
   `to`, or with `to` equal (after canonicalization) to the sender's own bare
-  local JID, are dispatched to the server IQ path (roster below; non-roster
-  payloads keep the legacy `<service-unavailable/>` error). Other bare local
-  JIDs and the bare local domain get `<service-unavailable/>`; an unknown local
-  full JID gets `<service-unavailable/>`; a non-local domain gets
+  local JID, are dispatched to the server IQ path: own-account disco queries,
+  MAM `query`/`metadata`/`prefs`, then roster, with other payloads keeping the
+  legacy `<service-unavailable/>` error. A domain-only local `to` also routes
+  to the server path: server-domain disco queries are answered, other payloads
+  keep the legacy `<service-unavailable/>` error. Other bare local JIDs get
+  `<service-unavailable/>`; an unknown local full JID gets
+  `<service-unavailable/>`; a non-local domain gets
   `<remote-server-not-found/>`. Undeliverable `result`/`error` and malformed or
   mismatched `result`/`error` are dropped silently. Forwarding preserves all
   attributes and children except `from`, which becomes the sender's canonical
@@ -315,9 +333,10 @@ madrigald --config madrigal.conf
   `<item-not-found/>`. Malformed roster requests, extra IQ children, or get
   queries with children return `<bad-request/>`; roster-path errors use `from`
   = the sender's bare JID, `to` = the sender's full JID, and echo `id` and the
-  original payload. A non-roster payload (or empty IQ) in the same addressing
-  keeps the legacy `<service-unavailable/>` error with `from` = the raw `to`
-  when present and non-empty else the sender's bare JID. Store writes commit
+  original payload. An unsupported server-path payload (neither disco, MAM nor
+  roster, or an empty IQ) in the same addressing keeps the legacy
+  `<service-unavailable/>` error with `from` = the raw `to` when present and
+  non-empty else the sender's bare JID. Store writes commit
   before any stanza is emitted; on success the result IQ is sent first, then
   one roster push (`<iq type='set' id='mdg-roster-push-<n>'>`, `n` starting
   at 1 per server instance) to every **active** resource of the owner,
@@ -439,9 +458,10 @@ madrigald --config madrigal.conf
   own-account disco#items returns one `<item jid='<full>'/>` per active session
   of the requester's bare JID sorted ascending by full JID. Results must
   serialize within `MDG_DISCO_XML_MAX` (32768 bytes), else
-  `cancel`/`resource-constraint` with no partial result; successes log at debug
-  and rejects at info. Domain-only get/set IQs route to the server path; a
-  domain-only non-disco IQ keeps the legacy `cancel`/`service-unavailable`
+  `cancel`/`resource-constraint` with no partial result; successes log at debug,
+  rejects at info and budget overflows at error. Domain-only get/set IQs route
+  to the server path; a domain-only non-disco IQ keeps the legacy
+  `cancel`/`service-unavailable`
   error (`from` = raw `to`, `to` = sender full, echo id and payload).
   With MUC enabled, an IQ to the MUC service JID (`<muc_domain>`) or a room
   bare JID whose direct children contain a disco `query` is delegated to
@@ -664,7 +684,8 @@ presence and subscription flows, local 1:1 messaging with offline archive,
 MAM (`urn:xmpp:mam:2`) with XEP-0441 preferences, core MUC and
 server/account/MUC service/room service discovery are implemented; see the
 MAM preferences and service discovery design
-[`../Research/2026-12-29-madrigal-mam-prefs-disco-design.md`](../Research/2026-12-29-madrigal-mam-prefs-disco-design.md).
+[`../Research/2026-12-29-madrigal-mam-prefs-disco-design.md`](../Research/2026-12-29-madrigal-mam-prefs-disco-design.md)
+(plan: [`../Research/2026-12-29-madrigal-mam-prefs-disco-plan.md`](../Research/2026-12-29-madrigal-mam-prefs-disco-plan.md)).
 Later slices cover S2S, virtual hosting,
 worker pool, io_uring/IOCP proactor backends, packaging, policy enforcement,
 pre-approval, offline presence and more.

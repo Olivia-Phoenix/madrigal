@@ -13,6 +13,7 @@
 #include "xmpp_persistence.h"
 #include "xmpp_persistence_sqlite.h"
 #include "xmpp_platform.h"
+#include "sqlite3.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -2232,6 +2233,71 @@ static void test_store_failure_atomic(void)
     fixture_destroy(&f);
 }
 
+static int create_fail_recipient_append_trigger(const char *db_path)
+{
+    sqlite3 *db = NULL;
+    char *errmsg = NULL;
+    int rc;
+
+    if (!db_path || db_path[0] == '\0') {
+        return -1;
+    }
+    rc = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READWRITE, NULL);
+    if (rc != SQLITE_OK || !db) {
+        if (db) {
+            sqlite3_close(db);
+        }
+        return -1;
+    }
+    rc = sqlite3_exec(
+        db,
+        "CREATE TRIGGER mdg_test_fail_recipient_append "
+        "BEFORE INSERT ON messages "
+        "WHEN NEW.archive = 'bob@example.test' "
+        "BEGIN SELECT RAISE(ABORT, 'injected append failure'); END;",
+        NULL, NULL, &errmsg);
+    sqlite3_free(errmsg);
+    sqlite3_close(db);
+    return rc == SQLITE_OK ? 0 : -1;
+}
+
+static void test_archive_append_failure_rolls_back(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page alice_pg;
+    xmp_archive_page bob_pg;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1, 0);
+    /* Fail only the recipient append so the sender row is already inserted
+     * inside the archive transaction; rollback must undo that row too. */
+    CHECK(create_fail_recipient_append_trigger(f.db_path) == 0);
+
+    CHECK(message_handle_xml_with(&f.messages, f.alice_r1,
+                                  "<message to='bob@example.test'"
+                                  " type='chat' id='rb1'><body>hi</body>"
+                                  "</message>",
+                                  &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        CHECK(out.items[0].conn == &f.conn_alice_r1);
+        check_message_error(&out.items[0], &f.conn_alice_r1, "wait",
+                            "internal-server-error", "bob@example.test",
+                            "alice@example.test/r1", "rb1");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_rows(&f.messages, "alice@example.test", &alice_pg) == 0);
+    CHECK(archive_rows(&f.messages, "bob@example.test", &bob_pg) == 0);
+    xmp_archive_page_free(&alice_pg);
+    xmp_archive_page_free(&bob_pg);
+    fixture_destroy(&f);
+}
+
 static int append_pending_row(fixture *f, const char *archive,
                               const char *with_jid, int64_t ts,
                               const char *stanza, const char *body)
@@ -3736,6 +3802,7 @@ int main(void)
     test_size_budget_and_client_stanza_id();
     test_offline_store_flag();
     test_store_failure_atomic();
+    test_archive_append_failure_rolls_back();
     test_offline_step_delivers_in_order_with_delay();
     test_offline_step_limits();
     test_offline_step_skips_corrupt_blob();

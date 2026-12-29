@@ -600,6 +600,8 @@ int mdg_disco_handle_server(mdg_disco *d, const mdg_session *sender,
         goto alloc_fail;
     }
     if (fits == 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_DISCO_COMPONENT,
+                "disco result for %s exceeds budget", wire_from);
         mdg_sg_free(iq);
         return fail_with_error(out, sender, root, wire_from, "cancel",
                                "resource-constraint",
@@ -775,13 +777,7 @@ int mdg_disco_handle_muc(mdg_disco *d, const mdg_session *sender,
     if (!d || !sender || !root || !entity || entity[0] == '\0') {
         return -1;
     }
-    if (!is_room) {
-        wire_from = (d->muc && d->muc->muc_domain[0] != '\0')
-                        ? d->muc->muc_domain
-                        : entity;
-    } else {
-        wire_from = entity;
-    }
+    wire_from = entity;
     vr = validate_disco_query(out, sender, root, wire_from, &is_info,
                               &query_ns);
     if (vr > 0) {
@@ -838,6 +834,8 @@ int mdg_disco_handle_muc(mdg_disco *d, const mdg_session *sender,
         goto alloc_fail;
     }
     if (fits == 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_DISCO_COMPONENT,
+                "disco result for %s exceeds budget", wire_from);
         mdg_sg_free(iq);
         return fail_with_error(out, sender, root, wire_from, "cancel",
                                "resource-constraint",

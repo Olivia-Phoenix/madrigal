@@ -140,7 +140,8 @@ if(MDG_BUILD_TESTS)
     add_executable(test_mdg_message tests/mdg_unit_message.c tests/mdg_test_support.c
         tests/mdg_test_template.c)
     target_link_libraries(test_mdg_message PRIVATE madrigal_core xmpp_persistence
-        xmpp_auth xmppconnection xmpp_i18n op_hashtable xmpp_platform)
+        xmpp_auth xmppconnection xmpp_i18n op_hashtable xmpp_platform
+        xmpp_sqlite)
     mdg_enable_warnings(test_mdg_message)
     add_test(NAME mdg_message COMMAND test_mdg_message)
 

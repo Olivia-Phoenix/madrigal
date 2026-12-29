@@ -538,7 +538,8 @@ static void test_disco_account_info_and_items(void)
                         MDG_DISCO_INFO_NS);
     mdg_out_free(&out);
 
-    /* Account items with absent to: sorted active resources, no bob. */
+    /* Account items with absent to: sorted active resources, no bob. The
+     * fixture binds r2 before r1, so output order must come from the sort. */
     CHECK(handle_server_xml(&f.d, f.sender, MDG_DISCO_OWN_ACCOUNT,
                             "<iq from='alice@example.test/r1'"
                             " type='get' id='at1'>"
@@ -1196,14 +1197,16 @@ static void test_disco_muc_service_info_and_items(void)
         mf_destroy(&f);
         return;
     }
+    /* Created in reverse order (room2 before room1) so the item list proves
+     * the handler's sort rather than matching creation order. */
+    mf_join(&f, f.bob, r2, "n2", &out);
+    mf_owner_set(&f, f.bob, r2, "c2", NULL, &out);
     mf_join(&f, f.alice, r1, "n1", &out);
     mf_owner_set(&f, f.alice, r1, "c1",
                  MUC_FORM_TYPE_FIELD
                  "<field var='muc#roomconfig_roomname'>"
                  "<value>Room One</value></field>",
                  &out);
-    mf_join(&f, f.bob, r2, "n2", &out);
-    mf_owner_set(&f, f.bob, r2, "c2", NULL, &out);
     mf_join(&f, f.bob, r3, "n3", &out);
 
     /* Service info through the real mdg_muc_handle_iq dispatch. */

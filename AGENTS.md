@@ -14,8 +14,10 @@ all commits reach `main` via fast-forward from a verified branch/worktree (see
 the system-level `AGENTS.md`). Built on `XmppConnection`, `xmpp-auth`, `xmpp-platform`
 (proactor), `xmpp-i18n`, `xmpp-persistence`, `op_hashtable` and transitively
 `xmpp-sqlite`/`xmpp-crypto`/Stanza libs; current slices are the c2s skeleton,
-the RFC 6121 roster store/IQ slice, local presence/subscription flows and local
-1:1 messaging with a durable offline archive.
+the RFC 6121 roster store/IQ slice, local presence/subscription flows, local
+1:1 messaging with a durable offline archive, MAM (`urn:xmpp:mam:2`) queries
+with XEP-0441 preferences, core MUC (XEP-0045) and XEP-0030 service discovery
+for the server, own account, MUC service and active rooms.
 Sibling subprojects are added with
 `XM_BUILD_TESTS`/`XM_BUILD_FUZZERS`/`XA_BUILD_TESTS`/`XP_BUILD_TESTS`/
 `XMP_BUILD_TESTS` OFF via `XMPP_CONNECTION_DIR`, `XMPP_AUTH_DIR`,
@@ -428,8 +430,9 @@ are linked PRIVATE.
   attrs/children rules also apply to `get`; malformed -> `modify`/`bad-request`,
   store/allocation failures -> `wait`/`internal-server-error`, with `from` =
   sender bare, `to` = sender full, id and payload echoed; successes log at
-  debug, rejects at info, store/budget failures at error. Pending offline rows
-  appear as ordinary rows. Room-archive MAM IQs (`to` = room bare
+  debug, rejects at info, store/budget failures at error. Non-hidden pending
+  offline rows appear as ordinary rows; hidden rows are never visible to MAM
+  page queries or archive bounds. Room-archive MAM IQs (`to` = room bare
   in `muc_domain`, single child `query` or `metadata` in `urn:xmpp:mam:2`) are
   dispatched from `mdg_muc` before the owner/admin fallbacks: room must exist
   and be active in RAM (locked/nonexistent -> `cancel`/`item-not-found`);
@@ -502,7 +505,8 @@ are linked PRIVATE.
   feature list; own-account disco#items returns one item per active session of
   the requester's bare JID sorted ascending by full JID. Results must serialize
   within `MDG_DISCO_XML_MAX` (32768 bytes), else `cancel`/`resource-constraint`
-  with no partial result; successes log at debug, rejects at info.
+  with no partial result; successes log at debug, rejects at info, budget
+  overflows at error.
   MUC service/room disco (only when MUC is enabled): after the existing
   sender/from/id/type/size checks, `mdg_muc_handle_iq` delegates to
   `mdg_disco_handle_muc` whenever `to` is the MUC service JID or a room bare
@@ -566,7 +570,7 @@ are linked PRIVATE.
   `../Research/2026-12-29-madrigal-mam-prefs-disco-design.md` (XEP-0441
   preferences IQ handling and archive decisions, server/account/MUC
   service/room XEP-0030 discovery and domain-only server routing, now
-  implemented).
+  implemented; plan `../Research/2026-12-29-madrigal-mam-prefs-disco-plan.md`).
   Still later: entity capabilities (XEP-0115), MUC invitations/PMs/
   passwords/registration/history/status propagation/admin orphan tools, S2S,
   virtual hosting, EXTERNAL/mTLS,
