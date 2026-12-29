@@ -1326,9 +1326,112 @@ static void test_room_chat_and_mam(void)
                                         "carol@example.test/r1");
                     mdg_tc_stanza_free(s);
                 }
+                /* Server-level global-unavailable hook: alice rejoins,
+                 * both become globally available, then alice sends a
+                 * global unavailable; leave-all emits her room unavailable
+                 * to carol. */
+                send_xml(a, "alice rejoin",
+                         "<presence "
+                         "to='room@conference.example.test/n1'>"
+                         "<x xmlns='http://jabber.org/protocol/muc'/>"
+                         "</presence>");
+                s = collect_stanza(a, "alice rejoin sees carol", 4000);
+                if (s) {
+                    check_presence_head("alice rejoin sees carol", s, NULL,
+                                        "room@conference.example.test/n3",
+                                        "alice@example.test/r1");
+                    mdg_tc_stanza_free(s);
+                }
+                s = collect_stanza(a, "alice rejoin self", 4000);
+                if (s) {
+                    check_self_presence("alice rejoin self", s, room, "n1",
+                                        "alice@example.test/r1", "owner",
+                                        "moderator", 0);
+                    mdg_tc_stanza_free(s);
+                }
+                s = collect_stanza(a, "alice rejoin subject", 4000);
+                if (s) {
+                    check_name("alice rejoin subject", s, "jabber:client",
+                               "message");
+                    check_attr("alice rejoin subject", s, "from", room);
+                    check_attr("alice rejoin subject", s, "type",
+                               "groupchat");
+                    mdg_tc_stanza_free(s);
+                }
+                s = collect_stanza(c, "carol sees alice rejoin", 4000);
+                if (s) {
+                    check_presence_head("carol sees alice rejoin", s, NULL,
+                                        "room@conference.example.test/n1",
+                                        "carol@example.test/r1");
+                    mdg_tc_stanza_free(s);
+                }
+
+                send_xml(a, "alice global avail", "<presence/>");
+                s = collect_stanza(a, "alice global avail echo", 4000);
+                if (s) {
+                    check_presence_head("alice global avail echo", s, NULL,
+                                        "alice@example.test/r1",
+                                        "alice@example.test/r1");
+                    mdg_tc_stanza_free(s);
+                }
+                send_xml(c, "carol global avail", "<presence/>");
+                s = collect_stanza(c, "carol global avail echo", 4000);
+                if (s) {
+                    check_presence_head("carol global avail echo", s, NULL,
+                                        "carol@example.test/r1",
+                                        "carol@example.test/r1");
+                    mdg_tc_stanza_free(s);
+                }
+                send_xml(a, "alice global unavailable",
+                         "<presence type='unavailable'/>");
+                s = collect_stanza(a, "alice global unavail echo", 4000);
+                if (s) {
+                    check_presence_head("alice global unavail echo", s,
+                                        "unavailable",
+                                        "alice@example.test/r1",
+                                        "alice@example.test/r1");
+                    CHECK(sp_find_child(s, MUC_USER_NS, "x") == NULL);
+                    mdg_tc_stanza_free(s);
+                }
+                s = collect_stanza(c, "carol sees alice global unavail", 4000);
+                if (s) {
+                    check_presence_head("carol sees alice global unavail", s,
+                                        "unavailable",
+                                        "room@conference.example.test/n1",
+                                        "carol@example.test/r1");
+                    item = presence_item(s);
+                    check_attr("carol sees alice global unavail", item,
+                               "affiliation", "owner");
+                    check_attr("carol sees alice global unavail", item,
+                               "role", "none");
+                    CHECK(!presence_status_has(s, 110));
+                    mdg_tc_stanza_free(s);
+                }
+
                 CHECK(mdg_tc_is_ready(a));
                 CHECK(mdg_tc_is_ready(b));
                 CHECK(mdg_tc_is_ready(c));
+
+                /* Server-level shutdown 332: carol (still in the room) gets
+                 * the 332 self-unavailable before the stream closes. */
+                CHECK(mdg_test_child_stop(&child) == 0);
+                s = collect_stanza(c, "carol shutdown 332", 4000);
+                if (s) {
+                    check_presence_head("carol shutdown 332", s,
+                                        "unavailable",
+                                        "room@conference.example.test/n3",
+                                        "carol@example.test/r1");
+                    CHECK(presence_status_has(s, 110));
+                    CHECK(presence_status_has(s, 332));
+                    mdg_tc_stanza_free(s);
+                }
+                {
+                    int code = -1;
+
+                    CHECK(mdg_test_wait_exit(&child, 5000, &code) == 1);
+                    CHECK(code == 0);
+                    mdg_test_child_cleanup(&child);
+                }
             }
             mdg_tc_destroy(c);
             c = NULL;
@@ -1474,6 +1577,17 @@ static void test_muc_moderation_config_and_restart(void)
                                          "room@conference.example.test/n2",
                                          "bob@example.test/r1", "auth",
                                          "registration-required");
+                    mdg_tc_stanza_free(s);
+                }
+
+                /* non-member room MAM query forbidden in members-only room */
+                send_iq(b, "bob room mam forbidden", "set", "bf1", room,
+                        "<query xmlns='urn:xmpp:mam:2'/>");
+                s = collect_stanza(b, "bob room mam forbidden", 4000);
+                if (s) {
+                    check_iq_error("bob room mam forbidden", s, "bf1", "auth",
+                                   "forbidden", room,
+                                   "bob@example.test/r1");
                     mdg_tc_stanza_free(s);
                 }
 

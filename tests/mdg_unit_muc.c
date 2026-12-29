@@ -111,6 +111,17 @@ static void fixture_destroy(fixture *f)
     memset(f, 0, sizeof *f);
 }
 
+static int handle_presence(fixture *f, const mdg_session *sender,
+                           const char *xml, mdg_out *out);
+static void drop_out(mdg_out *out);
+static void expect_pres_error(const mdg_out *out, const mdg_session *sender,
+                              const char *from, const char *id,
+                              const char *err_type, const char *cond);
+static void expect_iq_err(const mdg_out *out, const mdg_session *sender,
+                          const char *id, const char *err_type,
+                          const char *cond, const char *from,
+                          size_t payload);
+
 /* ---- store seeding helpers --------------------------------------------- */
 
 typedef struct {
@@ -280,6 +291,17 @@ static void test_restore_and_sweep(void)
     CHECK(mdg_muc_room_exists(&f.muc, "e@conference.example.test") == 0);
     CHECK(mdg_muc_room_exists(&f.muc, "u@conference.example.test") == 0);
 
+    /* Leftover unexpired locked row is unaddressable even by its named
+     * owner (no occupant after restart). */
+    CHECK(handle_presence(&f, &f.alice_r1,
+                          "<presence to='u@conference.example.test/n1'>"
+                          "<x xmlns='http://jabber.org/protocol/muc'/>"
+                          "</presence>",
+                          &out) == 0);
+    expect_pres_error(&out, &f.alice_r1, "u@conference.example.test/n1",
+                      NULL, "cancel", "item-not-found");
+    drop_out(&out);
+
     CHECK(store_room_exists(f.store, "p@conference.example.test", &found) == 0);
     CHECK(found);
     CHECK(store_room_exists(f.store, "t@conference.example.test", &found) ==
@@ -302,6 +324,19 @@ static void test_restore_and_sweep(void)
     CHECK(out.count == 0);
     mdg_out_free(&out);
     CHECK(store_room_exists(f.store, "x@conference.example.test", &found) ==
+          0);
+    CHECK(!found);
+    /* u is still unexpired at now+5000, then swept once its 300 s deadline
+     * passes. */
+    CHECK(store_room_exists(f.store, "u@conference.example.test", &found) ==
+          0);
+    CHECK(found);
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_muc_sweep(&f.muc, now + MDG_MUC_LOCK_TIMEOUT_MS + 5000,
+                        &out) == 0);
+    CHECK(out.count == 0);
+    drop_out(&out);
+    CHECK(store_room_exists(f.store, "u@conference.example.test", &found) ==
           0);
     CHECK(!found);
     CHECK(mdg_muc_room_count(&f.muc) == 1);
@@ -529,6 +564,11 @@ static void drop_out(mdg_out *out)
     mdg_out_free(out);
     memset(out, 0, sizeof *out);
 }
+
+static int handle_iq(fixture *f, const mdg_session *sender, const char *xml,
+                     mdg_out *out);
+static int handle_message(fixture *f, const mdg_session *sender,
+                          const char *xml, mdg_out *out);
 
 /* ---- presence tests ----------------------------------------------------- */
 
@@ -1121,6 +1161,37 @@ static void test_sweep_expiry_notifies_owner(void)
     CHECK(store_room_exists(f.store, "room@conference.example.test",
                             &found) == 0);
     CHECK(!found);
+
+    /* After expiry sweep the former owner sees a nonexistent room. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='ps1' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#owner'/>"
+                    "</iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "ps1", "cancel", "item-not-found",
+                  "room@conference.example.test", 1);
+    drop_out(&out);
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message to='room@conference.example.test' "
+                         "type='groupchat' id='pm1'><body>x</body>"
+                         "</message>",
+                         &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        const sg_node *m = out.items[0].stanza;
+        const sg_node *merr = sf_child(m, "jabber:client", "error");
+
+        CHECK_STR(sf_attr(m, "from"), "room@conference.example.test");
+        CHECK_STR(sf_attr(m, "to"), "alice@example.test/r1");
+        CHECK_STR(sf_attr(m, "id"), "pm1");
+        CHECK(merr != NULL);
+        if (merr) {
+            CHECK_STR(sf_attr(merr, "type"), "modify");
+            CHECK(sf_child(merr, STANZAS_NS, "not-acceptable") != NULL);
+        }
+    }
+    drop_out(&out);
     fixture_destroy(&f);
 }
 
@@ -1917,18 +1988,25 @@ static void test_config_validation_and_reconfigure(void)
     CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
     CHECK(out.count == 4);
     if (out.count == 4) {
+        const sg_node *rit;
+
         CHECK(out.items[1].conn == &f.conn_bob_r1);
-        check_pres(out.items[1].stanza,
-                   "room@conference.example.test/n2",
-                   "bob@example.test/r1", 1, "none", "none");
+        rit = check_pres(out.items[1].stanza,
+                         "room@conference.example.test/n2",
+                         "bob@example.test/r1", 1, "none", "none");
         CHECK(pres_has_code(out.items[1].stanza, 110));
         CHECK(pres_has_code(out.items[1].stanza, 322));
+        /* whois=moderators: removed participant's self hides jid; moderator
+         * alice sees bob's real JID. */
+        CHECK(rit && sf_attr(rit, "jid") == NULL);
         CHECK(out.items[2].conn == &f.conn_alice_r1);
-        check_pres(out.items[2].stanza,
-                   "room@conference.example.test/n2",
-                   "alice@example.test/r1", 1, "none", "none");
+        rit = check_pres(out.items[2].stanza,
+                         "room@conference.example.test/n2",
+                         "alice@example.test/r1", 1, "none", "none");
         CHECK(pres_has_code(out.items[2].stanza, 322));
         CHECK(!pres_has_code(out.items[2].stanza, 110));
+        CHECK(rit && sf_attr(rit, "jid") &&
+              strcmp(sf_attr(rit, "jid"), "bob@example.test/r1") == 0);
         CHECK(out.items[3].conn == &f.conn_alice_r1);
         CHECK_STR(out.items[3].stanza->local, "message");
         CHECK(msg_has_code(out.items[3].stanza, 104));
@@ -3179,14 +3257,23 @@ static void test_affiliation_lists_and_changes(void)
         CHECK(pres_has_code(out.items[1].stanza, 301));
         CHECK(!pres_has_code(out.items[1].stanza, 110));
         CHECK(item2 && sf_child(item2, MDG_MUC_USER_NS, "reason") != NULL);
+        /* whois=moderators: self (participant) hides jid; moderator
+         * recipients see the banned occupant's real JID. */
+        CHECK(item2 && sf_attr(item2, "jid") == NULL);
         CHECK(out.items[2].conn == &f.conn_alice_r1);
-        check_pres(out.items[2].stanza, "room@conference.example.test/nC",
-                   "alice@example.test/r1", 1, "outcast", "none");
+        it = check_pres(out.items[2].stanza,
+                        "room@conference.example.test/nC",
+                        "alice@example.test/r1", 1, "outcast", "none");
         CHECK(pres_has_code(out.items[2].stanza, 301));
+        CHECK(it && sf_attr(it, "jid") &&
+              strcmp(sf_attr(it, "jid"), "carol@example.test/r1") == 0);
         CHECK(out.items[3].conn == &f.conn_bob_r1);
-        check_pres(out.items[3].stanza, "room@conference.example.test/nC",
-                   "bob@example.test/r1", 1, "outcast", "none");
+        it = check_pres(out.items[3].stanza,
+                        "room@conference.example.test/nC",
+                        "bob@example.test/r1", 1, "outcast", "none");
         CHECK(pres_has_code(out.items[3].stanza, 301));
+        CHECK(it && sf_attr(it, "jid") &&
+              strcmp(sf_attr(it, "jid"), "carol@example.test/r1") == 0);
     }
     drop_out(&out);
     CHECK(store_aff(&f, room, "carol@example.test") == XMP_AFF_OUTCAST);
@@ -3280,15 +3367,23 @@ static void test_kick_ban_and_atomicity(void)
         CHECK(it && sf_child(it, MDG_MUC_USER_NS, "reason") &&
               strcmp(sf_child(it, MDG_MUC_USER_NS, "reason")->text, "out") ==
                   0);
+        /* whois=moderators: kicked participant's self-presence hides jid,
+         * moderator alice sees bob's real JID, participant carol does not. */
+        CHECK(it && sf_attr(it, "jid") == NULL);
         check_iq_ok(&out, 1, &f.alice_r1, "k1", room);
         CHECK(out.items[2].conn == &f.conn_alice_r1);
-        check_pres(out.items[2].stanza, "room@conference.example.test/n2",
-                   "alice@example.test/r1", 1, "none", "none");
+        it = check_pres(out.items[2].stanza,
+                        "room@conference.example.test/n2",
+                        "alice@example.test/r1", 1, "none", "none");
         CHECK(pres_has_code(out.items[2].stanza, 307));
         CHECK(!pres_has_code(out.items[2].stanza, 110));
+        CHECK(it && sf_attr(it, "jid") &&
+              strcmp(sf_attr(it, "jid"), "bob@example.test/r1") == 0);
         CHECK(out.items[3].conn == &f.conn_carol_r1);
-        check_pres(out.items[3].stanza, "room@conference.example.test/n2",
-                   "carol@example.test/r1", 1, "none", "none");
+        it = check_pres(out.items[3].stanza,
+                        "room@conference.example.test/n2",
+                        "carol@example.test/r1", 1, "none", "none");
+        CHECK(it && sf_attr(it, "jid") == NULL);
     }
     drop_out(&out);
     CHECK(mdg_muc_occupant_count(&f.muc, room) == 2);
@@ -3980,6 +4075,343 @@ static void test_room_mam_and_access(void)
     fixture_destroy(&f);
 }
 
+static void test_oversize_presence_and_iq(void)
+{
+    fixture f;
+    mdg_out out;
+    char *xml;
+    size_t cap;
+    size_t pad = 33000;
+    size_t n;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    cap = pad + 512;
+    xml = malloc(cap);
+    if (!xml) {
+        CHECK(0);
+        fixture_destroy(&f);
+        return;
+    }
+
+    /* Presence over MDG_MUC_XML_MAX (32768): rejected, no room created. */
+    n = (size_t)snprintf(
+        xml, cap, "<presence to='room@conference.example.test/n1'><foo>");
+    memset(xml + n, 'a', pad);
+    n += pad;
+    n += (size_t)snprintf(xml + n, cap - n, "</foo></presence>");
+    CHECK(n < cap);
+    CHECK(handle_presence(&f, &f.alice_r1, xml, &out) == 0);
+    expect_pres_error(&out, &f.alice_r1, "room@conference.example.test/n1",
+                      NULL, "cancel", "resource-constraint");
+    drop_out(&out);
+    CHECK(mdg_muc_room_exists(&f.muc, "room@conference.example.test") == 0);
+
+    /* IQ over MDG_MUC_XML_MAX: rejected with payload echoed. */
+    n = (size_t)snprintf(
+        xml, cap,
+        "<iq type='get' id='big1' to='room@conference.example.test'>"
+        "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+        "<x xmlns='jabber:x:data' type='form'><field var='v'><value>");
+    memset(xml + n, 'b', pad);
+    n += pad;
+    n += (size_t)snprintf(xml + n, cap - n,
+                          "</value></field></x></query></iq>");
+    CHECK(n < cap);
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "big1", "wait", "resource-constraint",
+                  "room@conference.example.test", 1);
+    drop_out(&out);
+
+    free(xml);
+    fixture_destroy(&f);
+}
+
+static void test_maxusers_none(void)
+{
+    fixture f;
+    mdg_out out;
+    const char *room = "room@conference.example.test";
+    static const field_pair seed_none[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+        { "muc#roomconfig_maxusers", "none" },
+    };
+    const sg_node *iq;
+    const sg_node *q;
+    const sg_node *x;
+    char xml[4096];
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    join_ok(&f, &f.alice_r1, room, "n1", &out);
+    drop_out(&out);
+    submit_owner_iq(xml, sizeof xml, "m1", room,
+                    MUC_FORM_TYPE
+                    "<field var='muc#roomconfig_persistentroom'>"
+                    "<value>1</value></field>"
+                    "<field var='muc#roomconfig_maxusers'>"
+                    "<value>1</value></field>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 1);
+    check_iq_ok(&out, 0, &f.alice_r1, "m1", room);
+    drop_out(&out);
+    store_config_has(&f, room, "muc#roomconfig_maxusers", "1");
+
+    /* room full at maxusers=1 */
+    CHECK(handle_presence(&f, &f.bob_r1,
+                          "<presence to='room@conference.example.test/n2'>"
+                          "<x xmlns='http://jabber.org/protocol/muc'/>"
+                          "</presence>",
+                          &out) == 0);
+    expect_pres_error(&out, &f.bob_r1, "room@conference.example.test/n2",
+                      NULL, "wait", "service-unavailable");
+    drop_out(&out);
+
+    /* reconfigure to maxusers=none: stored as 'none', form shows 'none' */
+    submit_owner_iq(xml, sizeof xml, "m2", room,
+                    MUC_FORM_TYPE
+                    "<field var='muc#roomconfig_persistentroom'>"
+                    "<value>1</value></field>"
+                    "<field var='muc#roomconfig_maxusers'>"
+                    "<value>none</value></field>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        check_iq_ok(&out, 0, &f.alice_r1, "m2", room);
+        CHECK_STR(out.items[1].stanza->local, "message");
+        CHECK(msg_has_code(out.items[1].stanza, 104));
+    }
+    drop_out(&out);
+    store_config_has(&f, room, "muc#roomconfig_maxusers", "none");
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='mg1' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#owner'/>"
+                    "</iq>",
+                    &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        iq = out.items[0].stanza;
+        q = sf_child(iq, MDG_MUC_OWNER_NS, "query");
+        x = q ? sf_child(q, "jabber:x:data", "x") : NULL;
+        CHECK_STR(field_value(x, "muc#roomconfig_maxusers"), "none");
+    }
+    drop_out(&out);
+
+    /* maxusers=none admits more than the previous numeric cap */
+    join_ok(&f, &f.bob_r1, room, "n2", &out);
+    drop_out(&out);
+    join_ok(&f, &f.carol_r1, room, "n3", &out);
+    drop_out(&out);
+    CHECK(mdg_muc_occupant_count(&f.muc, room) == 3);
+    fixture_destroy(&f);
+
+    /* restore keeps maxusers=none and exposes it in the form */
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(seed_room_raw(f.store, room, "alice@example.test",
+                        (int64_t)xp_wall_ms(), MDG_MUC_LOCK_TIMEOUT_MS,
+                        seed_none, 2, 1) == 0);
+    CHECK(mdg_muc_restore(&f.muc) == 0);
+    join_ok(&f, &f.alice_r1, room, "a1", &out);
+    drop_out(&out);
+    join_ok(&f, &f.bob_r1, room, "b1", &out);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='mg2' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#owner'/>"
+                    "</iq>",
+                    &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        iq = out.items[0].stanza;
+        q = sf_child(iq, MDG_MUC_OWNER_NS, "query");
+        x = q ? sf_child(q, "jabber:x:data", "x") : NULL;
+        CHECK_STR(field_value(x, "muc#roomconfig_maxusers"), "none");
+    }
+    drop_out(&out);
+    fixture_destroy(&f);
+}
+
+static void test_corrupt_stored_config_defaults(void)
+{
+    fixture f;
+    mdg_out out;
+    const char *room = "room@conference.example.test";
+    char big_name[1100];
+    char big_desc[1100];
+    field_pair fields[8];
+    const sg_node *iq;
+    const sg_node *q;
+    const sg_node *x;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    memset(big_name, 'n', 1025);
+    big_name[1025] = '\0';
+    memset(big_desc, 'd', 1025);
+    big_desc[1025] = '\0';
+    fields[0].var = "muc#roomconfig_persistentroom";
+    fields[0].value = "1";
+    fields[1].var = "muc#roomconfig_membersonly";
+    fields[1].value = "2";
+    fields[2].var = "muc#roomconfig_moderatedroom";
+    fields[2].value = "maybe";
+    fields[3].var = "muc#roomconfig_changesubject";
+    fields[3].value = "yes";
+    fields[4].var = "muc#roomconfig_whois";
+    fields[4].value = "nobody";
+    fields[5].var = "muc#roomconfig_maxusers";
+    fields[5].value = "5000";
+    fields[6].var = "muc#roomconfig_roomname";
+    fields[6].value = big_name;
+    fields[7].var = "muc#roomconfig_roomdesc";
+    fields[7].value = big_desc;
+
+    CHECK(seed_room_raw(f.store, room, "alice@example.test",
+                        (int64_t)xp_wall_ms(), MDG_MUC_LOCK_TIMEOUT_MS,
+                        fields, 8, 1) == 0);
+    CHECK(mdg_muc_restore(&f.muc) == 0);
+    join_ok(&f, &f.alice_r1, room, "n1", &out);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='cg1' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#owner'/>"
+                    "</iq>",
+                    &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        iq = out.items[0].stanza;
+        q = sf_child(iq, MDG_MUC_OWNER_NS, "query");
+        x = q ? sf_child(q, "jabber:x:data", "x") : NULL;
+        CHECK(x != NULL);
+        CHECK_STR(field_value(x, "muc#roomconfig_persistentroom"), "1");
+        CHECK_STR(field_value(x, "muc#roomconfig_membersonly"), "0");
+        CHECK_STR(field_value(x, "muc#roomconfig_moderatedroom"), "0");
+        CHECK_STR(field_value(x, "muc#roomconfig_changesubject"), "0");
+        CHECK_STR(field_value(x, "muc#roomconfig_whois"), "moderators");
+        CHECK_STR(field_value(x, "muc#roomconfig_maxusers"), "100");
+        CHECK(field_value(x, "muc#roomconfig_roomname") == NULL);
+        CHECK(field_value(x, "muc#roomconfig_roomdesc") == NULL);
+    }
+    drop_out(&out);
+    fixture_destroy(&f);
+}
+
+static void test_moderation_jid_visibility(void)
+{
+    fixture f;
+    mdg_out out;
+    char xml[2048];
+    const char *room = "room@conference.example.test";
+    static const field_pair anyone[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+        { "muc#roomconfig_whois", "anyone" },
+    };
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(seed_room_raw(f.store, room, "alice@example.test",
+                        (int64_t)xp_wall_ms(), MDG_MUC_LOCK_TIMEOUT_MS,
+                        anyone, 2, 1) == 0);
+    CHECK(mdg_muc_restore(&f.muc) == 0);
+    join_ok(&f, &f.alice_r1, room, "n1", &out);
+    drop_out(&out);
+    join_ok(&f, &f.bob_r1, room, "n2", &out);
+    drop_out(&out);
+    join_ok(&f, &f.carol_r1, room, "n3", &out);
+    drop_out(&out);
+
+    /* whois=anyone kick: every recipient gets the kicked occupant's real
+     * JID, including the kicked participant's own copy. */
+    admin_set_xml(xml, sizeof xml, "jk1", room,
+                  "<item nick='n2' role='none'/>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 4);
+    if (out.count == 4) {
+        const sg_node *it2;
+
+        it2 = pres_item(out.items[0].stanza);
+        CHECK(it2 && sf_attr(it2, "jid") &&
+              strcmp(sf_attr(it2, "jid"), "bob@example.test/r1") == 0);
+        check_iq_ok(&out, 1, &f.alice_r1, "jk1", room);
+        it2 = pres_item(out.items[2].stanza);
+        CHECK(it2 && sf_attr(it2, "jid") &&
+              strcmp(sf_attr(it2, "jid"), "bob@example.test/r1") == 0);
+        it2 = pres_item(out.items[3].stanza);
+        CHECK(it2 && sf_attr(it2, "jid") &&
+              strcmp(sf_attr(it2, "jid"), "bob@example.test/r1") == 0);
+    }
+    drop_out(&out);
+
+    /* whois=anyone ban of occupant carol: self and remaining see jid. */
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='jb1' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='outcast' "
+                    "jid='carol@example.test'/></query></iq>",
+                    &out) == 0);
+    CHECK(out.count == 3);
+    if (out.count == 3) {
+        const sg_node *it2;
+
+        check_iq_ok(&out, 0, &f.alice_r1, "jb1", room);
+        it2 = pres_item(out.items[1].stanza);
+        CHECK(it2 && sf_attr(it2, "jid") &&
+              strcmp(sf_attr(it2, "jid"), "carol@example.test/r1") == 0);
+        it2 = pres_item(out.items[2].stanza);
+        CHECK(it2 && sf_attr(it2, "jid") &&
+              strcmp(sf_attr(it2, "jid"), "carol@example.test/r1") == 0);
+    }
+    drop_out(&out);
+    fixture_destroy(&f);
+
+    /* whois=anyone members-only 322 removal also carries the removed
+     * occupant's JID on self and remaining copies. */
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(seed_room_raw(f.store, room, "alice@example.test",
+                        (int64_t)xp_wall_ms(), MDG_MUC_LOCK_TIMEOUT_MS,
+                        anyone, 2, 1) == 0);
+    CHECK(mdg_muc_restore(&f.muc) == 0);
+    join_ok(&f, &f.alice_r1, room, "n1", &out);
+    drop_out(&out);
+    join_ok(&f, &f.bob_r1, room, "n2", &out);
+    drop_out(&out);
+    submit_owner_iq(xml, sizeof xml, "j322", room,
+                    MUC_FORM_TYPE
+                    "<field var='muc#roomconfig_persistentroom'>"
+                    "<value>1</value></field>"
+                    "<field var='muc#roomconfig_membersonly'>"
+                    "<value>1</value></field>"
+                    "<field var='muc#roomconfig_whois'>"
+                    "<value>anyone</value></field>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count >= 3);
+    if (out.count >= 3) {
+        const sg_node *it2;
+
+        check_iq_ok(&out, 0, &f.alice_r1, "j322", room);
+        it2 = pres_item(out.items[1].stanza);
+        CHECK(it2 && sf_attr(it2, "jid") &&
+              strcmp(sf_attr(it2, "jid"), "bob@example.test/r1") == 0);
+        it2 = pres_item(out.items[2].stanza);
+        CHECK(it2 && sf_attr(it2, "jid") &&
+              strcmp(sf_attr(it2, "jid"), "bob@example.test/r1") == 0);
+    }
+    drop_out(&out);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_target_classification();
@@ -3999,6 +4431,10 @@ int main(void)
     test_kick_ban_and_atomicity();
     test_voice_and_moderator_roles();
     test_room_mam_and_access();
+    test_oversize_presence_and_iq();
+    test_maxusers_none();
+    test_corrupt_stored_config_defaults();
+    test_moderation_jid_visibility();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

@@ -110,15 +110,23 @@ static int ascii_ieq(const char *a, const char *b)
     return *a == '\0' && *b == '\0';
 }
 
-static int field_is_true(const char *v)
-{
-    return v && (strcmp(v, "1") == 0 || ascii_ieq(v, "true"));
-}
-
 static void config_defaults(muc_config *c)
 {
     memset(c, 0, sizeof *c);
     c->maxusers = MDG_MUC_MAXUSERS_DEFAULT;
+}
+
+static void parse_stored_bool(const char *var, const char *val, int *out)
+{
+    if (strcmp(val, "1") == 0 || ascii_ieq(val, "true")) {
+        *out = 1;
+    } else if (strcmp(val, "0") == 0 || ascii_ieq(val, "false")) {
+        *out = 0;
+    } else {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "invalid stored %s value '%s'; using default", var, val);
+        *out = 0;
+    }
 }
 
 static void config_parse_fields(const xmp_room_fields *fields, muc_config *c)
@@ -137,13 +145,13 @@ static void config_parse_fields(const xmp_room_fields *fields, muc_config *c)
             continue;
         }
         if (strcmp(var, "muc#roomconfig_persistentroom") == 0) {
-            c->persistent = field_is_true(val);
+            parse_stored_bool(var, val, &c->persistent);
         } else if (strcmp(var, "muc#roomconfig_membersonly") == 0) {
-            c->membersonly = field_is_true(val);
+            parse_stored_bool(var, val, &c->membersonly);
         } else if (strcmp(var, "muc#roomconfig_moderatedroom") == 0) {
-            c->moderated = field_is_true(val);
+            parse_stored_bool(var, val, &c->moderated);
         } else if (strcmp(var, "muc#roomconfig_changesubject") == 0) {
-            c->changesubject = field_is_true(val);
+            parse_stored_bool(var, val, &c->changesubject);
         } else if (strcmp(var, "muc#roomconfig_whois") == 0) {
             if (strcmp(val, "anyone") == 0) {
                 c->whois_anyone = 1;
@@ -172,10 +180,8 @@ static void config_parse_fields(const xmp_room_fields *fields, muc_config *c)
                         v = v * 10 + (size_t)(val[j] - '0');
                     }
                 }
-                if (ok && v >= 1) {
-                    c->maxusers = v > MDG_MUC_MAX_OCCUPANTS
-                                      ? MDG_MUC_MAX_OCCUPANTS
-                                      : v;
+                if (ok && v >= 1 && v <= MDG_MUC_MAX_OCCUPANTS) {
+                    c->maxusers = v;
                     c->maxusers_none = 0;
                 } else {
                     mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
@@ -188,11 +194,19 @@ static void config_parse_fields(const xmp_room_fields *fields, muc_config *c)
             if (strlen(val) <= MDG_MUC_TEXT_MAX) {
                 copy_str(c->roomname, sizeof c->roomname, val);
                 c->has_roomname = val[0] != '\0';
+            } else {
+                mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                        "invalid stored %s value (too long); using default",
+                        var);
             }
         } else if (strcmp(var, "muc#roomconfig_roomdesc") == 0) {
             if (strlen(val) <= MDG_MUC_TEXT_MAX) {
                 copy_str(c->roomdesc, sizeof c->roomdesc, val);
                 c->has_roomdesc = val[0] != '\0';
+            } else {
+                mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                        "invalid stored %s value (too long); using default",
+                        var);
             }
         }
     }
@@ -2445,6 +2459,7 @@ static int apply_reconfigure(mdg_muc *m, mdg_muc_room *r,
         typedef struct {
             mdg_session *session;
             char nick[MDG_RESOURCE_MAX];
+            xmp_role role;
         } victim;
         victim *v = NULL;
 
@@ -2464,6 +2479,7 @@ static int apply_reconfigure(mdg_muc *m, mdg_muc_room *r,
             for (i = 0; i < r->occ_count; i++) {
                 if (r->occ[i].affiliation == XMP_AFF_NONE) {
                     v[vn].session = r->occ[i].session;
+                    v[vn].role = r->occ[i].role;
                     copy_str(v[vn].nick, sizeof v[vn].nick, r->occ[i].nick);
                     vn++;
                 }
@@ -2501,6 +2517,9 @@ static int apply_reconfigure(mdg_muc *m, mdg_muc_room *r,
                 sp.unavailable = 1;
                 sp.aff = XMP_AFF_NONE;
                 sp.role = XMP_ROLE_NONE;
+                sp.jid = jid_visible(&r->cfg, v[i].role)
+                             ? v[i].session->full
+                             : NULL;
                 sp.codes = self_codes;
                 sp.code_count = 2;
                 if (out_add_presence(out, v[i].session->conn, &sp) != 0) {
@@ -2517,6 +2536,9 @@ static int apply_reconfigure(mdg_muc *m, mdg_muc_room *r,
                     sp.unavailable = 1;
                     sp.aff = XMP_AFF_NONE;
                     sp.role = XMP_ROLE_NONE;
+                    sp.jid = jid_visible(&r->cfg, o->role)
+                                 ? v[i].session->full
+                                 : NULL;
                     sp.codes = rem_codes;
                     sp.code_count = 1;
                     if (out_add_presence(out, o->session->conn, &sp) != 0) {
@@ -4397,11 +4419,13 @@ static int apply_role_items(mdg_muc *m, mdg_muc_room *r,
             res[i].old_role == XMP_ROLE_NONE) {
             continue;
         }
-        if (admin_send_presence(out, res[i].session->conn, r->bare,
-                                res[i].nick, res[i].session->full, 1,
-                                res[i].aff, XMP_ROLE_NONE, NULL, actor,
-                                res[i].has_reason ? res[i].reason : NULL,
-                                self_kick_codes, 2) != 0) {
+        if (admin_send_presence(
+                out, res[i].session->conn, r->bare, res[i].nick,
+                res[i].session->full, 1, res[i].aff, XMP_ROLE_NONE,
+                jid_visible(&r->cfg, res[i].old_role) ? res[i].session->full
+                                                      : NULL,
+                actor, res[i].has_reason ? res[i].reason : NULL,
+                self_kick_codes, 2) != 0) {
             free(res);
             return -1;
         }
@@ -4439,13 +4463,14 @@ static int apply_role_items(mdg_muc *m, mdg_muc_room *r,
             for (j = 0; j < r->occ_count; j++) {
                 mdg_muc_occupant *o = &r->occ[j];
 
-                if (admin_send_presence(out, o->session->conn, r->bare,
-                                        res[i].nick, o->session->full, 1,
-                                        res[i].aff, XMP_ROLE_NONE, NULL,
-                                        actor,
-                                        res[i].has_reason ? res[i].reason
-                                                          : NULL,
-                                        rem_kick_codes, 1) != 0) {
+                if (admin_send_presence(
+                        out, o->session->conn, r->bare, res[i].nick,
+                        o->session->full, 1, res[i].aff, XMP_ROLE_NONE,
+                        jid_visible(&r->cfg, o->role) ? res[i].session->full
+                                                      : NULL,
+                        actor,
+                        res[i].has_reason ? res[i].reason : NULL,
+                        rem_kick_codes, 1) != 0) {
                     free(res);
                     return -1;
                 }
@@ -4590,6 +4615,7 @@ static int apply_aff_items(mdg_muc *m, mdg_muc_room *r,
                 typedef struct {
                     mdg_session *session;
                     char nick[MDG_RESOURCE_MAX];
+                    xmp_role role;
                 } outcast_occ;
                 outcast_occ *ocs = calloc(matched, sizeof *ocs);
                 size_t k = 0;
@@ -4602,6 +4628,7 @@ static int apply_aff_items(mdg_muc *m, mdg_muc_room *r,
                     if (strcmp(r->occ[j].session->bare, items[i].jid) ==
                         0) {
                         ocs[k].session = r->occ[j].session;
+                        ocs[k].role = r->occ[j].role;
                         copy_str(ocs[k].nick, sizeof ocs[k].nick,
                                  r->occ[j].nick);
                         k++;
@@ -4620,7 +4647,11 @@ static int apply_aff_items(mdg_muc *m, mdg_muc_room *r,
                     if (admin_send_presence(
                             out, ocs[k].session->conn, r->bare, ocs[k].nick,
                             ocs[k].session->full, 1, XMP_AFF_OUTCAST,
-                            XMP_ROLE_NONE, NULL, actor,
+                            XMP_ROLE_NONE,
+                            jid_visible(&r->cfg, ocs[k].role)
+                                ? ocs[k].session->full
+                                : NULL,
+                            actor,
                             items[i].has_reason ? items[i].reason : NULL,
                             code301, 1) != 0) {
                         free(ocs);
@@ -4632,7 +4663,11 @@ static int apply_aff_items(mdg_muc *m, mdg_muc_room *r,
                         if (admin_send_presence(
                                 out, o->session->conn, r->bare, ocs[k].nick,
                                 o->session->full, 1, XMP_AFF_OUTCAST,
-                                XMP_ROLE_NONE, NULL, actor,
+                                XMP_ROLE_NONE,
+                                jid_visible(&r->cfg, o->role)
+                                    ? ocs[k].session->full
+                                    : NULL,
+                                actor,
                                 items[i].has_reason ? items[i].reason : NULL,
                                 code301, 1) != 0) {
                             free(ocs);
