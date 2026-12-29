@@ -35,6 +35,7 @@ typedef struct {
     int changesubject;
     int whois_anyone;
     size_t maxusers;
+    int maxusers_none;
     int has_roomname;
     int has_roomdesc;
     char roomname[MDG_MUC_TEXT_MAX + 1];
@@ -152,6 +153,7 @@ static void config_parse_fields(const xmp_room_fields *fields, muc_config *c)
         } else if (strcmp(var, "muc#roomconfig_maxusers") == 0) {
             if (strcmp(val, "none") == 0) {
                 c->maxusers = MDG_MUC_MAX_OCCUPANTS;
+                c->maxusers_none = 1;
             } else {
                 size_t v = 0;
                 size_t j;
@@ -170,6 +172,7 @@ static void config_parse_fields(const xmp_room_fields *fields, muc_config *c)
                     c->maxusers = v > MDG_MUC_MAX_OCCUPANTS
                                       ? MDG_MUC_MAX_OCCUPANTS
                                       : v;
+                    c->maxusers_none = 0;
                 } else {
                     mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
                             "invalid stored maxusers value '%s'; using "
@@ -458,6 +461,8 @@ typedef struct {
     const char *actor;
     const char *reason;
     int destroy;
+    const char *destroy_jid;
+    const char *destroy_reason;
     const int *codes;
     size_t code_count;
 } muc_presence_spec;
@@ -513,7 +518,17 @@ static sg_node *build_presence(const muc_presence_spec *sp)
     item = NULL;
     if (sp->destroy) {
         destroy = node_new(MDG_MUC_USER_NS, "destroy");
-        if (!destroy || node_add_child(x, destroy) != 0) {
+        if (!destroy ||
+            (sp->destroy_jid &&
+             node_add_attr(destroy, "jid", sp->destroy_jid) != 0)) {
+            goto fail;
+        }
+        if (sp->destroy_reason &&
+            node_add_text_child(destroy, MDG_MUC_USER_NS, "reason",
+                                sp->destroy_reason) != 0) {
+            goto fail;
+        }
+        if (node_add_child(x, destroy) != 0) {
             goto fail;
         }
         destroy = NULL;
@@ -1754,6 +1769,1234 @@ void mdg_muc_shutdown(mdg_muc *m, mdg_out *out)
             }
         }
     }
+}
+
+/* ---- IQ builders and config helpers ------------------------------------- */
+
+static sg_node *iq_new(const char *type, const char *id, const char *from,
+                       const char *to)
+{
+    sg_node *iq = node_new(MDG_MUC_CLIENT_NS, "iq");
+
+    if (!iq) {
+        return NULL;
+    }
+    if (node_add_attr(iq, "type", type) != 0 ||
+        (id && node_add_attr(iq, "id", id) != 0) ||
+        (from && node_add_attr(iq, "from", from) != 0) ||
+        (to && node_add_attr(iq, "to", to) != 0)) {
+        mdg_sg_free(iq);
+        return NULL;
+    }
+    return iq;
+}
+
+static const char *iq_attr_id(const sp_node *root)
+{
+    const char *id = root ? mdg_sp_attr(root, "id") : NULL;
+
+    return (id && id[0] != '\0') ? id : NULL;
+}
+
+static int iq_reject(mdg_out *out, const mdg_session *sender,
+                     const sp_node *root, const char *from,
+                     const char *err_type, const char *cond,
+                     const char *reason)
+{
+    sg_node *node = NULL;
+
+    mdg_log(MDG_LOG_INFO, MDG_MUC_COMPONENT,
+            "sending error to sender: %s (%s)", cond, reason);
+    if (mdg_sg_iq_error(iq_attr_id(root), from, sender->full, err_type, cond,
+                        root, &node) != MDG_SG_OK ||
+        !node) {
+        return -1;
+    }
+    if (mdg_out_add(out, sender->conn, node) != 0) {
+        mdg_sg_free(node);
+        return -1;
+    }
+    return 0;
+}
+
+static int append_iq_result(mdg_out *out, const mdg_session *sender,
+                            const sp_node *root, const char *from)
+{
+    sg_node *iq = iq_new("result", iq_attr_id(root), from, sender->full);
+
+    if (!iq) {
+        return -1;
+    }
+    if (mdg_out_add(out, sender->conn, iq) != 0) {
+        mdg_sg_free(iq);
+        return -1;
+    }
+    return 0;
+}
+
+static int parse_true_false(const char *v, int *out)
+{
+    if (strcmp(v, "1") == 0 || ascii_ieq(v, "true")) {
+        *out = 1;
+        return 0;
+    }
+    if (strcmp(v, "0") == 0 || ascii_ieq(v, "false")) {
+        *out = 0;
+        return 0;
+    }
+    return -1;
+}
+
+static int parse_maxusers(const char *v, muc_config *c)
+{
+    size_t n = 0;
+    size_t i;
+
+    if (strcmp(v, "none") == 0) {
+        c->maxusers = MDG_MUC_MAX_OCCUPANTS;
+        c->maxusers_none = 1;
+        return 0;
+    }
+    if (v[0] == '\0') {
+        return -1;
+    }
+    for (i = 0; v[i] != '\0'; i++) {
+        if (v[i] < '0' || v[i] > '9') {
+            return -1;
+        }
+        if (n <= MDG_MUC_MAX_OCCUPANTS) {
+            n = n * 10 + (size_t)(v[i] - '0');
+        }
+    }
+    if (n < 1 || n > MDG_MUC_MAX_OCCUPANTS) {
+        return -1;
+    }
+    c->maxusers = n;
+    c->maxusers_none = 0;
+    return 0;
+}
+
+/* Parse an owner submit form. allow_empty_instant permits an empty
+ * <x type='submit'/> for a locked room. Returns 0 on success. */
+static int parse_config_form(const sp_node *x, int allow_empty_instant,
+                             muc_config *out)
+{
+    size_t i;
+    unsigned seen = 0;
+
+    config_defaults(out);
+    if (x->attr_count > 0 && !x->attrs) {
+        return -1;
+    }
+    for (i = 0; i < x->attr_count; i++) {
+        const sp_attr *a = &x->attrs[i];
+        const char *ans = a->ns ? a->ns : "";
+
+        if (ans[0] != '\0' || !a->local || strcmp(a->local, "type") != 0) {
+            return -1;
+        }
+    }
+    if (x->child_count == 0) {
+        return allow_empty_instant ? 0 : -1;
+    }
+    if (!x->children) {
+        return -1;
+    }
+    for (i = 0; i < x->child_count; i++) {
+        const sp_node *f = &x->children[i];
+        const char *var = NULL;
+        const sp_node *val = NULL;
+        const char *text;
+        unsigned bit = 0;
+        size_t j;
+
+        if (!f->ns || strcmp(f->ns, MDG_MUC_DATA_NS) != 0 || !f->local ||
+            strcmp(f->local, "field") != 0) {
+            return -1;
+        }
+        if (f->attr_count > 0 && !f->attrs) {
+            return -1;
+        }
+        for (j = 0; j < f->attr_count; j++) {
+            const sp_attr *a = &f->attrs[j];
+            const char *ans = a->ns ? a->ns : "";
+
+            if (ans[0] != '\0' || !a->local) {
+                return -1;
+            }
+            if (strcmp(a->local, "var") == 0 && !var) {
+                var = a->value;
+            } else if (strcmp(a->local, "type") == 0) {
+                /* echoed field type; ignored */
+            } else {
+                return -1;
+            }
+        }
+        if (!var || var[0] == '\0') {
+            return -1;
+        }
+        if (strcmp(var, "FORM_TYPE") == 0) {
+            bit = 1u << 0;
+        } else if (strcmp(var, "muc#roomconfig_persistentroom") == 0) {
+            bit = 1u << 1;
+        } else if (strcmp(var, "muc#roomconfig_membersonly") == 0) {
+            bit = 1u << 2;
+        } else if (strcmp(var, "muc#roomconfig_moderatedroom") == 0) {
+            bit = 1u << 3;
+        } else if (strcmp(var, "muc#roomconfig_changesubject") == 0) {
+            bit = 1u << 4;
+        } else if (strcmp(var, "muc#roomconfig_whois") == 0) {
+            bit = 1u << 5;
+        } else if (strcmp(var, "muc#roomconfig_maxusers") == 0) {
+            bit = 1u << 6;
+        } else if (strcmp(var, "muc#roomconfig_roomname") == 0) {
+            bit = 1u << 7;
+        } else if (strcmp(var, "muc#roomconfig_roomdesc") == 0) {
+            bit = 1u << 8;
+        } else {
+            return -1;
+        }
+        if (seen & bit) {
+            return -1;
+        }
+        seen |= bit;
+        if (f->child_count != 1 || !f->children) {
+            return -1;
+        }
+        val = &f->children[0];
+        if (!val->ns || strcmp(val->ns, MDG_MUC_DATA_NS) != 0 || !val->local ||
+            strcmp(val->local, "value") != 0 || val->attr_count != 0 ||
+            val->child_count != 0) {
+            return -1;
+        }
+        text = val->text ? val->text : "";
+        switch (bit) {
+        case 1u << 0:
+            if (strcmp(text, "http://jabber.org/protocol/muc#roomconfig") !=
+                0) {
+                return -1;
+            }
+            break;
+        case 1u << 1:
+            if (parse_true_false(text, &out->persistent) != 0) {
+                return -1;
+            }
+            break;
+        case 1u << 2:
+            if (parse_true_false(text, &out->membersonly) != 0) {
+                return -1;
+            }
+            break;
+        case 1u << 3:
+            if (parse_true_false(text, &out->moderated) != 0) {
+                return -1;
+            }
+            break;
+        case 1u << 4:
+            if (parse_true_false(text, &out->changesubject) != 0) {
+                return -1;
+            }
+            break;
+        case 1u << 5:
+            if (strcmp(text, "moderators") == 0) {
+                out->whois_anyone = 0;
+            } else if (strcmp(text, "anyone") == 0) {
+                out->whois_anyone = 1;
+            } else {
+                return -1;
+            }
+            break;
+        case 1u << 6:
+            if (parse_maxusers(text, out) != 0) {
+                return -1;
+            }
+            break;
+        case 1u << 7:
+            if (strlen(text) > MDG_MUC_TEXT_MAX) {
+                return -1;
+            }
+            copy_str(out->roomname, sizeof out->roomname, text);
+            out->has_roomname = text[0] != '\0';
+            break;
+        case 1u << 8:
+            if (strlen(text) > MDG_MUC_TEXT_MAX) {
+                return -1;
+            }
+            copy_str(out->roomdesc, sizeof out->roomdesc, text);
+            out->has_roomdesc = text[0] != '\0';
+            break;
+        default:
+            return -1;
+        }
+    }
+    if ((seen & 1u) == 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void config_storage(const muc_config *cfg, xmp_room_field fields[8],
+                           char vals[8][MDG_MUC_TEXT_MAX + 2], size_t *count)
+{
+    memset(fields, 0, 8 * sizeof *fields);
+    memset(vals, 0, 8 * (MDG_MUC_TEXT_MAX + 2));
+    *count = 0;
+    fields[*count].var = (char *)"muc#roomconfig_persistentroom";
+    copy_str(vals[*count], MDG_MUC_TEXT_MAX + 2, cfg->persistent ? "1" : "0");
+    fields[*count].value = vals[*count];
+    (*count)++;
+    fields[*count].var = (char *)"muc#roomconfig_membersonly";
+    copy_str(vals[*count], MDG_MUC_TEXT_MAX + 2, cfg->membersonly ? "1" : "0");
+    fields[*count].value = vals[*count];
+    (*count)++;
+    fields[*count].var = (char *)"muc#roomconfig_moderatedroom";
+    copy_str(vals[*count], MDG_MUC_TEXT_MAX + 2, cfg->moderated ? "1" : "0");
+    fields[*count].value = vals[*count];
+    (*count)++;
+    fields[*count].var = (char *)"muc#roomconfig_changesubject";
+    copy_str(vals[*count], MDG_MUC_TEXT_MAX + 2,
+             cfg->changesubject ? "1" : "0");
+    fields[*count].value = vals[*count];
+    (*count)++;
+    fields[*count].var = (char *)"muc#roomconfig_whois";
+    copy_str(vals[*count], MDG_MUC_TEXT_MAX + 2,
+             cfg->whois_anyone ? "anyone" : "moderators");
+    fields[*count].value = vals[*count];
+    (*count)++;
+    fields[*count].var = (char *)"muc#roomconfig_maxusers";
+    if (cfg->maxusers_none) {
+        copy_str(vals[*count], MDG_MUC_TEXT_MAX + 2, "none");
+    } else {
+        snprintf(vals[*count], MDG_MUC_TEXT_MAX + 2, "%zu", cfg->maxusers);
+    }
+    fields[*count].value = vals[*count];
+    (*count)++;
+    if (cfg->has_roomname) {
+        fields[*count].var = (char *)"muc#roomconfig_roomname";
+        copy_str(vals[*count], MDG_MUC_TEXT_MAX + 2, cfg->roomname);
+        fields[*count].value = vals[*count];
+        (*count)++;
+    }
+    if (cfg->has_roomdesc) {
+        fields[*count].var = (char *)"muc#roomconfig_roomdesc";
+        copy_str(vals[*count], MDG_MUC_TEXT_MAX + 2, cfg->roomdesc);
+        fields[*count].value = vals[*count];
+        (*count)++;
+    }
+}
+
+static int form_add_field(sg_node *x, const char *var, const char *type,
+                          const char *value)
+{
+    sg_node *f = node_new(MDG_MUC_DATA_NS, "field");
+
+    if (!f) {
+        return -1;
+    }
+    if (node_add_attr(f, "var", var) != 0 ||
+        node_add_attr(f, "type", type) != 0) {
+        mdg_sg_free(f);
+        return -1;
+    }
+    if (value &&
+        node_add_text_child(f, MDG_MUC_DATA_NS, "value", value) != 0) {
+        mdg_sg_free(f);
+        return -1;
+    }
+    if (node_add_child(x, f) != 0) {
+        mdg_sg_free(f);
+        return -1;
+    }
+    return 0;
+}
+
+static sg_node *build_config_form_iq(const char *id, const char *room_bare,
+                                     const char *to_full,
+                                     const muc_config *cfg)
+{
+    sg_node *iq = iq_new("result", id, room_bare, to_full);
+    sg_node *query = NULL;
+    sg_node *x = NULL;
+    char maxbuf[16];
+
+    if (!iq) {
+        return NULL;
+    }
+    query = node_new(MDG_MUC_OWNER_NS, "query");
+    x = node_new(MDG_MUC_DATA_NS, "x");
+    if (!query || !x) {
+        goto fail;
+    }
+    if (node_add_attr(x, "type", "form") != 0) {
+        goto fail;
+    }
+    if (form_add_field(x, "FORM_TYPE", "hidden",
+                       "http://jabber.org/protocol/muc#roomconfig") != 0 ||
+        form_add_field(x, "muc#roomconfig_persistentroom", "boolean",
+                       cfg->persistent ? "1" : "0") != 0 ||
+        form_add_field(x, "muc#roomconfig_membersonly", "boolean",
+                       cfg->membersonly ? "1" : "0") != 0 ||
+        form_add_field(x, "muc#roomconfig_moderatedroom", "boolean",
+                       cfg->moderated ? "1" : "0") != 0 ||
+        form_add_field(x, "muc#roomconfig_changesubject", "boolean",
+                       cfg->changesubject ? "1" : "0") != 0 ||
+        form_add_field(x, "muc#roomconfig_whois", "list-single",
+                       cfg->whois_anyone ? "anyone" : "moderators") != 0) {
+        goto fail;
+    }
+    if (cfg->maxusers_none) {
+        copy_str(maxbuf, sizeof maxbuf, "none");
+    } else {
+        snprintf(maxbuf, sizeof maxbuf, "%zu", cfg->maxusers);
+    }
+    if (form_add_field(x, "muc#roomconfig_maxusers", "text-single",
+                       maxbuf) != 0 ||
+        form_add_field(x, "muc#roomconfig_roomname", "text-single",
+                       cfg->has_roomname ? cfg->roomname : NULL) != 0 ||
+        form_add_field(x, "muc#roomconfig_roomdesc", "text-single",
+                       cfg->has_roomdesc ? cfg->roomdesc : NULL) != 0) {
+        goto fail;
+    }
+    if (node_add_child(query, x) != 0) {
+        goto fail;
+    }
+    x = NULL;
+    if (node_add_child(iq, query) != 0) {
+        goto fail;
+    }
+    return iq;
+fail:
+    mdg_sg_free(x);
+    mdg_sg_free(query);
+    mdg_sg_free(iq);
+    return NULL;
+}
+
+static int get_affiliation(mdg_muc *m, const char *room_bare, const char *bare,
+                           xmp_affiliation *aff)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_status st;
+
+    *aff = XMP_AFF_NONE;
+    xmp_error_clear(&err);
+    st = xmp_read_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc affiliation read begin failed (status %d)", (int)st);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    st = xmp_room_affiliation(tx, room_bare, bare, aff, &err);
+    xmp_rollback(tx);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc affiliation read failed (status %d)", (int)st);
+        return -1;
+    }
+    return 0;
+}
+
+/* Returns 1 when sender is a room owner (locked rooms require the occupant
+ * owner), 0 when not permitted, -1 on store failure. */
+static int owner_check(mdg_muc *m, mdg_muc_room *r, const mdg_session *sender)
+{
+    if (r->state == XMP_ROOM_LOCKED) {
+        mdg_muc_occupant *occ = occ_find_session(r, sender);
+
+        return occ && occ->affiliation == XMP_AFF_OWNER;
+    }
+    {
+        xmp_affiliation aff = XMP_AFF_NONE;
+
+        if (get_affiliation(m, r->bare, sender->bare, &aff) != 0) {
+            return -1;
+        }
+        return aff == XMP_AFF_OWNER;
+    }
+}
+
+static int send_config_form(mdg_out *out, const mdg_session *sender,
+                            const sp_node *root, const mdg_muc_room *r)
+{
+    sg_node *iq = build_config_form_iq(iq_attr_id(root), r->bare,
+                                       sender->full, &r->cfg);
+
+    if (!iq) {
+        return -1;
+    }
+    if (mdg_out_add(out, sender->conn, iq) != 0) {
+        mdg_sg_free(iq);
+        return -1;
+    }
+    return 0;
+}
+
+static int store_activate_room(mdg_muc *m, const char *room_bare,
+                               const muc_config *cfg)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_status st;
+    xmp_room_field fields[8];
+    char vals[8][MDG_MUC_TEXT_MAX + 2];
+    size_t nfields = 0;
+    xmp_room out_room;
+
+    memset(&out_room, 0, sizeof out_room);
+    config_storage(cfg, fields, vals, &nfields);
+    xmp_error_clear(&err);
+    st = xmp_write_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc config write begin failed (status %d)", (int)st);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    st = xmp_room_set_config(tx, room_bare, fields, nfields, &out_room, &err);
+    xmp_room_free(&out_room);
+    if (st != XMP_OK) {
+        xmp_rollback(tx);
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc set_config failed (status %d)", (int)st);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    st = xmp_commit(tx, &err);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc set_config commit failed (status %d)", (int)st);
+        return -1;
+    }
+    return 0;
+}
+
+static int store_configure_room(mdg_muc *m, const char *room_bare,
+                                const muc_config *cfg, int destroy)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_status st;
+    xmp_room_field fields[8];
+    char vals[8][MDG_MUC_TEXT_MAX + 2];
+    size_t nfields = 0;
+    xmp_room out_room;
+
+    memset(&out_room, 0, sizeof out_room);
+    config_storage(cfg, fields, vals, &nfields);
+    xmp_error_clear(&err);
+    st = xmp_write_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc configure write begin failed (status %d)", (int)st);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    st = xmp_room_configure(tx, room_bare, fields, nfields, &out_room, &err);
+    xmp_room_free(&out_room);
+    if (st == XMP_OK && destroy) {
+        bool destroyed = false;
+
+        xmp_error_clear(&err);
+        st = xmp_room_destroy(tx, room_bare, &destroyed, &err);
+    }
+    if (st != XMP_OK) {
+        xmp_rollback(tx);
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc configure failed (status %d)", (int)st);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    st = xmp_commit(tx, &err);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc configure commit failed (status %d)", (int)st);
+        return -1;
+    }
+    return 0;
+}
+
+static int store_destroy_room(mdg_muc *m, const char *room_bare)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_status st;
+    bool destroyed = false;
+
+    xmp_error_clear(&err);
+    st = xmp_write_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc destroy write begin failed (status %d)", (int)st);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    st = xmp_room_destroy(tx, room_bare, &destroyed, &err);
+    if (st != XMP_OK) {
+        xmp_rollback(tx);
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc destroy failed (status %d)", (int)st);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    st = xmp_commit(tx, &err);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc destroy commit failed (status %d)", (int)st);
+        return -1;
+    }
+    return 0;
+}
+
+static int build_notice(mdg_out *out, const mdg_muc_room *r,
+                        const mdg_session *recipient, const int *codes,
+                        size_t code_count)
+{
+    sg_node *m = node_new(MDG_MUC_CLIENT_NS, "message");
+    sg_node *x = NULL;
+    size_t i;
+
+    if (!m) {
+        return -1;
+    }
+    if (node_add_attr(m, "type", "groupchat") != 0 ||
+        node_add_attr(m, "from", r->bare) != 0 ||
+        node_add_attr(m, "to", recipient->full) != 0) {
+        mdg_sg_free(m);
+        return -1;
+    }
+    x = node_new(MDG_MUC_USER_NS, "x");
+    if (!x) {
+        mdg_sg_free(m);
+        return -1;
+    }
+    for (i = 0; i < code_count; i++) {
+        char buf[8];
+
+        snprintf(buf, sizeof buf, "%d", codes[i]);
+        if (node_add_text_child(x, MDG_MUC_USER_NS, "status", buf) != 0) {
+            mdg_sg_free(x);
+            mdg_sg_free(m);
+            return -1;
+        }
+    }
+    if (node_add_child(m, x) != 0) {
+        mdg_sg_free(x);
+        mdg_sg_free(m);
+        return -1;
+    }
+    if (mdg_out_add(out, recipient->conn, m) != 0) {
+        mdg_sg_free(m);
+        return -1;
+    }
+    return 0;
+}
+
+static int apply_reconfigure(mdg_muc *m, mdg_muc_room *r,
+                             const mdg_session *sender, const sp_node *root,
+                             const muc_config *cfg, mdg_out *out)
+{
+    muc_config old = r->cfg;
+    char old_from[MDG_JID_MAX + 4];
+    char dummy_from[MDG_JID_MAX + 4];
+    size_t i;
+    bool zero_occupant = r->occ_count == 0 && !cfg->persistent;
+
+    (void)old_from;
+    (void)dummy_from;
+    if (store_configure_room(m, r->bare, cfg, zero_occupant) != 0) {
+        if (iq_reject(out, sender, root, r->bare, "wait",
+                      "internal-server-error", "muc store failure") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (zero_occupant) {
+        char rb[MDG_JID_MAX];
+
+        copy_str(rb, sizeof rb, r->bare);
+        room_drop_index(m, room_find_index(m, rb));
+        if (append_iq_result(out, sender, root, rb) != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    r->cfg = *cfg;
+    if (append_iq_result(out, sender, root, r->bare) != 0) {
+        mdg_out_free(out);
+        return -1;
+    }
+
+    /* Remove non-members when the room is members-only. */
+    if (r->cfg.membersonly) {
+        size_t victims = 0;
+        size_t n = 0;
+
+        typedef struct {
+            mdg_session *session;
+            char nick[MDG_RESOURCE_MAX];
+        } victim;
+        victim *v = NULL;
+
+        for (i = 0; i < r->occ_count; i++) {
+            if (r->occ[i].affiliation == XMP_AFF_NONE) {
+                victims++;
+            }
+        }
+        if (victims > 0) {
+            size_t vn = 0;
+
+            v = calloc(victims, sizeof *v);
+            if (!v) {
+                mdg_out_free(out);
+                return -1;
+            }
+            for (i = 0; i < r->occ_count; i++) {
+                if (r->occ[i].affiliation == XMP_AFF_NONE) {
+                    v[vn].session = r->occ[i].session;
+                    copy_str(v[vn].nick, sizeof v[vn].nick, r->occ[i].nick);
+                    vn++;
+                }
+            }
+            {
+                size_t w = 0;
+
+                for (i = 0; i < r->occ_count; i++) {
+                    if (r->occ[i].affiliation != XMP_AFF_NONE) {
+                        if (w != i) {
+                            r->occ[w] = r->occ[i];
+                        }
+                        w++;
+                    }
+                }
+                r->occ_count = w;
+            }
+            (void)n;
+            for (i = 0; i < victims; i++) {
+                char from[MDG_JID_MAX + 4];
+                const int self_codes[2] = { 110, 322 };
+                const int rem_codes[1] = { 322 };
+                muc_presence_spec sp;
+                size_t j;
+
+                if (build_from_jid(from, sizeof from, r->bare,
+                                   v[i].nick) != 0) {
+                    free(v);
+                    mdg_out_free(out);
+                    return -1;
+                }
+                memset(&sp, 0, sizeof sp);
+                sp.from = from;
+                sp.to = v[i].session->full;
+                sp.unavailable = 1;
+                sp.aff = XMP_AFF_NONE;
+                sp.role = XMP_ROLE_NONE;
+                sp.codes = self_codes;
+                sp.code_count = 2;
+                if (out_add_presence(out, v[i].session->conn, &sp) != 0) {
+                    free(v);
+                    mdg_out_free(out);
+                    return -1;
+                }
+                for (j = 0; j < r->occ_count; j++) {
+                    mdg_muc_occupant *o = &r->occ[j];
+
+                    memset(&sp, 0, sizeof sp);
+                    sp.from = from;
+                    sp.to = o->session->full;
+                    sp.unavailable = 1;
+                    sp.aff = XMP_AFF_NONE;
+                    sp.role = XMP_ROLE_NONE;
+                    sp.codes = rem_codes;
+                    sp.code_count = 1;
+                    if (out_add_presence(out, o->session->conn, &sp) != 0) {
+                        free(v);
+                        mdg_out_free(out);
+                        return -1;
+                    }
+                }
+            }
+            free(v);
+            if (r->occ_count == 0 && !r->cfg.persistent) {
+                if (store_destroy_room(m, r->bare) != 0) {
+                    mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                            "muc empty reconfigure destroy failed for %s",
+                            r->bare);
+                }
+                room_drop_index(m, room_find_index(m, r->bare));
+                return 0;
+            }
+        }
+    }
+
+    /* Recompute roles for remaining occupants and broadcast changes. */
+    {
+        int *changed = NULL;
+
+        if (r->occ_count > 0) {
+            changed = calloc(r->occ_count, sizeof *changed);
+            if (!changed) {
+                mdg_out_free(out);
+                return -1;
+            }
+            for (i = 0; i < r->occ_count; i++) {
+                xmp_role nr = role_for(&r->cfg, r->occ[i].affiliation);
+
+                if (nr != r->occ[i].role) {
+                    r->occ[i].role = nr;
+                    changed[i] = 1;
+                }
+            }
+            for (i = 0; i < r->occ_count; i++) {
+                mdg_muc_occupant *o = &r->occ[i];
+                size_t j;
+
+                if (!changed[i]) {
+                    continue;
+                }
+                for (j = 0; j < r->occ_count; j++) {
+                    mdg_muc_occupant *recip = &r->occ[j];
+                    char from[MDG_JID_MAX + 4];
+                    const int code110[1] = { 110 };
+                    muc_presence_spec sp;
+
+                    if (build_from_jid(from, sizeof from, r->bare,
+                                       o->nick) != 0) {
+                        free(changed);
+                        mdg_out_free(out);
+                        return -1;
+                    }
+                    memset(&sp, 0, sizeof sp);
+                    sp.from = from;
+                    sp.to = recip->session->full;
+                    sp.aff = o->affiliation;
+                    sp.role = o->role;
+                    sp.jid = jid_visible(&r->cfg, recip->role)
+                                 ? o->session->full
+                                 : NULL;
+                    if (recip == o) {
+                        sp.codes = code110;
+                        sp.code_count = 1;
+                    }
+                    if (out_add_presence(out, recip->session->conn, &sp) !=
+                        0) {
+                        free(changed);
+                        mdg_out_free(out);
+                        return -1;
+                    }
+                }
+            }
+            free(changed);
+        }
+    }
+
+    /* Configuration-change notifications to every remaining occupant. */
+    {
+        int codes[2] = { 104, 0 };
+        size_t ncode = 1;
+
+        if (old.whois_anyone != r->cfg.whois_anyone) {
+            codes[1] = r->cfg.whois_anyone ? 172 : 173;
+            ncode = 2;
+        }
+        for (i = 0; i < r->occ_count; i++) {
+            if (build_notice(out, r, r->occ[i].session, codes, ncode) != 0) {
+                mdg_out_free(out);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int handle_owner_destroy(mdg_muc *m, mdg_muc_room *r,
+                                const mdg_session *sender,
+                                const sp_node *root, const sp_node *destroy,
+                                mdg_out *out)
+{
+    char alt_jid[MDG_JID_MAX];
+    char reason[MDG_MUC_TEXT_MAX + 1];
+    int has_alt = 0;
+    int has_reason = 0;
+    size_t i;
+
+    memset(alt_jid, 0, sizeof alt_jid);
+    memset(reason, 0, sizeof reason);
+    if (destroy->attr_count > 0 && !destroy->attrs) {
+        goto bad;
+    }
+    for (i = 0; i < destroy->attr_count; i++) {
+        const sp_attr *a = &destroy->attrs[i];
+        const char *ans = a->ns ? a->ns : "";
+
+        if (ans[0] != '\0' || !a->local || strcmp(a->local, "jid") != 0 ||
+            has_alt || !a->value) {
+            goto bad;
+        }
+        {
+            mdg_jid parsed;
+
+            if (mdg_jid_parse(a->value, &parsed) != MDG_JID_OK) {
+                goto bad;
+            }
+            copy_str(alt_jid, sizeof alt_jid,
+                     parsed.has_resource ? parsed.full : parsed.bare);
+            has_alt = 1;
+        }
+    }
+    if (destroy->child_count > 0 && !destroy->children) {
+        goto bad;
+    }
+    for (i = 0; i < destroy->child_count; i++) {
+        const sp_node *c = &destroy->children[i];
+        const char *cns = c->ns ? c->ns : "";
+        const char *clocal = c->local ? c->local : "";
+
+        if (strcmp(cns, MDG_MUC_OWNER_NS) != 0 && cns[0] != '\0') {
+            goto bad;
+        }
+        if (strcmp(clocal, "reason") == 0) {
+            const char *text;
+
+            if (has_reason || c->attr_count != 0 || c->child_count != 0) {
+                goto bad;
+            }
+            text = c->text ? c->text : "";
+            if (strlen(text) > MDG_MUC_TEXT_MAX) {
+                goto bad;
+            }
+            copy_str(reason, sizeof reason, text);
+            has_reason = text[0] != '\0';
+        } else if (strcmp(clocal, "password") == 0) {
+            goto bad;
+        } else {
+            goto bad;
+        }
+    }
+    if (store_destroy_room(m, r->bare) != 0) {
+        if (iq_reject(out, sender, root, r->bare, "wait",
+                      "internal-server-error", "muc store failure") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    for (i = 0; i < r->occ_count; i++) {
+        mdg_muc_occupant *o = &r->occ[i];
+        char from[MDG_JID_MAX + 4];
+        muc_presence_spec sp;
+
+        if (build_from_jid(from, sizeof from, r->bare, o->nick) != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        memset(&sp, 0, sizeof sp);
+        sp.from = from;
+        sp.to = o->session->full;
+        sp.unavailable = 1;
+        sp.aff = XMP_AFF_NONE;
+        sp.role = XMP_ROLE_NONE;
+        sp.destroy = 1;
+        sp.destroy_jid = has_alt ? alt_jid : NULL;
+        sp.destroy_reason = has_reason ? reason : NULL;
+        if (out_add_presence(out, o->session->conn, &sp) != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+    }
+    if (append_iq_result(out, sender, root, r->bare) != 0) {
+        mdg_out_free(out);
+        return -1;
+    }
+    room_drop_index(m, room_find_index(m, r->bare));
+    mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "destroyed room %s",
+            r->bare);
+    return 0;
+
+bad:
+    if (iq_reject(out, sender, root, r->bare, "modify", "bad-request",
+                  "malformed destroy") != 0) {
+        mdg_out_free(out);
+        return -1;
+    }
+    return 0;
+}
+
+static int handle_owner_iq(mdg_muc *m, const mdg_session *sender,
+                           const sp_node *root, const char *room_bare,
+                           const sp_node *query, mdg_out *out)
+{
+    mdg_muc_room *r = room_find(m, room_bare);
+    const sp_node *type = NULL;
+    const char *type_s = root ? mdg_sp_attr(root, "type") : NULL;
+    int owner;
+
+    if (!r) {
+        if (iq_reject(out, sender, root, room_bare, "cancel",
+                      "item-not-found", "no such room") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (query->attr_count != 0) {
+        goto bad;
+    }
+    owner = owner_check(m, r, sender);
+    if (owner < 0) {
+        if (iq_reject(out, sender, root, room_bare, "wait",
+                      "internal-server-error", "muc store failure") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (!owner) {
+        if (r->state == XMP_ROOM_LOCKED) {
+            if (iq_reject(out, sender, root, room_bare, "cancel",
+                          "item-not-found", "room is locked") != 0) {
+                mdg_out_free(out);
+                return -1;
+            }
+            return 0;
+        }
+        if (iq_reject(out, sender, root, room_bare, "auth", "forbidden",
+                      "not owner") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (type_s && strcmp(type_s, "get") == 0) {
+        if (query->child_count != 0) {
+            goto bad;
+        }
+        if (send_config_form(out, sender, root, r) != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    /* set */
+    if (query->child_count != 1) {
+        goto bad;
+    }
+    type = &query->children[0];
+    if (type->ns && strcmp(type->ns, MDG_MUC_DATA_NS) == 0 && type->local &&
+        strcmp(type->local, "x") == 0) {
+        const char *x_type = mdg_sp_attr(type, "type");
+        size_t i;
+        int only_type_attr = 1;
+
+        for (i = 0; i < type->attr_count; i++) {
+            const sp_attr *a = &type->attrs[i];
+            const char *ans = a->ns ? a->ns : "";
+
+            if (ans[0] != '\0' || !a->local ||
+                strcmp(a->local, "type") != 0) {
+                only_type_attr = 0;
+            }
+        }
+        if (!x_type || !only_type_attr) {
+            goto bad;
+        }
+        if (strcmp(x_type, "cancel") == 0) {
+            if (type->child_count != 0) {
+                goto bad;
+            }
+            if (r->state == XMP_ROOM_LOCKED) {
+                mdg_muc_occupant *occ = occ_find_session(r, sender);
+                char from[MDG_JID_MAX + 4];
+                const char *nick = occ ? occ->nick : "";
+                muc_presence_spec sp;
+
+                if (store_destroy_room(m, room_bare) != 0) {
+                    if (iq_reject(out, sender, root, room_bare, "wait",
+                                  "internal-server-error",
+                                  "muc store failure") != 0) {
+                        mdg_out_free(out);
+                        return -1;
+                    }
+                    return 0;
+                }
+                if (append_iq_result(out, sender, root, room_bare) != 0) {
+                    mdg_out_free(out);
+                    return -1;
+                }
+                if (build_from_jid(from, sizeof from, r->bare, nick) != 0) {
+                    mdg_out_free(out);
+                    return -1;
+                }
+                memset(&sp, 0, sizeof sp);
+                sp.from = from;
+                sp.to = sender->full;
+                sp.unavailable = 1;
+                sp.aff = XMP_AFF_NONE;
+                sp.role = XMP_ROLE_NONE;
+                sp.destroy = 1;
+                if (out_add_presence(out, sender->conn, &sp) != 0) {
+                    mdg_out_free(out);
+                    return -1;
+                }
+                room_drop_index(m, room_find_index(m, room_bare));
+                return 0;
+            }
+            if (append_iq_result(out, sender, root, room_bare) != 0) {
+                mdg_out_free(out);
+                return -1;
+            }
+            return 0;
+        }
+        if (strcmp(x_type, "submit") != 0) {
+            goto bad;
+        }
+        {
+            muc_config cfg;
+            int was_locked = r->state == XMP_ROOM_LOCKED;
+
+            if (parse_config_form(type, was_locked, &cfg) != 0) {
+                goto bad;
+            }
+            if (was_locked) {
+                if (store_activate_room(m, room_bare, &cfg) != 0) {
+                    if (iq_reject(out, sender, root, room_bare, "wait",
+                                  "internal-server-error",
+                                  "muc store failure") != 0) {
+                        mdg_out_free(out);
+                        return -1;
+                    }
+                    return 0;
+                }
+                r->cfg = cfg;
+                r->state = XMP_ROOM_ACTIVE;
+                if (append_iq_result(out, sender, root, room_bare) != 0) {
+                    mdg_out_free(out);
+                    return -1;
+                }
+                mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT,
+                        "activated room %s", room_bare);
+                return 0;
+            }
+            return apply_reconfigure(m, r, sender, root, &cfg, out);
+        }
+    }
+    if (type->ns && strcmp(type->ns, MDG_MUC_OWNER_NS) == 0 && type->local &&
+        strcmp(type->local, "destroy") == 0) {
+        return handle_owner_destroy(m, r, sender, root, type, out);
+    }
+bad:
+    if (iq_reject(out, sender, root, room_bare, "modify", "bad-request",
+                  "malformed owner query") != 0) {
+        mdg_out_free(out);
+        return -1;
+    }
+    return 0;
+}
+
+int mdg_muc_handle_iq(mdg_muc *m, const mdg_session *sender,
+                      const sp_node *root, mdg_out *out)
+{
+    mdg_jid to;
+    const char *to_attr;
+    const char *type;
+    const char *err_type = NULL;
+    const char *cond = NULL;
+    const char *err_from;
+    const sp_node *child;
+    sg_node *clone = NULL;
+    int fits;
+
+    if (!out) {
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    if (!m || !sender || !root) {
+        return -1;
+    }
+    if (!m->enabled) {
+        return 0;
+    }
+    to_attr = mdg_sp_attr(root, "to");
+    if (!to_attr || mdg_jid_parse(to_attr, &to) != MDG_JID_OK ||
+        !mdg_domain_equal(to.domain, m->muc_domain)) {
+        return 0;
+    }
+    err_from = to_attr;
+    type = mdg_sp_attr(root, "type");
+    if (type && (strcmp(type, "result") == 0 || strcmp(type, "error") == 0)) {
+        return 0;
+    }
+    if (!check_sender_from(root, sender, &err_type, &cond)) {
+        if (iq_reject(out, sender, root, err_from, err_type, cond,
+                      "bad sender from") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (!iq_attr_id(root)) {
+        if (iq_reject(out, sender, root, err_from, "modify", "bad-request",
+                      "missing id") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (!type || (strcmp(type, "get") != 0 && strcmp(type, "set") != 0)) {
+        if (iq_reject(out, sender, root, err_from, "modify", "bad-request",
+                      "bad iq type") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (!to.has_localpart || to.has_resource) {
+        if (iq_reject(out, sender, root, err_from, "cancel",
+                      "service-unavailable", "not a room bare JID") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (mdg_sg_from_sp(root, NULL, &clone) != MDG_SG_OK || !clone) {
+        mdg_sg_free(clone);
+        return -1;
+    }
+    fits = mdg_sg_measure(clone, MDG_MUC_XML_MAX);
+    mdg_sg_free(clone);
+    if (fits == 0) {
+        if (iq_reject(out, sender, root, to.bare, "wait",
+                      "resource-constraint", "iq too large") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    if (fits < 0) {
+        return -1;
+    }
+    if (root->child_count != 1 || !root->children) {
+        if (iq_reject(out, sender, root, to.bare, "modify", "bad-request",
+                      "iq child count") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    child = &root->children[0];
+    if (child->ns && strcmp(child->ns, MDG_MUC_OWNER_NS) == 0 && child->local &&
+        strcmp(child->local, "query") == 0) {
+        return handle_owner_iq(m, sender, root, to.bare, child, out);
+    }
+    if (iq_reject(out, sender, root, to.bare, "cancel",
+                  "service-unavailable", "unsupported room query") != 0) {
+        mdg_out_free(out);
+        return -1;
+    }
+    return 0;
 }
 
 /* ---- lifecycle ---------------------------------------------------------- */
