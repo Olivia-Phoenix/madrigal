@@ -38,8 +38,9 @@ local 1:1 messaging with a durable offline archive
   when a recipient opted out), durable pending offline storage for body-bearing `normal`/`chat`,
   and bounded delivery on the recipient's next non-negative available presence
   with XEP-0203 `<delay/>`.
-- XEP-0030 service discovery for the server domain (`<domain>`) and the
-  requester's own account; domain-only IQs are dispatched to the server path.
+- XEP-0030 service discovery for the server domain (`<domain>`), the
+  requester's own account, the MUC service (`<muc_domain>`) and active MUC
+  rooms; domain-only IQs are dispatched to the server path.
 - Durable roster and message store in `madrigal_db` (`xmpp-persistence` schema
   v5); roster items, pending-subscription state, MAM preferences and message
   archives (including pending offline rows) survive server restart.
@@ -47,8 +48,7 @@ local 1:1 messaging with a durable offline archive
 
 Out of scope for now: pre-approval (the `approved` attribute and RFC 6121
 §3.4), offline presence storage, roster versioning (XEP-0237),
-message carbons/receipts, S2S/federation, MUC service/room discovery (follows
-in the MUC discovery task), self-registration, in-band commands,
+message carbons/receipts, S2S/federation, self-registration, in-band commands,
 stream-management resumption, EXTERNAL/mTLS, virtual hosting, io_uring/IOCP
 proactor backends, worker pools, packaging and a command-line client. Live
 presence state is RAM-only; the
@@ -126,8 +126,8 @@ last runner item. The twenty-one CTest targets are:
 | `mdg_message` | unit: message validation/errors, RFC 6121 §8.5 routing, archive rows/stanza-ids, offline storage and `mdg_message_offline_step` |
 | `mdg_router` | unit: IQ routing, server-addressed classification and error table |
 | `mdg_mam` | unit: MAM query/filters/RSM/metadata, MAM preferences IQ and serialized budgets |
-| `mdg_disco` | unit: server/account disco#info and disco#items, validation, budgets and error shapes |
-| `mdg_muc` | unit: MUC rooms, configuration, moderation, groupchat reflection and room MAM |
+| `mdg_disco` | unit: server/account/MUC service/room disco#info and disco#items, roominfo form, validation, budgets and error shapes |
+| `mdg_muc` | unit: MUC rooms, room views/visitor, configuration, moderation, groupchat reflection and room MAM |
 | `mdg_server_it` | integration: real loopback listeners, TLS, SASL, bind, shutdown |
 | `mdg_routing_it` | integration: end-to-end IQ routing between bound sessions |
 | `mdg_roster_it` | integration: roster IQ over loopback, multi-resource pushes, large roster and restart persistence |
@@ -135,7 +135,7 @@ last runner item. The twenty-one CTest targets are:
 | `mdg_message_it` | integration: message exchange, priority/full-JID routing, offline store/delivery/restart, drain lifecycle, errors and archive rows on disk |
 | `mdg_mam_it` | integration: MAM queries, preferences and archive decisions over loopback and restart |
 | `mdg_muc_it` | integration: MUC rooms, configuration, groupchat, moderation and room MAM over loopback |
-| `mdg_disco_it` | integration: server/account service discovery and domain-only legacy errors over loopback |
+| `mdg_disco_it` | integration: server/account/MUC service/room service discovery, room list, locked rooms and restart persistence over loopback |
 
 Focused run example: `ctest --preset linux-debug -R '^mdg_router$'`. The
 integration tests spawn the built `madrigald` on loopback with temporary auth
@@ -443,8 +443,25 @@ madrigald --config madrigal.conf
   and rejects at info. Domain-only get/set IQs route to the server path; a
   domain-only non-disco IQ keeps the legacy `cancel`/`service-unavailable`
   error (`from` = raw `to`, `to` = sender full, echo id and payload).
-  `mdg_disco_handle_muc` is the declared MUC service/room entry point (a
-  temporary `service-unavailable` stub until the MUC discovery task).
+  With MUC enabled, an IQ to the MUC service JID (`<muc_domain>`) or a room
+  bare JID whose direct children contain a disco `query` is delegated to
+  `mdg_disco_handle_muc` before legacy service/room child handling (mixed
+  disco + other child -> `modify`/`bad-request`; full occupant JIDs keep
+  `cancel`/`service-unavailable`; non-disco service IQs keep the legacy
+  error). MUC service disco#info returns identity `category='conference'
+  type='text'` with `disco#info`, `disco#items`, `http://jabber.org/protocol/muc`,
+  `urn:xmpp:mam:2` and `urn:xmpp:mam:2#extended`; its disco#items lists active
+  rooms sorted by bare JID with `name` when configured and omits locked rooms.
+  Room disco#info returns identity `conference`/`text` (with `name` when
+  configured), features `disco#info`, `muc`, `mam:2`, `mam:2#extended`,
+  `sid:0`, `muc_public`, one of each config pair (`muc_open`/`muc_membersonly`,
+  `muc_persistent`/`muc_temporary`, `muc_moderated`/`muc_unmoderated`,
+  `muc_nonanonymous`/`muc_semianonymous`), `muc_unsecured`, and a
+  `jabber:x:data` result form with `FORM_TYPE` `muc#roominfo` plus
+  `muc#roominfo_description`/`muc#roominfo_subject` when non-empty and
+  `muc#roominfo_occupants` always. Unknown/locked rooms and room disco#items
+  fail with `item-not-found` / `service-unavailable` from the room bare; MUC
+  service/room results share the 32768-byte `MDG_DISCO_XML_MAX` budget.
 - **Presence (`jabber:client`):** presence from a bound active session may be
   available (no `type`), `unavailable`, `subscribe`, `subscribed`,
   `unsubscribe`, `unsubscribed` or `probe`; `type='error'` is dropped silently
@@ -644,10 +661,10 @@ and the 1:1 messaging and offline archive slice is specified in
 (plan: [`../Research/2026-12-27-madrigal-messaging-plan.md`](../Research/2026-12-27-madrigal-messaging-plan.md)).
 The roster IQ slice, durable roster and message store (schema v5), local
 presence and subscription flows, local 1:1 messaging with offline archive,
-MAM (`urn:xmpp:mam:2`) with XEP-0441 preferences, core MUC and server/account
-service discovery are implemented; see the MAM preferences and service
-discovery design
+MAM (`urn:xmpp:mam:2`) with XEP-0441 preferences, core MUC and
+server/account/MUC service/room service discovery are implemented; see the
+MAM preferences and service discovery design
 [`../Research/2026-12-29-madrigal-mam-prefs-disco-design.md`](../Research/2026-12-29-madrigal-mam-prefs-disco-design.md).
-Later slices cover MUC service/room discovery completion, S2S, virtual hosting,
+Later slices cover S2S, virtual hosting,
 worker pool, io_uring/IOCP proactor backends, packaging, policy enforcement,
 pre-approval, offline presence and more.

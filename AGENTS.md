@@ -51,16 +51,19 @@ are linked PRIVATE.
   `mdg_disco_handle_server` for the configured local server domain and the
   requester's own bare account with exact identity/feature/item sets,
   `<feature var/>` order and sorted active-resource items via
-  `mdg_registry_visit_bare`; `MDG_DISCO_XML_MAX` 32768-byte result cap;
-  `mdg_disco_handle_muc` is declared for MUC service/room discovery and is a
-  temporary service-unavailable stub until the MUC discovery task),
+  `mdg_registry_visit_bare`; `mdg_disco_handle_muc` for the MUC service
+  identity/features, sorted active-room items via
+  `mdg_muc_visit_active_rooms`, and active-room info features + roominfo form
+  via `mdg_muc_room_view_get`; `MDG_DISCO_XML_MAX` 32768-byte result cap),
   `mdg_muc.[ch]` (XEP-0045 core MUC slice: RAM rooms/occupants over the
   persistence room store, locked-room lifecycle with 60 s sweep timer,
   presence join/create/leave/nick change, owner `muc#owner` config and
   destroy, admin `muc#admin` lists and moderation deltas, groupchat
   reflection with room archive + per-bare user-archive mirrors, subject
   changes, room MAM delegation to `mdg_mam_handle_archive` after access
-  checks, session-end leave-all and shutdown 332 presences),
+  checks, read-only `mdg_muc_room_view_get`/`mdg_muc_visit_active_rooms` for
+  active rooms, service/room disco delegation before legacy room IQ handling,
+  session-end leave-all and shutdown 332 presences),
   `mdg_presence.[ch]` (RAM-only per-session presence state, RFC 6121 presence
   rules and Appendix A subscription transitions, pending re-delivery, removal
   side effects, directed target list with geometric vector growth and a hashed
@@ -500,8 +503,30 @@ are linked PRIVATE.
   the requester's bare JID sorted ascending by full JID. Results must serialize
   within `MDG_DISCO_XML_MAX` (32768 bytes), else `cancel`/`resource-constraint`
   with no partial result; successes log at debug, rejects at info.
-  `mdg_disco_handle_muc` is the declared MUC service/room entry point
-  (temporary `service-unavailable` stub until the MUC discovery task).
+  MUC service/room disco (only when MUC is enabled): after the existing
+  sender/from/id/type/size checks, `mdg_muc_handle_iq` delegates to
+  `mdg_disco_handle_muc` whenever `to` is the MUC service JID or a room bare
+  JID and any direct child is a disco `query` (mixed disco + other child ->
+  `modify`/`bad-request`; validation errors precede room lookup); full
+  occupant JIDs keep `cancel`/`service-unavailable`, non-disco service IQs
+  keep the legacy `service-unavailable` error, and room non-disco paths keep
+  owner/admin/MAM handling. MUC service disco#info identity is
+  `conference`/`text` with features `disco#info`, `disco#items`,
+  `http://jabber.org/protocol/muc`, `urn:xmpp:mam:2`,
+  `urn:xmpp:mam:2#extended`; service disco#items lists active rooms sorted by
+  bare JID (roomname as `name`, locked/absent rooms excluded, persistent
+  zero-occupant rooms included). Room disco#info identity is
+  `conference`/`text` with `name` only when configured, features `disco#info`,
+  `muc`, `mam:2`, `mam:2#extended`, `sid:0`, `muc_public`, one of each
+  `muc_open`/`muc_membersonly`, `muc_persistent`/`muc_temporary`,
+  `muc_moderated`/`muc_unmoderated`, `muc_nonanonymous`/`muc_semianonymous`,
+  `muc_unsecured`, then a `jabber:x:data` `result` form with hidden
+  `FORM_TYPE` `http://jabber.org/protocol/muc#roominfo`,
+  `muc#roominfo_description`/`muc#roominfo_subject` (only when non-empty) and
+  `muc#roominfo_occupants` (always). Unknown/locked rooms ->
+  `cancel`/`item-not-found` from the room bare; room disco#items ->
+  `cancel`/`service-unavailable`; results/errors use the same from/to/id and
+  budget rules as server/account disco.
   SIGINT/SIGTERM or Windows console control triggers graceful stop (drain to
   close completions within 2 s, destroy server, close persistence store and auth
   DB, exit 0). Limits: localpart/domain/resource/path 1024, JID 3073; roster
@@ -539,13 +564,12 @@ are linked PRIVATE.
   `../Research/2026-12-28-madrigal-muc-plan.md`).
   MAM preferences and service discovery slice:
   `../Research/2026-12-29-madrigal-mam-prefs-disco-design.md` (XEP-0441
-  preferences IQ handling and archive decisions, server/account XEP-0030
-  discovery and domain-only server routing, now implemented; MUC service/room
-  discovery handlers are declared in `mdg_disco.[ch]` for the MUC discovery
-  task).
+  preferences IQ handling and archive decisions, server/account/MUC
+  service/room XEP-0030 discovery and domain-only server routing, now
+  implemented).
   Still later: disco advertisement, MUC invitations/PMs/
   passwords/registration/history/status propagation/admin orphan tools, S2S,
-  disco, virtual hosting, EXTERNAL/mTLS,
+  virtual hosting, EXTERNAL/mTLS,
   self-registration, config-in-DB, SM resumption, roster versioning,
   pre-approval, offline presence, worker pool, io_uring/IOCP backends,
   client/admin tool, fuzzing, packaging, policy enforcement.

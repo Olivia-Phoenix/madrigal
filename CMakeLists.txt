@@ -156,7 +156,8 @@ if(MDG_BUILD_TESTS)
     mdg_enable_warnings(test_mdg_mam)
     add_test(NAME mdg_mam COMMAND test_mdg_mam)
 
-    add_executable(test_mdg_disco tests/mdg_unit_disco.c)
+    add_executable(test_mdg_disco tests/mdg_unit_disco.c tests/mdg_test_support.c
+        tests/mdg_test_template.c)
     target_link_libraries(test_mdg_disco PRIVATE madrigal_core xmpp_persistence
         xmpp_auth xmppconnection xmpp_i18n op_hashtable xmpp_platform)
     mdg_enable_warnings(test_mdg_disco)

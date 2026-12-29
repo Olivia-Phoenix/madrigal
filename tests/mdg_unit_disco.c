@@ -1,9 +1,15 @@
 #include "mdg_disco.h"
 
 #include "mdg_jid.h"
+#include "mdg_mam.h"
+#include "mdg_muc.h"
 #include "mdg_registry.h"
 #include "mdg_stanza.h"
+#include "mdg_test_support.h"
+#include "mdg_test_template.h"
 #include "stanza_parser.h"
+#include "xmpp_persistence.h"
+#include "xmpp_persistence_sqlite.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +18,13 @@
 #define STANZAS_NS "urn:ietf:params:xml:ns:xmpp-stanzas"
 #define MAM_NS "urn:xmpp:mam:2"
 #define SID_NS "urn:xmpp:sid:0"
+#define MUC_NS "http://jabber.org/protocol/muc"
+#define MUC_OWNER_NS "http://jabber.org/protocol/muc#owner"
+#define MUC_ROOMINFO_NS "http://jabber.org/protocol/muc#roominfo"
+#define XDATA_NS "jabber:x:data"
+#define MUC_FORM_TYPE_FIELD                                                   \
+    "<field var='FORM_TYPE'>"                                                 \
+    "<value>http://jabber.org/protocol/muc#roomconfig</value></field>"
 
 static int g_failures = 0;
 
@@ -783,6 +796,680 @@ static void test_disco_budget(void)
     }
 }
 
+/* ---- MUC service/room disco fixture and tests --------------------------- */
+
+typedef struct {
+    char dir[MDG_TEST_PATH_MAX];
+    char db[MDG_TEST_PATH_MAX];
+    xmp_persistence *store;
+    mdg_mam mam;
+    mdg_muc muc;
+    mdg_registry *reg;
+    mdg_session *alice;
+    mdg_session *bob;
+    int conn_alice;
+    int conn_bob;
+    mdg_disco d;
+} muc_fixture;
+
+static int mf_init(muc_fixture *f)
+{
+    xmp_error err;
+    mdg_session *old = NULL;
+
+    memset(f, 0, sizeof *f);
+    if (mdg_test_make_temp_dir(f->dir, sizeof f->dir) != 0) {
+        return -1;
+    }
+    if (mdg_test_path_join(f->db, sizeof f->db, f->dir, "madrigal.sqlite") !=
+        0) {
+        return -1;
+    }
+    if (mdg_test_template_persistence_copy("disco-unit", f->db) != 0) {
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_sqlite_open(f->db, &f->store, &err) != XMP_OK || !f->store) {
+        return -1;
+    }
+    mdg_mam_init(&f->mam, f->store);
+    mdg_muc_init(&f->muc, f->store, &f->mam, "example.test",
+                 "conference.example.test");
+    f->reg = mdg_registry_create();
+    if (!f->reg) {
+        return -1;
+    }
+    if (mdg_registry_bind(f->reg, "alice", "example.test", "r1",
+                          &f->conn_alice, NULL, NULL, &f->alice,
+                          &old) != MDG_BIND_OK ||
+        !f->alice || old) {
+        return -1;
+    }
+    mdg_session_activate(f->alice);
+    old = NULL;
+    if (mdg_registry_bind(f->reg, "bob", "example.test", "r1",
+                          &f->conn_bob, NULL, NULL, &f->bob,
+                          &old) != MDG_BIND_OK ||
+        !f->bob || old) {
+        return -1;
+    }
+    mdg_session_activate(f->bob);
+    mdg_disco_init(&f->d, "example.test", &f->muc, f->reg);
+    return 0;
+}
+
+static void mf_destroy(muc_fixture *f)
+{
+    mdg_muc_destroy(&f->muc);
+    if (f->reg) {
+        mdg_registry_destroy(f->reg);
+    }
+    mdg_session_free(f->alice);
+    mdg_session_free(f->bob);
+    if (f->store) {
+        xmp_close(f->store);
+    }
+    if (f->dir[0]) {
+        mdg_test_remove_dir(f->dir);
+    }
+    memset(f, 0, sizeof *f);
+}
+
+static int send_raw_iq(muc_fixture *f, mdg_session *s, const char *xml,
+                       mdg_out *out)
+{
+    sp_node *sp = NULL;
+    int rc;
+
+    memset(out, 0, sizeof *out);
+    if (parse_sp(xml, &sp) != 0) {
+        return -1;
+    }
+    rc = mdg_muc_handle_iq(&f->muc, s, sp, out);
+    mdg_sp_free(sp);
+    return rc;
+}
+
+static int send_disco_iq(muc_fixture *f, mdg_session *s, const char *id,
+                         const char *to, const char *ns, mdg_out *out)
+{
+    char xml[1024];
+
+    snprintf(xml, sizeof xml,
+             "<iq type='get' id='%s' from='%s' to='%s'>"
+             "<query xmlns='%s'/></iq>", id, s->full, to, ns);
+    return send_raw_iq(f, s, xml, out);
+}
+
+static void mf_join(muc_fixture *f, mdg_session *s, const char *room,
+                    const char *nick, mdg_out *out)
+{
+    char xml[1024];
+    sp_node *sp = NULL;
+
+    snprintf(xml, sizeof xml,
+             "<presence from='%s' to='%s/%s'>"
+             "<x xmlns='" MUC_NS "'/></presence>",
+             s->full, room, nick);
+    memset(out, 0, sizeof *out);
+    CHECK(parse_sp(xml, &sp) == 0);
+    if (sp) {
+        CHECK(mdg_muc_handle_presence(&f->muc, s, sp, out) == 0);
+        mdg_sp_free(sp);
+    }
+    mdg_out_free(out);
+    memset(out, 0, sizeof *out);
+}
+
+static void mf_owner_set(muc_fixture *f, mdg_session *s, const char *room,
+                         const char *id, const char *fields, mdg_out *out)
+{
+    char xml[4096];
+
+    snprintf(xml, sizeof xml,
+             "<iq type='set' id='%s' from='%s' to='%s'>"
+             "<query xmlns='" MUC_OWNER_NS "'>"
+             "<x xmlns='" XDATA_NS "' type='submit'>%s</x>"
+             "</query></iq>",
+             id, s->full, room, fields ? fields : "");
+    CHECK(send_raw_iq(f, s, xml, out) == 0);
+    CHECK(out->count == 1);
+    mdg_out_free(out);
+    memset(out, 0, sizeof *out);
+}
+
+static void mf_set_subject(muc_fixture *f, mdg_session *s, const char *room,
+                           const char *subject, mdg_out *out)
+{
+    char xml[2048];
+    sp_node *sp = NULL;
+
+    snprintf(xml, sizeof xml,
+             "<message from='%s' to='%s' type='groupchat'>"
+             "<subject>%s</subject></message>",
+             s->full, room, subject);
+    memset(out, 0, sizeof *out);
+    CHECK(parse_sp(xml, &sp) == 0);
+    if (sp) {
+        CHECK(mdg_muc_handle_message(&f->muc, s, sp, out) == 0);
+        mdg_sp_free(sp);
+    }
+    mdg_out_free(out);
+    memset(out, 0, sizeof *out);
+}
+
+static void check_room_item_list(const char *label, const sg_node *query,
+                                 const char *const *jids,
+                                 const char *const *names, size_t n)
+{
+    size_t i;
+    size_t count = 0;
+
+    if (!query) {
+        return;
+    }
+    for (i = 0; i < query->child_count; i++) {
+        const sg_node *c = &query->children[i];
+
+        CHECK_STR(c->ns, MDG_DISCO_ITEMS_NS);
+        CHECK_STR(c->local, "item");
+        CHECK(count_attr(c, "jid") == 1);
+        CHECK(c->child_count == 0);
+        if (count >= n) {
+            fprintf(stderr, "FAIL [%s]: extra item\n", label);
+            g_failures++;
+            count++;
+            continue;
+        }
+        CHECK_STR(sg_attr_val(c, "jid"), jids[count]);
+        if (names && names[count]) {
+            CHECK_STR(sg_attr_val(c, "name"), names[count]);
+            CHECK(c->attr_count == 2);
+        } else {
+            CHECK(sg_attr_val(c, "name") == NULL);
+            CHECK(c->attr_count == 1);
+        }
+        count++;
+    }
+    CHECK(count == n);
+}
+
+static const sg_node *sg_field(const sg_node *x, const char *var)
+{
+    size_t i;
+
+    if (!x) {
+        return NULL;
+    }
+    for (i = 0; i < x->child_count; i++) {
+        const sg_node *f = &x->children[i];
+
+        if (is_ns(f->ns, XDATA_NS) && f->local &&
+            strcmp(f->local, "field") == 0 &&
+            sg_attr_val(f, "var") && strcmp(sg_attr_val(f, "var"), var) == 0) {
+            return f;
+        }
+    }
+    return NULL;
+}
+
+static const char *sg_field_value(const sg_node *x, const char *var)
+{
+    const sg_node *f = sg_field(x, var);
+    const sg_node *val;
+
+    if (!f) {
+        return NULL;
+    }
+    val = sg_child(f, XDATA_NS, "value");
+    return val ? val->text : NULL;
+}
+
+static void check_roominfo_form(const char *label, const sg_node *query,
+                                const char *desc, const char *subject,
+                                const char *occupants)
+{
+    const sg_node *x = sg_child(query, XDATA_NS, "x");
+    size_t want = 2 + (desc ? 1 : 0) + (subject ? 1 : 0);
+    const sg_node *f;
+
+    CHECK(x != NULL);
+    if (!x) {
+        return;
+    }
+    CHECK(x->attr_count == 1);
+    CHECK_STR(sg_attr_val(x, "type"), "result");
+    CHECK(x->child_count == want);
+    f = sg_child(x, XDATA_NS, "field");
+    CHECK(f != NULL);
+    if (f) {
+        CHECK(sg_field(x, "FORM_TYPE") == f);
+        CHECK(f->attr_count == 2);
+        CHECK_STR(sg_attr_val(f, "var"), "FORM_TYPE");
+        CHECK_STR(sg_attr_val(f, "type"), "hidden");
+        CHECK_STR(sg_field_value(x, "FORM_TYPE"), MUC_ROOMINFO_NS);
+    }
+    if (desc) {
+        f = sg_field(x, "muc#roominfo_description");
+        CHECK(f != NULL);
+        if (f) {
+            CHECK_STR(sg_attr_val(f, "type"), "text-single");
+            CHECK_STR(sg_field_value(x, "muc#roominfo_description"), desc);
+        }
+    } else {
+        CHECK(sg_field(x, "muc#roominfo_description") == NULL);
+    }
+    if (subject) {
+        f = sg_field(x, "muc#roominfo_subject");
+        CHECK(f != NULL);
+        if (f) {
+            CHECK_STR(sg_attr_val(f, "type"), "text-single");
+            CHECK_STR(sg_field_value(x, "muc#roominfo_subject"), subject);
+        }
+    } else {
+        CHECK(sg_field(x, "muc#roominfo_subject") == NULL);
+    }
+    f = sg_field(x, "muc#roominfo_occupants");
+    CHECK(f != NULL);
+    if (f) {
+        CHECK_STR(sg_attr_val(f, "type"), "text-single");
+        CHECK_STR(sg_field_value(x, "muc#roominfo_occupants"), occupants);
+    }
+    (void)label;
+}
+
+static const char *const k_service_features[] = {
+    MDG_DISCO_INFO_NS,
+    MDG_DISCO_ITEMS_NS,
+    MUC_NS,
+    MAM_NS,
+    "urn:xmpp:mam:2#extended",
+};
+
+static const char *const k_room_full_features[] = {
+    MDG_DISCO_INFO_NS,
+    MUC_NS,
+    MAM_NS,
+    "urn:xmpp:mam:2#extended",
+    SID_NS,
+    "muc_public",
+    "muc_membersonly",
+    "muc_persistent",
+    "muc_moderated",
+    "muc_nonanonymous",
+    "muc_unsecured",
+};
+
+static const char *const k_room_default_features[] = {
+    MDG_DISCO_INFO_NS,
+    MUC_NS,
+    MAM_NS,
+    "urn:xmpp:mam:2#extended",
+    SID_NS,
+    "muc_public",
+    "muc_open",
+    "muc_temporary",
+    "muc_unmoderated",
+    "muc_semianonymous",
+    "muc_unsecured",
+};
+
+static void test_disco_muc_service_when_disabled(void)
+{
+    fixture f;
+    mdg_muc muc;
+    mdg_disco d;
+    mdg_disco d2;
+    mdg_out out;
+    sp_node *sp = NULL;
+    const char *xml =
+        "<iq type='get' id='d0' from='alice@example.test/r1' "
+        "to='conference.example.test'>"
+        "<query xmlns='" MDG_DISCO_INFO_NS "'/></iq>";
+
+    fixture_init(&f);
+    if (!f.reg || !f.sender) {
+        fixture_destroy(&f);
+        return;
+    }
+    CHECK(parse_sp(xml, &sp) == 0);
+    if (sp) {
+        /* muc NULL (MUC disabled): service/room handler rejects. */
+        CHECK(mdg_disco_handle_muc(&f.d, f.sender, sp,
+                                   "conference.example.test", 0, &out) == 0);
+        expect_iq_error(&out, f.sender, "conference.example.test", "cancel",
+                        "service-unavailable", "d0", 1);
+        mdg_out_free(&out);
+        CHECK(mdg_disco_handle_muc(&f.d, f.sender, sp,
+                                   "room@conference.example.test", 1,
+                                   &out) == 0);
+        expect_iq_error(&out, f.sender, "room@conference.example.test",
+                        "cancel", "service-unavailable", "d0", 1);
+        mdg_out_free(&out);
+
+        /* Enabled zeroed muc: is_target false, handler no output. */
+        memset(&muc, 0, sizeof muc);
+        snprintf(muc.local_domain, sizeof muc.local_domain, "example.test");
+        snprintf(muc.muc_domain, sizeof muc.muc_domain,
+                 "conference.example.test");
+        muc.enabled = 0;
+        CHECK(mdg_muc_is_target(&muc, sp) == 0);
+        CHECK(mdg_muc_handle_iq(&muc, f.sender, sp, &out) == 0);
+        CHECK(out.count == 0);
+        mdg_out_free(&out);
+
+        mdg_disco_init(&d, "example.test", &muc, f.reg);
+        CHECK(mdg_disco_handle_muc(&d, f.sender, sp,
+                                   "conference.example.test", 0, &out) == 0);
+        expect_iq_error(&out, f.sender, "conference.example.test", "cancel",
+                        "service-unavailable", "d0", 1);
+        mdg_out_free(&out);
+
+        /* muc struct enabled but NULL in disco context. */
+        muc.enabled = 1;
+        mdg_disco_init(&d2, "example.test", NULL, f.reg);
+        CHECK(mdg_disco_handle_muc(&d2, f.sender, sp,
+                                   "conference.example.test", 0, &out) == 0);
+        expect_iq_error(&out, f.sender, "conference.example.test", "cancel",
+                        "service-unavailable", "d0", 1);
+        mdg_out_free(&out);
+        mdg_sp_free(sp);
+    }
+    fixture_destroy(&f);
+}
+
+static void test_disco_muc_service_info_and_items(void)
+{
+    muc_fixture f;
+    mdg_out out;
+    const sg_node *query;
+    const char *r1 = "room1@conference.example.test";
+    const char *r2 = "room2@conference.example.test";
+    const char *r3 = "locked@conference.example.test";
+    static const char *const jids[] = {
+        "room1@conference.example.test",
+        "room2@conference.example.test",
+    };
+    static const char *const names[] = { "Room One", NULL };
+
+    if (mf_init(&f) != 0) {
+        mf_destroy(&f);
+        return;
+    }
+    mf_join(&f, f.alice, r1, "n1", &out);
+    mf_owner_set(&f, f.alice, r1, "c1",
+                 MUC_FORM_TYPE_FIELD
+                 "<field var='muc#roomconfig_roomname'>"
+                 "<value>Room One</value></field>",
+                 &out);
+    mf_join(&f, f.bob, r2, "n2", &out);
+    mf_owner_set(&f, f.bob, r2, "c2", NULL, &out);
+    mf_join(&f, f.bob, r3, "n3", &out);
+
+    /* Service info through the real mdg_muc_handle_iq dispatch. */
+    CHECK(send_disco_iq(&f, f.alice, "si1", "conference.example.test",
+                        MDG_DISCO_INFO_NS, &out) == 0);
+    query = expect_result_query(&out, f.alice, "si1",
+                                "conference.example.test", MDG_DISCO_INFO_NS);
+    if (query) {
+        CHECK(query->child_count == 6);
+        check_identity("service info", query, "conference", "text", NULL, 2);
+        check_features("service info", query, k_service_features,
+                       sizeof k_service_features / sizeof k_service_features[0]);
+    }
+    mdg_out_free(&out);
+
+    /* Service items: sorted active rooms, roomname as name, locked absent. */
+    CHECK(send_disco_iq(&f, f.alice, "si2", "conference.example.test",
+                        MDG_DISCO_ITEMS_NS, &out) == 0);
+    query = expect_result_query(&out, f.alice, "si2",
+                                "conference.example.test", MDG_DISCO_ITEMS_NS);
+    check_room_item_list("service items", query, jids, names, 2);
+    mdg_out_free(&out);
+
+    /* Direct handler call produces the same service info. */
+    {
+        sp_node *sp = NULL;
+
+        CHECK(parse_sp("<iq type='get' id='si3' "
+                       "from='alice@example.test/r1' "
+                       "to='conference.example.test'>"
+                       "<query xmlns='" MDG_DISCO_INFO_NS "'/></iq>",
+                       &sp) == 0);
+        if (sp) {
+            CHECK(mdg_disco_handle_muc(&f.d, f.alice, sp,
+                                       "conference.example.test", 0, &out) == 0);
+            query = expect_result_query(&out, f.alice, "si3",
+                                        "conference.example.test",
+                                        MDG_DISCO_INFO_NS);
+            if (query) {
+                check_features("service info direct", query,
+                               k_service_features,
+                               sizeof k_service_features /
+                                   sizeof k_service_features[0]);
+            }
+            mdg_out_free(&out);
+            mdg_sp_free(sp);
+        }
+    }
+    mf_destroy(&f);
+}
+
+static void test_disco_room_info_features(void)
+{
+    muc_fixture f;
+    mdg_out out;
+    const sg_node *query;
+    const char *ra = "full@conference.example.test";
+    const char *rb = "plain@conference.example.test";
+
+    if (mf_init(&f) != 0) {
+        mf_destroy(&f);
+        return;
+    }
+    /* Room A: all flags on/anyone, name, desc, subject. */
+    mf_join(&f, f.alice, ra, "n1", &out);
+    mf_owner_set(&f, f.alice, ra, "ca",
+                 MUC_FORM_TYPE_FIELD
+                 "<field var='muc#roomconfig_persistentroom'>"
+                 "<value>1</value></field>"
+                 "<field var='muc#roomconfig_membersonly'>"
+                 "<value>1</value></field>"
+                 "<field var='muc#roomconfig_moderatedroom'>"
+                 "<value>1</value></field>"
+                 "<field var='muc#roomconfig_whois'>"
+                 "<value>anyone</value></field>"
+                 "<field var='muc#roomconfig_roomname'>"
+                 "<value>Named Place</value></field>"
+                 "<field var='muc#roomconfig_roomdesc'>"
+                 "<value>Desc A</value></field>",
+                 &out);
+    mf_set_subject(&f, f.alice, ra, "Subj A", &out);
+
+    /* Room B: defaults, two occupants. */
+    mf_join(&f, f.bob, rb, "n2", &out);
+    mf_owner_set(&f, f.bob, rb, "cb", NULL, &out);
+    mf_join(&f, f.alice, rb, "n1", &out);
+    CHECK(mdg_muc_occupant_count(&f.muc, rb) == 2);
+
+    CHECK(send_disco_iq(&f, f.alice, "ri1", ra, MDG_DISCO_INFO_NS, &out) == 0);
+    query = expect_result_query(&out, f.alice, "ri1", ra, MDG_DISCO_INFO_NS);
+    if (query) {
+        CHECK(query->child_count == 13);
+        check_identity("room A info", query, "conference", "text",
+                       "Named Place", 3);
+        check_features("room A features", query, k_room_full_features,
+                       sizeof k_room_full_features /
+                           sizeof k_room_full_features[0]);
+        check_roominfo_form("room A form", query, "Desc A", "Subj A", "1");
+    }
+    mdg_out_free(&out);
+
+    CHECK(send_disco_iq(&f, f.alice, "ri2", rb, MDG_DISCO_INFO_NS, &out) == 0);
+    query = expect_result_query(&out, f.alice, "ri2", rb, MDG_DISCO_INFO_NS);
+    if (query) {
+        CHECK(query->child_count == 13);
+        check_identity("room B info", query, "conference", "text", NULL, 2);
+        check_features("room B features", query, k_room_default_features,
+                       sizeof k_room_default_features /
+                           sizeof k_room_default_features[0]);
+        check_roominfo_form("room B form", query, NULL, NULL, "2");
+    }
+    mdg_out_free(&out);
+    mf_destroy(&f);
+}
+
+static void test_disco_room_errors_and_items(void)
+{
+    muc_fixture f;
+    mdg_out out;
+    const sg_node *root;
+    const char *room = "err@conference.example.test";
+    const char *locked = "lock@conference.example.test";
+    const char *unknown = "nope@conference.example.test";
+    char xml[1024];
+
+    if (mf_init(&f) != 0) {
+        mf_destroy(&f);
+        return;
+    }
+    mf_join(&f, f.alice, room, "n1", &out);
+    mf_owner_set(&f, f.alice, room, "c1", NULL, &out);
+    mf_join(&f, f.bob, locked, "n2", &out);
+
+    /* Unknown and locked rooms -> item-not-found with payload echo. */
+    CHECK(send_disco_iq(&f, f.alice, "e1", unknown, MDG_DISCO_INFO_NS,
+                        &out) == 0);
+    root = expect_iq_error(&out, f.alice, unknown, "cancel", "item-not-found",
+                           "e1", 1);
+    if (root) {
+        CHECK(sg_child(root, MDG_DISCO_INFO_NS, "query") != NULL);
+    }
+    mdg_out_free(&out);
+
+    CHECK(send_disco_iq(&f, f.alice, "e2", locked, MDG_DISCO_INFO_NS,
+                        &out) == 0);
+    expect_iq_error(&out, f.alice, locked, "cancel", "item-not-found", "e2",
+                    1);
+    mdg_out_free(&out);
+
+    CHECK(send_disco_iq(&f, f.alice, "e3", locked, MDG_DISCO_ITEMS_NS,
+                        &out) == 0);
+    expect_iq_error(&out, f.alice, locked, "cancel", "item-not-found", "e3",
+                    1);
+    mdg_out_free(&out);
+
+    /* Room disco#items -> service-unavailable. */
+    CHECK(send_disco_iq(&f, f.alice, "e4", room, MDG_DISCO_ITEMS_NS,
+                        &out) == 0);
+    expect_iq_error(&out, f.alice, room, "cancel", "service-unavailable",
+                    "e4", 1);
+    mdg_out_free(&out);
+
+    /* Mixed disco query + owner query at room bare -> bad-request. */
+    snprintf(xml, sizeof xml,
+             "<iq type='get' id='e5' from='%s' to='%s'>"
+             "<query xmlns='" MUC_OWNER_NS "'/>"
+             "<query xmlns='" MDG_DISCO_INFO_NS "'/></iq>",
+             f.alice->full, room);
+    CHECK(send_raw_iq(&f, f.alice, xml, &out) == 0);
+    root = expect_iq_error(&out, f.alice, room, "modify", "bad-request", "e5",
+                           2);
+    if (root) {
+        CHECK(sg_child(root, MUC_OWNER_NS, "query") != NULL);
+        CHECK(sg_child(root, MDG_DISCO_INFO_NS, "query") != NULL);
+    }
+    mdg_out_free(&out);
+
+    /* Mixed disco query + MAM query at MUC service -> bad-request. */
+    snprintf(xml, sizeof xml,
+             "<iq type='get' id='e6' from='%s' "
+             "to='conference.example.test'>"
+             "<query xmlns='%s'/>"
+             "<query xmlns='" MDG_DISCO_ITEMS_NS "'/></iq>",
+             f.alice->full, MAM_NS);
+    CHECK(send_raw_iq(&f, f.alice, xml, &out) == 0);
+    expect_iq_error(&out, f.alice, "conference.example.test", "modify",
+                    "bad-request", "e6", 2);
+    mdg_out_free(&out);
+
+    /* Service non-disco IQ keeps the legacy service-unavailable error. */
+    snprintf(xml, sizeof xml,
+             "<iq type='get' id='e7' from='%s' "
+             "to='conference.example.test'>"
+             "<query xmlns='" MUC_OWNER_NS "'/></iq>",
+             f.alice->full);
+    CHECK(send_raw_iq(&f, f.alice, xml, &out) == 0);
+    expect_iq_error(&out, f.alice, "conference.example.test", "cancel",
+                    "service-unavailable", "e7", 1);
+    mdg_out_free(&out);
+
+    /* Full occupant JID keeps service-unavailable even for a disco query. */
+    snprintf(xml, sizeof xml,
+             "<iq type='get' id='e8' from='%s' to='%s/n1'>"
+             "<query xmlns='" MDG_DISCO_INFO_NS "'/></iq>",
+             f.alice->full, room);
+    CHECK(send_raw_iq(&f, f.alice, xml, &out) == 0);
+    expect_iq_error(&out, f.alice, "err@conference.example.test/n1", "cancel",
+                    "service-unavailable", "e8", 1);
+    mdg_out_free(&out);
+
+    /* Malformed disco queries: set and node. */
+    snprintf(xml, sizeof xml,
+             "<iq type='set' id='e9' from='%s' to='%s'>"
+             "<query xmlns='" MDG_DISCO_INFO_NS "'/></iq>",
+             f.alice->full, room);
+    CHECK(send_raw_iq(&f, f.alice, xml, &out) == 0);
+    expect_iq_error(&out, f.alice, room, "modify", "bad-request", "e9", 1);
+    mdg_out_free(&out);
+
+    snprintf(xml, sizeof xml,
+             "<iq type='get' id='e10' from='%s' to='%s'>"
+             "<query xmlns='" MDG_DISCO_INFO_NS "' node='x'/></iq>",
+             f.alice->full, room);
+    CHECK(send_raw_iq(&f, f.alice, xml, &out) == 0);
+    expect_iq_error(&out, f.alice, room, "cancel", "item-not-found", "e10",
+                    1);
+    mdg_out_free(&out);
+
+    mf_destroy(&f);
+}
+
+static void test_disco_room_list_budget(void)
+{
+    muc_fixture f;
+    mdg_out out;
+    char name[MDG_MUC_TEXT_MAX + 1];
+    char fields[MDG_MUC_TEXT_MAX + 256];
+    unsigned i;
+
+    if (mf_init(&f) != 0) {
+        mf_destroy(&f);
+        return;
+    }
+    memset(name, 'x', MDG_MUC_TEXT_MAX);
+    name[MDG_MUC_TEXT_MAX] = '\0';
+    snprintf(fields, sizeof fields,
+             MUC_FORM_TYPE_FIELD
+             "<field var='muc#roomconfig_roomname'><value>%s</value></field>",
+             name);
+    for (i = 0; i < 35; i++) {
+        char room[128];
+        char id[16];
+
+        snprintf(room, sizeof room, "long%02u@conference.example.test", i);
+        snprintf(id, sizeof id, "c%u", i);
+        mf_join(&f, f.alice, room, "a", &out);
+        mf_owner_set(&f, f.alice, room, id, fields, &out);
+    }
+    CHECK(send_disco_iq(&f, f.alice, "bg1", "conference.example.test",
+                        MDG_DISCO_ITEMS_NS, &out) == 0);
+    expect_iq_error(&out, f.alice, "conference.example.test", "cancel",
+                    "resource-constraint", "bg1", 1);
+    mdg_out_free(&out);
+    mf_destroy(&f);
+}
+
 int main(void)
 {
     test_disco_is_query();
@@ -792,6 +1479,11 @@ int main(void)
     test_disco_muc_enabled_features();
     test_disco_query_validation();
     test_disco_budget();
+    test_disco_muc_service_when_disabled();
+    test_disco_muc_service_info_and_items();
+    test_disco_room_info_features();
+    test_disco_room_errors_and_items();
+    test_disco_room_list_budget();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

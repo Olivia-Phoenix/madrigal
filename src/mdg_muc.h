@@ -26,6 +26,22 @@
 
 typedef struct mdg_muc_room mdg_muc_room;
 
+typedef struct mdg_muc_room_view {
+    const char *bare;
+    const char *roomname; /* NULL when absent/empty */
+    const char *roomdesc; /* NULL when absent/empty */
+    const char *subject;  /* NULL when unset/empty */
+    int persistent;
+    int membersonly;
+    int moderated;
+    int whois_anyone;
+    xmp_room_state state;
+    size_t occupant_count;
+} mdg_muc_room_view;
+
+typedef int (*mdg_muc_room_visit_fn)(void *ctx,
+                                     const mdg_muc_room_view *view);
+
 typedef struct mdg_muc {
     xmp_persistence *store;
     mdg_mam *mam;
@@ -58,6 +74,14 @@ int mdg_muc_sweep(mdg_muc *m, int64_t now_ms, mdg_out *out);
 size_t mdg_muc_room_count(const mdg_muc *m);
 int mdg_muc_room_exists(const mdg_muc *m, const char *room_bare);
 size_t mdg_muc_occupant_count(const mdg_muc *m, const char *room_bare);
+
+/* 1 and fills view when bare is an existing active room; 0 otherwise. */
+int mdg_muc_room_view_get(const mdg_muc *m, const char *bare,
+                          mdg_muc_room_view *out);
+/* Visits active rooms; returns 0 when complete, nonzero callback result on
+ * early stop, -1 on invalid args. */
+int mdg_muc_visit_active_rooms(const mdg_muc *m,
+                               mdg_muc_room_visit_fn visit, void *ctx);
 
 int mdg_muc_handle_presence(mdg_muc *m, const mdg_session *sender,
                             const sp_node *root, mdg_out *out);

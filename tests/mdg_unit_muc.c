@@ -4412,8 +4412,198 @@ static void test_moderation_jid_visibility(void)
     fixture_destroy(&f);
 }
 
+typedef struct {
+    size_t count;
+    char seen[8][MDG_JID_MAX];
+    int stop_after;
+    int stop_code;
+} view_visit_ctx;
+
+static int view_visit_cb(void *ud, const mdg_muc_room_view *view)
+{
+    view_visit_ctx *ctx = ud;
+
+    if (ctx->count < 8 && view && view->bare) {
+        snprintf(ctx->seen[ctx->count], sizeof ctx->seen[0], "%s",
+                 view->bare);
+    }
+    ctx->count++;
+    if (ctx->stop_after > 0 && (int)ctx->count >= ctx->stop_after) {
+        return ctx->stop_code;
+    }
+    return 0;
+}
+
+static int seen_has(const view_visit_ctx *ctx, const char *bare)
+{
+    size_t i;
+
+    for (i = 0; i < ctx->count && i < 8; i++) {
+        if (strcmp(ctx->seen[i], bare) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_room_view_and_visit(void)
+{
+    fixture f;
+    mdg_out out;
+    mdg_muc_room_view v;
+    view_visit_ctx vc;
+    char xml[4096];
+    const char *r1 = "view1@conference.example.test";
+    const char *r2 = "view2@conference.example.test";
+    const char *r3 = "view3@conference.example.test";
+    const char *r4 = "view4@conference.example.test";
+    const char *r5 = "view5@conference.example.test";
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    memset(&v, 0, sizeof v);
+    CHECK(mdg_muc_room_view_get(NULL, r1, &v) == 0);
+    CHECK(mdg_muc_room_view_get(&f.muc, NULL, &v) == 0);
+    CHECK(mdg_muc_room_view_get(&f.muc, r1, NULL) == 0);
+    CHECK(mdg_muc_room_view_get(&f.muc, r1, &v) == 0);
+
+    /* Locked room is not visible through the view API. */
+    join_ok(&f, &f.alice_r1, r1, "n1", &out);
+    CHECK(out.count >= 1);
+    drop_out(&out);
+    CHECK(mdg_muc_room_view_get(&f.muc, r1, &v) == 0);
+    CHECK(mdg_muc_room_view_get(&f.muc, "nope@conference.example.test",
+                                &v) == 0);
+
+    /* Activate r1 with full config and a subject. */
+    submit_owner_iq(xml, sizeof xml, "vcfg", r1,
+                    MUC_FORM_TYPE
+                    "<field var='muc#roomconfig_persistentroom'>"
+                    "<value>1</value></field>"
+                    "<field var='muc#roomconfig_membersonly'>"
+                    "<value>1</value></field>"
+                    "<field var='muc#roomconfig_moderatedroom'>"
+                    "<value>1</value></field>"
+                    "<field var='muc#roomconfig_whois'>"
+                    "<value>anyone</value></field>"
+                    "<field var='muc#roomconfig_roomname'>"
+                    "<value>View Room</value></field>"
+                    "<field var='muc#roomconfig_roomdesc'>"
+                    "<value>A room</value></field>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    drop_out(&out);
+    CHECK(handle_message(&f, &f.alice_r1,
+                         "<message to='view1@conference.example.test' "
+                         "type='groupchat'><subject>Topic</subject>"
+                         "</message>",
+                         &out) == 0);
+    drop_out(&out);
+
+    memset(&v, 0, sizeof v);
+    CHECK(mdg_muc_room_view_get(&f.muc, r1, &v) == 1);
+    CHECK_STR(v.bare, r1);
+    CHECK_STR(v.roomname, "View Room");
+    CHECK_STR(v.roomdesc, "A room");
+    CHECK_STR(v.subject, "Topic");
+    CHECK(v.persistent == 1);
+    CHECK(v.membersonly == 1);
+    CHECK(v.moderated == 1);
+    CHECK(v.whois_anyone == 1);
+    CHECK(v.state == XMP_ROOM_ACTIVE);
+    CHECK(v.occupant_count == 1);
+
+    /* r2 stays locked. */
+    join_ok(&f, &f.bob_r1, r2, "n2", &out);
+    drop_out(&out);
+    CHECK(mdg_muc_room_view_get(&f.muc, r2, &v) == 0);
+
+    /* r4 active with defaults: absent pointers. */
+    join_ok(&f, &f.bob_r1, r4, "n4", &out);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='set' id='inst4' "
+                    "to='view4@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                    "<x xmlns='jabber:x:data' type='submit'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    drop_out(&out);
+    memset(&v, 0, sizeof v);
+    CHECK(mdg_muc_room_view_get(&f.muc, r4, &v) == 1);
+    CHECK(v.bare != NULL && strcmp(v.bare, r4) == 0);
+    CHECK(v.roomname == NULL);
+    CHECK(v.roomdesc == NULL);
+    CHECK(v.subject == NULL);
+    CHECK(v.persistent == 0);
+    CHECK(v.membersonly == 0);
+    CHECK(v.moderated == 0);
+    CHECK(v.whois_anyone == 0);
+    CHECK(v.occupant_count == 1);
+
+    /* r3 persistent with zero occupants stays active. */
+    join_ok(&f, &f.carol_r1, r3, "n3", &out);
+    drop_out(&out);
+    submit_owner_iq(xml, sizeof xml, "vcfg3", r3,
+                    MUC_FORM_TYPE
+                    "<field var='muc#roomconfig_persistentroom'>"
+                    "<value>1</value></field>");
+    CHECK(handle_iq(&f, &f.carol_r1, xml, &out) == 0);
+    drop_out(&out);
+    CHECK(handle_presence(&f, &f.carol_r1,
+                          "<presence type='unavailable' "
+                          "to='view3@conference.example.test/n3'/>",
+                          &out) == 0);
+    drop_out(&out);
+    memset(&v, 0, sizeof v);
+    CHECK(mdg_muc_room_view_get(&f.muc, r3, &v) == 1);
+    CHECK(v.bare != NULL && strcmp(v.bare, r3) == 0);
+    CHECK(v.state == XMP_ROOM_ACTIVE);
+    CHECK(v.occupant_count == 0);
+    CHECK(v.persistent == 1);
+
+    /* r5 active non-persistent with no occupants is destroyed/absent. */
+    join_ok(&f, &f.carol_r1, r5, "n5", &out);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.carol_r1,
+                    "<iq type='set' id='inst5' "
+                    "to='view5@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                    "<x xmlns='jabber:x:data' type='submit'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    drop_out(&out);
+    CHECK(handle_presence(&f, &f.carol_r1,
+                          "<presence type='unavailable' "
+                          "to='view5@conference.example.test/n5'/>",
+                          &out) == 0);
+    drop_out(&out);
+    CHECK(mdg_muc_room_view_get(&f.muc, r5, &v) == 0);
+
+    /* Visit lists active rooms r1, r3, r4 and omits locked r2. */
+    memset(&vc, 0, sizeof vc);
+    CHECK(mdg_muc_visit_active_rooms(&f.muc, view_visit_cb, &vc) == 0);
+    CHECK(vc.count == 3);
+    CHECK(seen_has(&vc, r1));
+    CHECK(seen_has(&vc, r3));
+    CHECK(seen_has(&vc, r4));
+    CHECK(!seen_has(&vc, r2));
+
+    /* Early stop propagates the callback code. */
+    memset(&vc, 0, sizeof vc);
+    vc.stop_after = 1;
+    vc.stop_code = 42;
+    CHECK(mdg_muc_visit_active_rooms(&f.muc, view_visit_cb, &vc) == 42);
+    CHECK(vc.count == 1);
+
+    CHECK(mdg_muc_visit_active_rooms(NULL, view_visit_cb, &vc) == -1);
+    CHECK(mdg_muc_visit_active_rooms(&f.muc, NULL, &vc) == -1);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
+    test_room_view_and_visit();
     test_target_classification();
     test_restore_and_sweep();
     test_create_and_locked_refusal();

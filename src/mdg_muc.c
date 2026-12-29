@@ -6,6 +6,7 @@
 
 #include "mdg_muc.h"
 
+#include "mdg_disco.h"
 #include "mdg_jid.h"
 #include "mdg_log.h"
 #include "xmpp_platform.h"
@@ -3055,7 +3056,8 @@ int mdg_muc_handle_iq(mdg_muc *m, const mdg_session *sender,
         }
         return 0;
     }
-    if (!to.has_localpart || to.has_resource) {
+    if (to.has_resource ||
+        (!to.has_localpart && !mdg_disco_is_query(root))) {
         if (iq_reject(out, sender, root, err_from, "cancel",
                       "service-unavailable", "not a room bare JID") != 0) {
             mdg_out_free(out);
@@ -3079,6 +3081,14 @@ int mdg_muc_handle_iq(mdg_muc *m, const mdg_session *sender,
     }
     if (fits < 0) {
         return -1;
+    }
+    if (mdg_disco_is_query(root)) {
+        mdg_disco d;
+
+        mdg_disco_init(&d, m->local_domain, m, NULL);
+        return mdg_disco_handle_muc(&d, sender, root,
+                                    to.has_localpart ? to.bare : m->muc_domain,
+                                    to.has_localpart ? 1 : 0, out);
     }
     if (root->child_count != 1 || !root->children) {
         if (iq_reject(out, sender, root, to.bare, "modify", "bad-request",
@@ -5151,4 +5161,69 @@ size_t mdg_muc_occupant_count(const mdg_muc *m, const char *room_bare)
         return 0;
     }
     return m->rooms[idx]->occ_count;
+}
+
+static void fill_room_view(const mdg_muc_room *r, mdg_muc_room_view *view)
+{
+    memset(view, 0, sizeof *view);
+    view->bare = r->bare;
+    view->roomname = (r->cfg.has_roomname && r->cfg.roomname[0] != '\0')
+                         ? r->cfg.roomname
+                         : NULL;
+    view->roomdesc = (r->cfg.has_roomdesc && r->cfg.roomdesc[0] != '\0')
+                         ? r->cfg.roomdesc
+                         : NULL;
+    view->subject = (r->subject && r->subject[0] != '\0') ? r->subject : NULL;
+    view->persistent = r->cfg.persistent;
+    view->membersonly = r->cfg.membersonly;
+    view->moderated = r->cfg.moderated;
+    view->whois_anyone = r->cfg.whois_anyone;
+    view->state = r->state;
+    view->occupant_count = r->occ_count;
+}
+
+int mdg_muc_room_view_get(const mdg_muc *m, const char *bare,
+                          mdg_muc_room_view *out)
+{
+    size_t idx;
+    mdg_muc_room *r;
+
+    if (!m || !bare || !out) {
+        return 0;
+    }
+    idx = room_find_index(m, bare);
+    if (idx == SIZE_MAX) {
+        return 0;
+    }
+    r = m->rooms[idx];
+    if (!r || r->state != XMP_ROOM_ACTIVE) {
+        return 0;
+    }
+    fill_room_view(r, out);
+    return 1;
+}
+
+int mdg_muc_visit_active_rooms(const mdg_muc *m,
+                               mdg_muc_room_visit_fn visit, void *ctx)
+{
+    size_t i;
+
+    if (!m || !visit) {
+        return -1;
+    }
+    for (i = 0; i < m->room_count; i++) {
+        mdg_muc_room *r = m->rooms[i];
+        mdg_muc_room_view view;
+        int rc;
+
+        if (!r || r->state != XMP_ROOM_ACTIVE) {
+            continue;
+        }
+        fill_room_view(r, &view);
+        rc = visit(ctx, &view);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    return 0;
 }
