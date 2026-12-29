@@ -1513,6 +1513,593 @@ static void test_mam_offline_rows_and_restart(void)
     mdg_test_remove_dir(g_dir);
 }
 
+/* ---- MAM preferences integration helpers -------------------------------- */
+
+static void check_prefs_list(const char *label, const sp_node *prefs,
+                             const char *name, const char *const *want,
+                             size_t want_count)
+{
+    const sp_node *list = sp_find_child(prefs, MAM_NS, name);
+    size_t i;
+    size_t count = 0;
+
+    check_name(label, list, MAM_NS, name);
+    if (!list) {
+        return;
+    }
+    for (i = 0; i < list->child_count; i++) {
+        const sp_node *j = &list->children[i];
+
+        check_name(label, j, MAM_NS, "jid");
+        if (count >= want_count) {
+            fprintf(stderr, "FAIL [%s]: extra jid '%s' in %s\n", label,
+                    j->text ? j->text : "", name);
+            g_failures++;
+        } else if (!j->text || strcmp(j->text, want[count]) != 0) {
+            fprintf(stderr, "FAIL [%s]: %s jid '%s', want '%s'\n", label,
+                    name, j->text ? j->text : "(null)", want[count]);
+            g_failures++;
+        }
+        count++;
+    }
+    if (count != want_count) {
+        fprintf(stderr, "FAIL [%s]: %s has %zu jids, want %zu\n", label,
+                name, count, want_count);
+        g_failures++;
+    }
+}
+
+static void check_prefs_result(const char *label, const sp_node *iq,
+                               const char *id, const char *from,
+                               const char *to, const char *default_pref,
+                               const char *const *always, size_t n_always,
+                               const char *const *never, size_t n_never)
+{
+    const sp_node *prefs;
+
+    check_name(label, iq, "jabber:client", "iq");
+    check_attr(label, iq, "type", "result");
+    check_attr(label, iq, "id", id);
+    check_attr(label, iq, "from", from);
+    check_attr(label, iq, "to", to);
+    prefs = sp_find_child(iq, MAM_NS, "prefs");
+    check_name(label, prefs, MAM_NS, "prefs");
+    if (!prefs) {
+        return;
+    }
+    check_attr(label, prefs, "default", default_pref);
+    check_prefs_list(label, prefs, "always", always, n_always);
+    check_prefs_list(label, prefs, "never", never, n_never);
+}
+
+static void check_offline_hidden_message(const char *label, const sp_node *s,
+                                         const char *id, const char *body)
+{
+    const sp_node *delay;
+    const sp_node *sid;
+
+    check_delivered_message(label, s, id, body);
+    check_attr(label, s, "from", "alice@example.test/r1");
+    check_attr(label, s, "to", "bob@example.test");
+    sid = sp_find_child(s, SID_NS, "stanza-id");
+    if (sid) {
+        fprintf(stderr,
+                "FAIL [%s]: hidden offline message has a stanza-id\n", label);
+        g_failures++;
+    }
+    delay = sp_find_child(s, DELAY_NS, "delay");
+    check_name(label, delay, DELAY_NS, "delay");
+}
+
+static void test_mam_prefs_iq_and_persistence(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    static const char *const always_sorted[] = {
+        "bob@example.test",
+        "carol@example.test/r2",
+    };
+    static const char *const never_one[] = { "dave@example.test" };
+
+    memset(&child, 0, sizeof child);
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    setup_accounts();
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            sp_node *msgs[32];
+            size_t nmsg = 0;
+            sp_node *iq;
+
+            a = new_client(loop);
+            if (a &&
+                client_connect(a, "127.0.0.1", v4, "alice", "alicepw", "r1",
+                               "alice r1") == 0 &&
+                expect_ready(a, "alice r1", 5000) == 0) {
+                /* Absent prefs: default always with empty lists. */
+                send_xml(a, "alice prefs get default",
+                         "<iq type='get' id='pg1'>"
+                         "<prefs xmlns='urn:xmpp:mam:2'/></iq>");
+                iq = collect_iq(a, "alice prefs get default", "pg1", msgs,
+                                &nmsg, 32);
+                if (iq) {
+                    check_prefs_result("alice prefs get default", iq, "pg1",
+                                       "alice@example.test",
+                                       "alice@example.test/r1", "always", NULL,
+                                       0, NULL, 0);
+                    mdg_tc_stanza_free(iq);
+                }
+                free_msgs(msgs, nmsg);
+
+                /* Set stores canonical sorted lists and echoes stored form. */
+                send_xml(a, "alice prefs set",
+                         "<iq type='set' id='ps1'>"
+                         "<prefs xmlns='urn:xmpp:mam:2' default='roster'>"
+                         "<always><jid>carol@example.test/r2</jid>"
+                         "<jid>bob@example.test</jid></always>"
+                         "<never><jid>dave@example.test</jid></never>"
+                         "</prefs></iq>");
+                iq = collect_iq(a, "alice prefs set", "ps1", msgs, &nmsg,
+                                32);
+                if (iq) {
+                    check_prefs_result("alice prefs set", iq, "ps1",
+                                       "alice@example.test",
+                                       "alice@example.test/r1", "roster",
+                                       always_sorted, 2, never_one, 1);
+                    mdg_tc_stanza_free(iq);
+                }
+                free_msgs(msgs, nmsg);
+                CHECK(mdg_tc_is_ready(a));
+            }
+            mdg_tc_destroy(a);
+            a = NULL;
+            xp_io_destroy(loop);
+            loop = NULL;
+        }
+        stop_server(&child, "mam prefs iq first server");
+        memset(&child, 0, sizeof child);
+
+        /* Restart with the same databases: stored prefs survive. */
+        if (start_server(&child, &v4, &v6) == 0) {
+            loop = xp_io_create();
+            CHECK(loop != NULL);
+            if (loop) {
+                sp_node *msgs[32];
+                size_t nmsg = 0;
+                sp_node *iq;
+
+                a = new_client(loop);
+                if (a &&
+                    client_connect(a, "127.0.0.1", v4, "alice", "alicepw",
+                                   "r1", "alice r1 restart") == 0 &&
+                    expect_ready(a, "alice r1 restart", 5000) == 0) {
+                    send_xml(a, "alice prefs get restart",
+                             "<iq type='get' id='pg2'>"
+                             "<prefs xmlns='urn:xmpp:mam:2'/></iq>");
+                    iq = collect_iq(a, "alice prefs get restart", "pg2", msgs,
+                                    &nmsg, 32);
+                    if (iq) {
+                        check_prefs_result("alice prefs get restart", iq,
+                                           "pg2", "alice@example.test",
+                                           "alice@example.test/r1", "roster",
+                                           always_sorted, 2, never_one, 1);
+                        mdg_tc_stanza_free(iq);
+                    }
+                    free_msgs(msgs, nmsg);
+                    CHECK(mdg_tc_is_ready(a));
+                }
+                mdg_tc_destroy(a);
+                a = NULL;
+                xp_io_destroy(loop);
+                loop = NULL;
+            }
+            stop_server(&child, "mam prefs iq second server");
+        }
+    }
+    mdg_tc_destroy(a);
+    if (loop) {
+        xp_io_destroy(loop);
+    }
+    dump_log_if_failed("mam prefs iq", before);
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_mam_prefs_validation_error(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    static const char *const never_bob[] = { "bob@example.test" };
+
+    memset(&child, 0, sizeof child);
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    setup_accounts();
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            sp_node *msgs[32];
+            size_t nmsg = 0;
+            sp_node *iq;
+
+            a = new_client(loop);
+            if (a &&
+                client_connect(a, "127.0.0.1", v4, "alice", "alicepw", "r1",
+                               "alice r1") == 0 &&
+                expect_ready(a, "alice r1", 5000) == 0) {
+                /* Baseline valid prefs. */
+                send_xml(a, "alice prefs baseline",
+                         "<iq type='set' id='v1'>"
+                         "<prefs xmlns='urn:xmpp:mam:2' default='never'>"
+                         "<never><jid>bob@example.test</jid></never>"
+                         "</prefs></iq>");
+                iq = collect_iq(a, "alice prefs baseline", "v1", msgs, &nmsg,
+                                32);
+                if (iq) {
+                    check_prefs_result("alice prefs baseline", iq, "v1",
+                                       "alice@example.test",
+                                       "alice@example.test/r1", "never", NULL,
+                                       0, never_bob, 1);
+                    mdg_tc_stanza_free(iq);
+                }
+                free_msgs(msgs, nmsg);
+
+                /* Missing default attribute -> bad-request, payload echoed. */
+                send_xml(a, "alice prefs malformed missing default",
+                         "<iq type='set' id='bad1'>"
+                         "<prefs xmlns='urn:xmpp:mam:2'>"
+                         "<always><jid>bob@example.test</jid></always>"
+                         "</prefs></iq>");
+                iq = collect_iq(a, "alice prefs malformed missing default",
+                                "bad1", msgs, &nmsg, 32);
+                if (iq) {
+                    check_iq_error("alice prefs malformed missing default",
+                                   iq, "bad1", "modify", "bad-request",
+                                   "alice@example.test",
+                                   "alice@example.test/r1");
+                    CHECK(sp_find_child(iq, MAM_NS, "prefs") != NULL);
+                    mdg_tc_stanza_free(iq);
+                }
+                free_msgs(msgs, nmsg);
+
+                /* Same JID in both lists -> bad-request, old prefs intact. */
+                send_xml(a, "alice prefs malformed overlap",
+                         "<iq type='set' id='bad2'>"
+                         "<prefs xmlns='urn:xmpp:mam:2' default='always'>"
+                         "<always><jid>bob@example.test</jid></always>"
+                         "<never><jid>bob@example.test</jid></never>"
+                         "</prefs></iq>");
+                iq = collect_iq(a, "alice prefs malformed overlap", "bad2",
+                                msgs, &nmsg, 32);
+                if (iq) {
+                    check_iq_error("alice prefs malformed overlap", iq,
+                                   "bad2", "modify", "bad-request",
+                                   "alice@example.test",
+                                   "alice@example.test/r1");
+                    CHECK(sp_find_child(iq, MAM_NS, "prefs") != NULL);
+                    mdg_tc_stanza_free(iq);
+                }
+                free_msgs(msgs, nmsg);
+
+                /* Stored preferences are unchanged by the rejected sets. */
+                send_xml(a, "alice prefs get after bad",
+                         "<iq type='get' id='pg3'>"
+                         "<prefs xmlns='urn:xmpp:mam:2'/></iq>");
+                iq = collect_iq(a, "alice prefs get after bad", "pg3", msgs,
+                                &nmsg, 32);
+                if (iq) {
+                    check_prefs_result("alice prefs get after bad", iq, "pg3",
+                                       "alice@example.test",
+                                       "alice@example.test/r1", "never", NULL,
+                                       0, never_bob, 1);
+                    mdg_tc_stanza_free(iq);
+                }
+                free_msgs(msgs, nmsg);
+                CHECK(mdg_tc_is_ready(a));
+            }
+            mdg_tc_destroy(a);
+            a = NULL;
+            xp_io_destroy(loop);
+            loop = NULL;
+        }
+        stop_server(&child, "mam prefs validation server");
+    }
+    mdg_tc_destroy(a);
+    if (loop) {
+        xp_io_destroy(loop);
+    }
+    dump_log_if_failed("mam prefs validation", before);
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_mam_prefs_archive_decision_and_offline(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    static const char *const always_alice[] = { "alice@example.test" };
+
+    memset(&child, 0, sizeof child);
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    setup_accounts();
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            sp_node *msgs[32];
+            size_t nmsg = 0;
+            sp_node *iq;
+            mam_response r;
+            sp_node *s;
+
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a &&
+                client_connect(a, "127.0.0.1", v4, "alice", "alicepw", "r1",
+                               "alice r1") == 0 &&
+                expect_ready(a, "alice r1", 5000) == 0) {
+                send_presence(a, "alice initial", NULL);
+                expect_own_presence_echo(a, "alice own echo",
+                                         "alice@example.test/r1");
+            }
+            if (b &&
+                client_connect(b, "127.0.0.1", v4, "bob", "bobpw", "r1",
+                               "bob r1") == 0 &&
+                expect_ready(b, "bob r1", 5000) == 0) {
+                /* Bob opts out of archiving, then disconnects. */
+                send_xml(b, "bob prefs never",
+                         "<iq type='set' id='bp0'>"
+                         "<prefs xmlns='urn:xmpp:mam:2' default='never'/>"
+                         "</iq>");
+                iq = collect_iq(b, "bob prefs never", "bp0", msgs, &nmsg, 32);
+                if (iq) {
+                    check_prefs_result("bob prefs never", iq, "bp0",
+                                       "bob@example.test",
+                                       "bob@example.test/r1", "never", NULL, 0,
+                                       NULL, 0);
+                    mdg_tc_stanza_free(iq);
+                }
+                free_msgs(msgs, nmsg);
+            }
+            mdg_tc_destroy(b);
+            b = NULL;
+
+            /* Offline message to a denied recipient: hidden row queued. */
+            if (a && mdg_tc_is_ready(a)) {
+                send_message(a, "alice sends offline hidden", "off1",
+                             "bob@example.test", "offline hidden");
+                expect_silence(a, "alice no error offline", 200);
+            }
+
+            /* Bob logs back in; hidden row is queued but invisible to MAM. */
+            b = new_client(loop);
+            if (a && mdg_tc_is_ready(a) && b &&
+                client_connect(b, "127.0.0.1", v4, "bob", "bobpw", "r1",
+                               "bob r1 back") == 0 &&
+                expect_ready(b, "bob r1 back", 5000) == 0) {
+                send_iq(b, "bob query before delivery", "bq0", NULL,
+                        "<query xmlns='urn:xmpp:mam:2'/>");
+                mam_collect(b, "bob query before delivery", "bq0", &r);
+                check_fin_iq("bob query before delivery fin", r.fin_iq, "bq0",
+                             "bob@example.test", "bob@example.test/r1", NULL,
+                             1);
+                CHECK(r.count == 0);
+                mam_response_free(&r);
+
+                send_xml(b, "bob metadata before delivery",
+                         "<iq type='get' id='md0'>"
+                         "<metadata xmlns='urn:xmpp:mam:2'/></iq>");
+                iq = collect_iq(b, "bob metadata before delivery", "md0",
+                                msgs, &nmsg, 32);
+                if (iq) {
+                    const sp_node *mdc =
+                        sp_find_child(iq, MAM_NS, "metadata");
+
+                    check_attr("bob metadata before delivery", iq, "type",
+                               "result");
+                    check_name("bob metadata before delivery", mdc, MAM_NS,
+                               "metadata");
+                    CHECK(mdc &&
+                          sp_find_child(mdc, MAM_NS, "start") == NULL &&
+                          sp_find_child(mdc, MAM_NS, "end") == NULL);
+                    mdg_tc_stanza_free(iq);
+                }
+                free_msgs(msgs, nmsg);
+
+                /* Available presence delivers it once with delay, no sid. */
+                send_presence(b, "bob available", NULL);
+                {
+                    int tried;
+                    int saw_presence = 0;
+                    int saw_message = 0;
+
+                    for (tried = 0; tried < 4 &&
+                                    !(saw_presence && saw_message);
+                         tried++) {
+                        s = collect_stanza(b, "bob after available", 3000);
+                        if (!s) {
+                            break;
+                        }
+                        if (s->local && strcmp(s->local, "presence") == 0) {
+                            check_attr("bob after available presence", s,
+                                       "type", NULL);
+                            saw_presence = 1;
+                        } else if (s->local &&
+                                   strcmp(s->local, "message") == 0) {
+                            check_offline_hidden_message(
+                                "bob receives hidden offline", s, "off1",
+                                "offline hidden");
+                            saw_message = 1;
+                        } else {
+                            fprintf(stderr,
+                                    "FAIL [bob after available]: unexpected "
+                                    "stanza\n");
+                            g_failures++;
+                        }
+                        mdg_tc_stanza_free(s);
+                    }
+                    CHECK(saw_presence);
+                    CHECK(saw_message);
+                }
+
+                /* The hidden row never appears in MAM or bounds. */
+                send_iq(b, "bob query after delivery", "bq1", NULL,
+                        "<query xmlns='urn:xmpp:mam:2'/>");
+                mam_collect(b, "bob query after delivery", "bq1", &r);
+                check_fin_iq("bob query after delivery fin", r.fin_iq, "bq1",
+                             "bob@example.test", "bob@example.test/r1", NULL,
+                             1);
+                CHECK(r.count == 0);
+                mam_response_free(&r);
+
+                send_xml(b, "bob metadata after delivery",
+                         "<iq type='get' id='md1'>"
+                         "<metadata xmlns='urn:xmpp:mam:2'/></iq>");
+                iq = collect_iq(b, "bob metadata after delivery", "md1", msgs,
+                                &nmsg, 32);
+                if (iq) {
+                    const sp_node *mdc =
+                        sp_find_child(iq, MAM_NS, "metadata");
+
+                    check_attr("bob metadata after delivery", iq, "type",
+                               "result");
+                    check_name("bob metadata after delivery", mdc, MAM_NS,
+                               "metadata");
+                    CHECK(mdc &&
+                          sp_find_child(mdc, MAM_NS, "start") == NULL &&
+                          sp_find_child(mdc, MAM_NS, "end") == NULL);
+                    mdg_tc_stanza_free(iq);
+                }
+                free_msgs(msgs, nmsg);
+            }
+
+            /* Reconnect again: the hidden row was deleted, no redelivery. */
+            mdg_tc_destroy(b);
+            b = new_client(loop);
+            if (a && mdg_tc_is_ready(a) && b &&
+                client_connect(b, "127.0.0.1", v4, "bob", "bobpw", "r1",
+                               "bob r1 again") == 0 &&
+                expect_ready(b, "bob r1 again", 5000) == 0) {
+                send_presence(b, "bob available again", NULL);
+                expect_own_presence_echo(b, "bob own echo again",
+                                         "bob@example.test/r1");
+                expect_silence(b, "bob no redelivery", 400);
+
+                /* Online, recipient denied: plain wire message, no row. */
+                send_message(a, "alice sends online hidden", "on1",
+                             "bob@example.test", "online hidden");
+                s = collect_stanza(b, "bob receives online hidden", 3000);
+                if (s) {
+                    check_delivered_message("bob receives online hidden", s,
+                                            "on1", "online hidden");
+                    check_attr("bob receives online hidden", s, "from",
+                               "alice@example.test/r1");
+                    check_attr("bob receives online hidden", s, "to",
+                               "bob@example.test");
+                    if (sp_find_child(s, SID_NS, "stanza-id") != NULL) {
+                        fprintf(stderr,
+                                "FAIL [bob receives online hidden]: "
+                                "unexpected stanza-id\n");
+                        g_failures++;
+                    }
+                    if (sp_find_child(s, DELAY_NS, "delay") != NULL) {
+                        fprintf(stderr,
+                                "FAIL [bob receives online hidden]: "
+                                "unexpected delay\n");
+                        g_failures++;
+                    }
+                    mdg_tc_stanza_free(s);
+                }
+
+                send_iq(b, "bob query online hidden", "bq2", NULL,
+                        "<query xmlns='urn:xmpp:mam:2'/>");
+                mam_collect(b, "bob query online hidden", "bq2", &r);
+                check_fin_iq("bob query online hidden fin", r.fin_iq, "bq2",
+                             "bob@example.test", "bob@example.test/r1", NULL,
+                             1);
+                CHECK(r.count == 0);
+                mam_response_free(&r);
+
+                /* Bob allows alice: message archived with stanza-id. */
+                send_xml(b, "bob prefs allow alice",
+                         "<iq type='set' id='bp1'>"
+                         "<prefs xmlns='urn:xmpp:mam:2' default='never'>"
+                         "<always><jid>alice@example.test</jid></always>"
+                         "</prefs></iq>");
+                iq = collect_iq(b, "bob prefs allow alice", "bp1", msgs,
+                                &nmsg, 32);
+                if (iq) {
+                    check_prefs_result("bob prefs allow alice", iq, "bp1",
+                                       "bob@example.test",
+                                       "bob@example.test/r1", "never",
+                                       always_alice, 1, NULL, 0);
+                    mdg_tc_stanza_free(iq);
+                }
+                free_msgs(msgs, nmsg);
+
+                send_message(a, "alice sends online archived", "on2",
+                             "bob@example.test", "online archived");
+                s = collect_stanza(b, "bob receives online archived", 3000);
+                if (s) {
+                    const sp_node *sid;
+
+                    check_delivered_message("bob receives online archived", s,
+                                            "on2", "online archived");
+                    sid = sp_find_child(s, SID_NS, "stanza-id");
+                    check_name("bob online archived sid", sid, SID_NS,
+                               "stanza-id");
+                    check_attr("bob online archived sid", sid, "by",
+                               "bob@example.test");
+                    mdg_tc_stanza_free(s);
+                }
+
+                send_iq(b, "bob query online archived", "bq3", NULL,
+                        "<query xmlns='urn:xmpp:mam:2'/>");
+                mam_collect(b, "bob query online archived", "bq3", &r);
+                check_fin_iq("bob query online archived fin", r.fin_iq, "bq3",
+                             "bob@example.test", "bob@example.test/r1", NULL,
+                             1);
+                CHECK(r.count == 1);
+                if (r.count == 1) {
+                    check_mam_result("bob query online archived result",
+                                     r.results[0], "bob@example.test",
+                                     "bob@example.test/r1", NULL,
+                                     "online archived");
+                }
+                mam_response_free(&r);
+                CHECK(mdg_tc_is_ready(a));
+                CHECK(mdg_tc_is_ready(b));
+            }
+        }
+    }
+    mdg_tc_destroy(b);
+    mdg_tc_destroy(a);
+    if (loop) {
+        xp_io_destroy(loop);
+    }
+    stop_server(&child, "mam prefs archive scenario");
+    dump_log_if_failed("mam prefs archive", before);
+    mdg_test_remove_dir(g_dir);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -1522,6 +2109,9 @@ int main(void)
     test_mam_query_and_paging();
     test_mam_filters_and_errors();
     test_mam_offline_rows_and_restart();
+    test_mam_prefs_iq_and_persistence();
+    test_mam_prefs_validation_error();
+    test_mam_prefs_archive_decision_and_offline();
     xp_io_global_cleanup();
 
     if (g_failures != 0) {

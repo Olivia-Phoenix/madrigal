@@ -34,7 +34,8 @@ local 1:1 messaging with a durable offline archive
 - Local 1:1 messaging: RFC 6121 §8.5 routing for `normal`/`chat`/`groupchat`/
   `headline`/`error` messages between active local accounts, two-account
   archive writes with MAM-ready `<stanza-id xmlns='urn:xmpp:sid:0'/>`
-  (XEP-0359), durable pending offline storage for body-bearing `normal`/`chat`,
+  (XEP-0359) gated by per-owner XEP-0441 MAM preferences (hidden offline rows
+  when a recipient opted out), durable pending offline storage for body-bearing `normal`/`chat`,
   and bounded delivery on the recipient's next non-negative available presence
   with XEP-0203 `<delay/>`.
 - Durable roster and message store in `madrigal_db` (`xmpp-persistence` schema
@@ -345,16 +346,33 @@ madrigald --config madrigal.conf
   direct `<body>` child (first body's text becomes the archive `body`, `NULL`
   when empty; all children and languages are preserved). Delivered or
   offline-stored body-bearing `normal`/`chat` messages are archived before
-  emission in one write transaction: a sender row (skipped for a self-message)
-  and a recipient row (one row for self), `kind = chat`, `with_jid` the other
-  party's bare JID, sender row `offline = false`, recipient row `offline = true`
-  iff stored offline, timestamps from `xp_wall_ms()`. Each archive blob is the
-  normalized stanza with client `stanza-id`s (`urn:xmpp:sid:0`) stripped and
-  the owner's `<stanza-id id='<uid>' by='<owner bare>'/>` appended last; the
-  wire copy carries the recipient's stanza-id and is byte-identical to the
-  recipient's stored blob. Store/uid/commit failure rolls back and answers
-  `wait`/`internal-server-error` with nothing emitted. Offline notifications
-  emit nothing at store time. When a bound session becomes available with
+  emission in one write transaction, with each owner's XEP-0441 preferences
+  evaluated inside that transaction (sender row: outgoing target = canonical
+  `to`; recipient row: incoming target = sender full matched bare against
+  sender bare; self-message once as outgoing with one row). A stored entry
+  with a resource matches the full target exactly, a bare entry matches the
+  bare target; matching `never` wins over matching `always` (including
+  out-of-band overlap), else the default applies (`always`, `never`, or
+  `roster`, allowing iff a roster item exists for the bare target). A denied
+  owner writes no visible row and receives no server stanza-id; an online
+  message denied for both owners (or a denied self-message) is delivered
+  plain with no archive write. Written rows keep the existing shape: sender
+  row (skipped for self) and recipient row (one row for self), `kind = chat`,
+  `with_jid` the other party's bare JID, sender row `offline = false`,
+  recipient row `offline = true` iff stored offline, timestamps from
+  `xp_wall_ms()`. Visible blobs strip client `stanza-id`s
+  (`urn:xmpp:sid:0`) and append the owner's `<stanza-id id='<uid>'
+  by='<owner bare>'/>` last; the wire copy carries the recipient's stanza-id
+  and is byte-identical to the recipient's stored blob only when the
+  recipient archived, else it is plain without a server stanza-id. A denied
+  offline recipient (or denied offline self-message) still queues a hidden
+  pending row (`offline = true`, `hidden = true`, own uid, normalized stanza
+  with client stanza-ids stripped and no server stanza-id); hidden rows are
+  absent from MAM page/bounds, delivered once with `<delay/>` and no
+  stanza-id, and deleted by the offline take. Prefs/roster/store/uid/commit
+  failure rolls back and answers `wait`/`internal-server-error` with nothing
+  emitted. Offline notifications emit nothing at store time. When a bound
+  session becomes available with
   priority >= 0, its connection drains pending rows in archive order while
   `xm_out_pending + out_len < 16 KiB`, in batches of at most 16 items / 24 KiB
   of stored stanza bytes, re-checking live availability and non-negative
@@ -363,10 +381,10 @@ madrigald --config madrigal.conf
   batch is cleared in the claim transaction before emission, at-most-once).
   Each delivered copy is the stored blob plus `<delay xmlns='urn:xmpp:delay'
   from='<domain>' stamp='YYYY-MM-DDTHH:MM:SSZ'/>` appended last (UTC whole
-  seconds, stored milliseconds / 1000); the stored stanza-id and `from`/`to`
-  stay intact; corrupt blobs are logged and skipped. Body-less `normal`/`chat`
-  and `headline`/`error`/`groupchat` deliveries are never archived and carry no
-  stanza-id.
+  seconds, stored milliseconds / 1000); the stored stanza-id (absent on hidden
+  rows) and `from`/`to` stay intact; corrupt blobs are logged and skipped.
+  Body-less `normal`/`chat` and `headline`/`error`/`groupchat` deliveries are
+  never archived and carry no stanza-id.
 - **MAM preferences (`urn:xmpp:mam:2` `<prefs/>`, XEP-0441):** a single
   `prefs` IQ child is dispatched to `mdg_mam_handle` (mixed IQ children keep
   `modify`/`bad-request`; room MAM still accepts only `query`/`metadata`).
@@ -392,7 +410,8 @@ madrigald --config madrigal.conf
   answer `wait`/`internal-server-error`; errors use `from` = sender bare,
   `to` = sender full and echo id and payload; successes log at debug, rejects
   at info, store/budget failures at error. Preferences are persisted in
-  `madrigal_db` schema v5.
+  `madrigal_db` schema v5 and applied to future 1:1 sender/recipient archive
+  decisions and offline delivery as described under Messaging.
 - **Presence (`jabber:client`):** presence from a bound active session may be
   available (no `type`), `unavailable`, `subscribe`, `subscribed`,
   `unsubscribe`, `unsubscribed` or `probe`; `type='error'` is dropped silently

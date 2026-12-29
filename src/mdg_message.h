@@ -30,13 +30,21 @@ void mdg_message_init(mdg_message *m, xmp_persistence *store, xa_db *auth_db,
  * Appends stanzas to out (error replies to sender->conn and/or deliveries to
  * target connections); returns 0 on success (including error-stanza and
  * silent-drop outcomes) or -1 on bad arguments or allocation failure (out may
- * hold partial items; caller frees). */
+ * hold partial items; caller frees). Body-bearing normal/chat archiving
+ * honors each owner's XEP-0441 preferences inside the archive write
+ * transaction: sender row uses outgoing target canonical_to, recipient row
+ * uses incoming target sender->full, self rows are evaluated once as
+ * outgoing; a denied owner gets no visible row or server stanza-id, and a
+ * denied offline recipient gets a hidden pending row (no stanza-id) delivered
+ * once by mdg_message_offline_step and then deleted. */
 int mdg_message_handle(mdg_message *m, const mdg_session *sender,
                        const sp_node *root, mdg_out *out);
 
 /* Claims and builds one bounded batch of pending offline messages for
  * session->bare addressed to session->conn, in archive order, each with a
- * <delay/> stamped from the stored ts. *has_more receives 1 when pending rows
+ * <delay/> stamped from the stored ts. Hidden pending rows (denied archive
+ * owners) are delivered the same way without any server stanza-id and are
+ * deleted by the take. *has_more receives 1 when pending rows
  * remain for the archive (0 on error or an empty queue). Returns 0 on success
  * (including an empty queue) or -1 on a store failure before any row was
  * claimed; a claimed batch is committed before its output is built. On a

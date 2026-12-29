@@ -2677,6 +2677,1051 @@ static void test_offline_step_errors_and_args(void)
     fixture_destroy(&f);
 }
 
+static int set_prefs(fixture *f, const char *owner, xmp_mam_default def,
+                     const char *const *always, size_t always_count,
+                     const char *const *never, size_t never_count)
+{
+    xmp_mam_prefs p;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+
+    memset(&p, 0, sizeof p);
+    p.default_pref = def;
+    p.always.items = (char **)always;
+    p.always.count = always_count;
+    p.never.items = (char **)never;
+    p.never.count = never_count;
+    xmp_error_clear(&err);
+    if (xmp_write_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        if (tx) {
+            xmp_rollback(tx);
+        }
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_mam_prefs_set(tx, owner, &p, &err) != XMP_OK) {
+        xmp_rollback(tx);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_commit(tx, &err) != XMP_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+static int add_roster_item(fixture *f, const char *owner, const char *contact)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_roster_item item;
+
+    memset(&item, 0, sizeof item);
+    xmp_error_clear(&err);
+    if (xmp_write_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        if (tx) {
+            xmp_rollback(tx);
+        }
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_roster_set(tx, owner, contact, NULL, NULL, 0, &item, &err) !=
+        XMP_OK) {
+        xmp_rollback(tx);
+        xmp_roster_item_free(&item);
+        return -1;
+    }
+    xmp_roster_item_free(&item);
+    xmp_error_clear(&err);
+    if (xmp_commit(tx, &err) != XMP_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+static int remove_roster_item(fixture *f, const char *owner,
+                              const char *contact)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    bool removed = false;
+
+    xmp_error_clear(&err);
+    if (xmp_write_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        if (tx) {
+            xmp_rollback(tx);
+        }
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_roster_remove(tx, owner, contact, &removed, &err) != XMP_OK) {
+        xmp_rollback(tx);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_commit(tx, &err) != XMP_OK) {
+        return -1;
+    }
+    return removed ? 0 : -1;
+}
+
+static int archive_row_count(mdg_message *m, const char *archive)
+{
+    xmp_archive_page pg;
+    int n = archive_rows(m, archive, &pg);
+
+    if (n >= 0) {
+        xmp_archive_page_free(&pg);
+    }
+    return n;
+}
+
+static int archive_has_bounds(mdg_message *m, const char *archive, int *has)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_archive_bounds bounds;
+    bool b = false;
+
+    memset(&bounds, 0, sizeof bounds);
+    *has = 0;
+    xmp_error_clear(&err);
+    if (xmp_read_begin(m->store, &tx, &err) != XMP_OK || !tx) {
+        return -1;
+    }
+    if (xmp_bounds(tx, archive, &bounds, &b, &err) != XMP_OK) {
+        xmp_rollback(tx);
+        return -1;
+    }
+    xmp_rollback(tx);
+    *has = b ? 1 : 0;
+    return 0;
+}
+
+static int reopen_fixture_store(fixture *f)
+{
+    xmp_error err;
+
+    xmp_close(f->store);
+    f->store = NULL;
+    xmp_error_clear(&err);
+    if (xmp_sqlite_open(f->db_path, &f->store, &err) != XMP_OK ||
+        !f->store) {
+        return -1;
+    }
+    f->messages.store = f->store;
+    f->presence.store = f->store;
+    f->roster.store = f->store;
+    return 0;
+}
+
+static void check_plain_delivered(const mdg_out_item *it, const void *conn,
+                                  const char *from, const char *to,
+                                  const char *type, const char *id,
+                                  const char *body)
+{
+    sp_node *t;
+
+    CHECK(it != NULL);
+    if (!it) {
+        return;
+    }
+    CHECK(it->conn == conn);
+    t = out_tree(it);
+    CHECK(t != NULL);
+    if (!t) {
+        return;
+    }
+    CHECK_STR(t->ns, "jabber:client");
+    CHECK_STR(t->local, "message");
+    CHECK_STR(mdg_sp_attr(t, "from"), from);
+    CHECK_STR(mdg_sp_attr(t, "to"), to);
+    CHECK_STR(mdg_sp_attr(t, "type"), type);
+    if (id) {
+        CHECK_STR(mdg_sp_attr(t, "id"), id);
+    } else {
+        CHECK(mdg_sp_attr(t, "id") == NULL);
+    }
+    if (body) {
+        CHECK_STR(child_text(t, "body"), body);
+    }
+    CHECK(stanza_id_count(t) == 0);
+    mdg_sp_free(t);
+}
+
+static void check_archived_wire(const mdg_out_item *it, const void *conn,
+                                const char *from, const char *to,
+                                const char *type, const char *id,
+                                const char *body, const char *sid_by,
+                                char *uid_out, size_t uid_cap)
+{
+    sp_node *t;
+    const char *uid = NULL;
+    const char *by = NULL;
+
+    if (uid_out && uid_cap > 0) {
+        uid_out[0] = '\0';
+    }
+    CHECK(it != NULL);
+    if (!it) {
+        return;
+    }
+    CHECK(it->conn == conn);
+    t = out_tree(it);
+    CHECK(t != NULL);
+    if (!t) {
+        return;
+    }
+    CHECK_STR(t->ns, "jabber:client");
+    CHECK_STR(t->local, "message");
+    CHECK_STR(mdg_sp_attr(t, "from"), from);
+    CHECK_STR(mdg_sp_attr(t, "to"), to);
+    CHECK_STR(mdg_sp_attr(t, "type"), type);
+    if (id) {
+        CHECK_STR(mdg_sp_attr(t, "id"), id);
+    }
+    if (body) {
+        CHECK_STR(child_text(t, "body"), body);
+    }
+    CHECK(stanza_id_count(t) == 1);
+    CHECK(stanza_id_of(t, &uid, &by) == 1);
+    CHECK(uid != NULL && uid[0] != '\0');
+    CHECK_STR(by, sid_by);
+    if (uid_out && uid_cap > 0 && uid) {
+        snprintf(uid_out, uid_cap, "%s", uid);
+    }
+    mdg_sp_free(t);
+}
+
+static void check_offline_message(const mdg_out_item *it, const void *conn,
+                                  const char *from, const char *to,
+                                  const char *id, const char *body,
+                                  const char *sid_by, const char *sid_id)
+{
+    sp_node *t;
+    const sp_node *delay;
+    const char *sid = NULL;
+    const char *by = NULL;
+
+    CHECK(it != NULL);
+    if (!it) {
+        return;
+    }
+    CHECK(it->conn == conn);
+    t = out_tree(it);
+    CHECK(t != NULL);
+    if (!t) {
+        return;
+    }
+    CHECK_STR(t->ns, "jabber:client");
+    CHECK_STR(t->local, "message");
+    CHECK_STR(mdg_sp_attr(t, "from"), from);
+    CHECK_STR(mdg_sp_attr(t, "to"), to);
+    CHECK_STR(mdg_sp_attr(t, "type"), "chat");
+    CHECK_STR(mdg_sp_attr(t, "id"), id);
+    CHECK_STR(child_text(t, "body"), body);
+    if (sid_by) {
+        CHECK(stanza_id_count(t) == 1);
+        CHECK(stanza_id_of(t, &sid, &by) == 1);
+        CHECK_STR(sid, sid_id);
+        CHECK_STR(by, sid_by);
+    } else {
+        CHECK(stanza_id_count(t) == 0);
+    }
+    delay = mdg_sp_child(t, "urn:xmpp:delay", "delay");
+    CHECK(delay != NULL);
+    if (delay) {
+        const char *stamp = mdg_sp_attr(delay, "stamp");
+
+        CHECK_STR(mdg_sp_attr(delay, "from"), "example.test");
+        CHECK(stamp != NULL && strlen(stamp) == 20 && stamp[19] == 'Z');
+        CHECK(delay->child_count == 0);
+    }
+    CHECK(t->child_count > 0);
+    if (t->child_count > 0) {
+        const sp_node *last = &t->children[t->child_count - 1];
+
+        CHECK_STR(last->local, "delay");
+        CHECK_STR(last->ns, "urn:xmpp:delay");
+    }
+    mdg_sp_free(t);
+}
+
+static void test_prefs_recipient_never_online(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page pg;
+    int has_bounds = 1;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    CHECK(set_prefs(&f, "bob@example.test", XMP_MAM_DEFAULT_NEVER, NULL, 0,
+                    NULL, 0) == 0);
+    make_available(&f, f.bob_r1, 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='m1'><body>hi</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_plain_delivered(&out.items[0], &f.conn_bob_r1,
+                              "alice@example.test/r1", "bob@example.test",
+                              "chat", "m1", "hi");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_rows(&f.messages, "alice@example.test", &pg) == 1);
+    if (pg.count == 1) {
+        sp_node *t = check_row_common(&pg.items[0], "bob@example.test", "hi",
+                                      "alice@example.test", NULL, 0);
+
+        mdg_sp_free(t);
+    }
+    xmp_archive_page_free(&pg);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 0);
+    CHECK(archive_has_bounds(&f.messages, "bob@example.test", &has_bounds) ==
+          0);
+    CHECK(has_bounds == 0);
+    fixture_destroy(&f);
+}
+
+static void test_prefs_sender_never_online(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page pg;
+    char uid_wire[128] = "";
+    char uid_row[128] = "";
+    sp_node *t;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_NEVER, NULL, 0,
+                    NULL, 0) == 0);
+    make_available(&f, f.bob_r1, 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='m1'><body>hi</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test",
+                            "chat", "m1", "hi", "bob@example.test",
+                            uid_wire, sizeof uid_wire);
+    }
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 0);
+    CHECK(archive_rows(&f.messages, "bob@example.test", &pg) == 1);
+    if (pg.count == 1) {
+        t = check_row_common(&pg.items[0], "alice@example.test", "hi",
+                             "bob@example.test", uid_row, sizeof uid_row);
+        mdg_sp_free(t);
+        CHECK_STR(uid_row, uid_wire);
+        if (out.count == 1) {
+            CHECK(blob_equals_item(&pg.items[0], &out.items[0]));
+        }
+    }
+    xmp_archive_page_free(&pg);
+    mdg_out_free(&out);
+    fixture_destroy(&f);
+}
+
+static void test_prefs_both_never_online(void)
+{
+    fixture f;
+    mdg_out out;
+    int has_a = 1;
+    int has_b = 1;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_NEVER, NULL, 0,
+                    NULL, 0) == 0);
+    CHECK(set_prefs(&f, "bob@example.test", XMP_MAM_DEFAULT_NEVER, NULL, 0,
+                    NULL, 0) == 0);
+    make_available(&f, f.bob_r1, 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='m1'><body>hi</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_plain_delivered(&out.items[0], &f.conn_bob_r1,
+                              "alice@example.test/r1", "bob@example.test",
+                              "chat", "m1", "hi");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 0);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 0);
+    CHECK(archive_has_bounds(&f.messages, "alice@example.test", &has_a) == 0);
+    CHECK(has_a == 0);
+    CHECK(archive_has_bounds(&f.messages, "bob@example.test", &has_b) == 0);
+    CHECK(has_b == 0);
+    fixture_destroy(&f);
+}
+
+static void test_prefs_always_overrides_never_default(void)
+{
+    fixture f;
+    mdg_out out;
+    static const char *const always_bare[] = { "alice@example.test" };
+    static const char *const always_r9[] = { "alice@example.test/r9" };
+    static const char *const always_r1[] = { "alice@example.test/r1" };
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1, 0);
+    CHECK(set_prefs(&f, "bob@example.test", XMP_MAM_DEFAULT_NEVER,
+                    always_bare, 1, NULL, 0) == 0);
+
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='m1'><body>one</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test",
+                            "chat", "m1", "one", "bob@example.test", NULL,
+                            0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 1);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 1);
+
+    CHECK(set_prefs(&f, "bob@example.test", XMP_MAM_DEFAULT_NEVER,
+                    always_r9, 1, NULL, 0) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='m2'><body>two</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_plain_delivered(&out.items[0], &f.conn_bob_r1,
+                              "alice@example.test/r1", "bob@example.test",
+                              "chat", "m2", "two");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 1);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 2);
+
+    CHECK(set_prefs(&f, "bob@example.test", XMP_MAM_DEFAULT_NEVER,
+                    always_r1, 1, NULL, 0) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='m3'><body>three</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test",
+                            "chat", "m3", "three", "bob@example.test", NULL,
+                            0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 2);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 3);
+
+    CHECK(set_prefs(&f, "bob@example.test", XMP_MAM_DEFAULT_NEVER, NULL, 0,
+                    NULL, 0) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='m4'><body>four</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_plain_delivered(&out.items[0], &f.conn_bob_r1,
+                              "alice@example.test/r1", "bob@example.test",
+                              "chat", "m4", "four");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 2);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 4);
+    fixture_destroy(&f);
+}
+
+static void test_prefs_never_entry_bare_and_full_matching(void)
+{
+    fixture f;
+    mdg_out out;
+    static const char *const always_bare[] = { "bob@example.test" };
+    static const char *const always_r1[] = { "bob@example.test/r1" };
+    static const char *const never_r1[] = { "bob@example.test/r1" };
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1, 0);
+
+    /* Bare always entry matches a full target. */
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_NEVER,
+                    always_bare, 1, NULL, 0) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test/r1'"
+                             " type='chat' id='a1'><body>barefull</body>"
+                             "</message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test/r1",
+                            "chat", "a1", "barefull", "bob@example.test",
+                            NULL, 0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 1);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 1);
+
+    /* Full always entry matches only that resource. */
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_NEVER,
+                    always_r1, 1, NULL, 0) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test/r1'"
+                             " type='chat' id='a2'><body>fullr1</body>"
+                             "</message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test/r1",
+                            "chat", "a2", "fullr1", "bob@example.test", NULL,
+                            0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 2);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 2);
+
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='a3'><body>baremiss</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test",
+                            "chat", "a3", "baremiss", "bob@example.test",
+                            NULL, 0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 2);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 3);
+
+    /* Out-of-band overlap in both lists: never wins over always. */
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_ALWAYS,
+                    always_r1, 1, never_r1, 1) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test/r1'"
+                             " type='chat' id='a4'><body>overlap</body>"
+                             "</message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test/r1",
+                            "chat", "a4", "overlap", "bob@example.test", NULL,
+                            0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 2);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 4);
+
+    /* A full never entry does not match a bare target; default applies. */
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_ALWAYS,
+                    always_r1, 1, never_r1, 1) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='a5'><body>defaultflex</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test",
+                            "chat", "a5", "defaultflex", "bob@example.test",
+                            NULL, 0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 3);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 5);
+
+    /* Bare always vs full never: only the full target is denied. */
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_ALWAYS,
+                    always_bare, 1, never_r1, 1) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test/r1'"
+                             " type='chat' id='a6'><body>neverfull</body>"
+                             "</message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test/r1",
+                            "chat", "a6", "neverfull", "bob@example.test",
+                            NULL, 0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 3);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 6);
+
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='a7'><body>alwaysbare</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test",
+                            "chat", "a7", "alwaysbare", "bob@example.test",
+                            NULL, 0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 4);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 7);
+    fixture_destroy(&f);
+}
+
+static void test_prefs_roster_default(void)
+{
+    fixture f;
+    mdg_out out;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1, 0);
+    CHECK(set_prefs(&f, "bob@example.test", XMP_MAM_DEFAULT_ROSTER, NULL, 0,
+                    NULL, 0) == 0);
+
+    /* No roster item: recipient roster default denies. */
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='r1'><body>one</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_plain_delivered(&out.items[0], &f.conn_bob_r1,
+                              "alice@example.test/r1", "bob@example.test",
+                              "chat", "r1", "one");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 1);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 0);
+
+    /* Any roster item (subscription none here) allows. */
+    CHECK(add_roster_item(&f, "bob@example.test", "alice@example.test") == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='r2'><body>two</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test",
+                            "chat", "r2", "two", "bob@example.test", NULL, 0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 2);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 1);
+
+    /* Incoming matching uses the sender's bare JID, not its full JID. */
+    CHECK(remove_roster_item(&f, "bob@example.test", "alice@example.test") ==
+          0);
+    CHECK(add_roster_item(&f, "bob@example.test", "alice@example.test/r1") ==
+          0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='r3'><body>three</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_plain_delivered(&out.items[0], &f.conn_bob_r1,
+                              "alice@example.test/r1", "bob@example.test",
+                              "chat", "r3", "three");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 3);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 1);
+
+    /* Sender roster default also checks the owner's bare target item. */
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_ROSTER, NULL, 0,
+                    NULL, 0) == 0);
+    CHECK(set_prefs(&f, "bob@example.test", XMP_MAM_DEFAULT_ALWAYS, NULL, 0,
+                    NULL, 0) == 0);
+    CHECK(remove_roster_item(&f, "bob@example.test",
+                             "alice@example.test/r1") == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='r4'><body>four</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test",
+                            "chat", "r4", "four", "bob@example.test", NULL,
+                            0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 3);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 2);
+
+    CHECK(add_roster_item(&f, "alice@example.test", "bob@example.test") == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='r5'><body>five</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_bob_r1,
+                            "alice@example.test/r1", "bob@example.test",
+                            "chat", "r5", "five", "bob@example.test", NULL,
+                            0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 4);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 3);
+    fixture_destroy(&f);
+}
+
+static void test_prefs_offline_denied_hidden(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page pg;
+    int has_bounds = 1;
+    int has_more = 1;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    CHECK(set_prefs(&f, "bob@example.test", XMP_MAM_DEFAULT_NEVER, NULL, 0,
+                    NULL, 0) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='off1'><body>secret</body>"
+                             "<stanza-id xmlns='urn:xmpp:sid:0' id='spoof'"
+                             " by='bob@example.test'/></message>",
+                             &out) == 0);
+    CHECK(out.count == 0);
+    mdg_out_free(&out);
+    CHECK(archive_rows(&f.messages, "bob@example.test", &pg) == 0);
+    xmp_archive_page_free(&pg);
+    CHECK(archive_has_bounds(&f.messages, "bob@example.test", &has_bounds) ==
+          0);
+    CHECK(has_bounds == 0);
+    CHECK(archive_rows(&f.messages, "alice@example.test", &pg) == 1);
+    if (pg.count == 1) {
+        sp_node *t = check_row_common(&pg.items[0], "bob@example.test",
+                                      "secret", "alice@example.test", NULL, 0);
+
+        mdg_sp_free(t);
+    }
+    xmp_archive_page_free(&pg);
+
+    /* Denied sender as well: only the hidden offline recipient row remains. */
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_NEVER, NULL, 0,
+                    NULL, 0) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='off2'><body>secret2</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 0);
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 1);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 0);
+
+    make_available(&f, f.bob_r1, 0);
+
+    /* Pending hidden row survives reopening the store database. */
+    CHECK(reopen_fixture_store(&f) == 0);
+    CHECK(archive_has_bounds(&f.messages, "bob@example.test", &has_bounds) ==
+          0);
+    CHECK(has_bounds == 0);
+
+    memset(&out, 0, sizeof out);
+    has_more = 1;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(has_more == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        check_offline_message(&out.items[0], &f.conn_bob_r1,
+                              "alice@example.test/r1", "bob@example.test",
+                              "off1", "secret", NULL, NULL);
+        check_offline_message(&out.items[1], &f.conn_bob_r1,
+                              "alice@example.test/r1", "bob@example.test",
+                              "off2", "secret2", NULL, NULL);
+    }
+    mdg_out_free(&out);
+
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 0);
+    CHECK(archive_has_bounds(&f.messages, "bob@example.test", &has_bounds) ==
+          0);
+    CHECK(has_bounds == 0);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 1);
+
+    /* The hidden rows were deleted by the take: nothing pending remains. */
+    memset(&out, 0, sizeof out);
+    has_more = 1;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 0);
+    CHECK(has_more == 0);
+    mdg_out_free(&out);
+    fixture_destroy(&f);
+}
+
+static void test_prefs_self_message_online_and_offline(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page pg;
+    int has_bounds = 1;
+    int has_more = 1;
+    char uid_off[128] = "";
+    char uid_row[128] = "";
+    char uid_online[128] = "";
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+
+    /* Offline self message allowed: visible row, delivered with stanza-id. */
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='alice@example.test' type='chat'"
+                             " id='s1'><body>selfoff</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 0);
+    mdg_out_free(&out);
+    CHECK(archive_rows(&f.messages, "alice@example.test", &pg) == 1);
+    if (pg.count == 1) {
+        sp_node *t = check_row_common(&pg.items[0], "alice@example.test",
+                                      "selfoff", "alice@example.test",
+                                      uid_off, sizeof uid_off);
+
+        mdg_sp_free(t);
+    }
+    xmp_archive_page_free(&pg);
+    memset(&out, 0, sizeof out);
+    has_more = 1;
+    CHECK(mdg_message_offline_step(&f.messages, f.alice_r1, 16, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(has_more == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_offline_message(&out.items[0], &f.conn_alice_r1,
+                              "alice@example.test/r1", "alice@example.test",
+                              "s1", "selfoff", "alice@example.test", uid_off);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 1);
+
+    /* Offline self message denied: hidden row, delay, no stanza-id, deleted. */
+    CHECK(set_prefs(&f, "bob@example.test", XMP_MAM_DEFAULT_NEVER, NULL, 0,
+                    NULL, 0) == 0);
+    CHECK(message_handle_xml(&f, f.bob_r1,
+                             "<message to='bob@example.test' type='chat'"
+                             " id='s2'><body>selfden</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 0);
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 0);
+    CHECK(archive_has_bounds(&f.messages, "bob@example.test", &has_bounds) ==
+          0);
+    CHECK(has_bounds == 0);
+    memset(&out, 0, sizeof out);
+    has_more = 1;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(has_more == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_offline_message(&out.items[0], &f.conn_bob_r1,
+                              "bob@example.test/r1", "bob@example.test", "s2",
+                              "selfden", NULL, NULL);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "bob@example.test") == 0);
+    memset(&out, 0, sizeof out);
+    has_more = 1;
+    CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000, &out,
+                                   &has_more) == 0);
+    CHECK(out.count == 0);
+    CHECK(has_more == 0);
+    mdg_out_free(&out);
+
+    /* Online self message allowed: one visible row and archived delivery. */
+    make_available(&f, f.alice_r2, 0);
+    CHECK(message_handle_xml(&f, f.alice_r2,
+                             "<message to='alice@example.test' type='chat'"
+                             " id='s3'><body>onlineok</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_alice_r2,
+                            "alice@example.test/r2", "alice@example.test",
+                            "chat", "s3", "onlineok", "alice@example.test",
+                            uid_online, sizeof uid_online);
+    }
+    CHECK(archive_rows(&f.messages, "alice@example.test", &pg) == 2);
+    if (pg.count == 2) {
+        sp_node *t = check_row_common(&pg.items[1], "alice@example.test",
+                                      "onlineok", "alice@example.test",
+                                      uid_row, sizeof uid_row);
+
+        mdg_sp_free(t);
+        CHECK_STR(uid_row, uid_online);
+        if (out.count == 1) {
+            CHECK(blob_equals_item(&pg.items[1], &out.items[0]));
+        }
+    }
+    xmp_archive_page_free(&pg);
+    mdg_out_free(&out);
+
+    /* Online self message denied: no row and plain delivery. */
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_NEVER, NULL, 0,
+                    NULL, 0) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r2,
+                             "<message to='alice@example.test' type='chat'"
+                             " id='s4'><body>denonline</body></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_plain_delivered(&out.items[0], &f.conn_alice_r2,
+                              "alice@example.test/r2", "alice@example.test",
+                              "chat", "s4", "denonline");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 2);
+    fixture_destroy(&f);
+}
+
+static void test_prefs_self_never_full_target(void)
+{
+    fixture f;
+    mdg_out out;
+    xmp_archive_page pg;
+    static const char *const never_r1[] = { "alice@example.test/r1" };
+    static const char *const never_bare[] = { "alice@example.test" };
+    static const char *const always_r1[] = { "alice@example.test/r1" };
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.alice_r1, 0);
+    make_available(&f, f.alice_r2, 0);
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_ALWAYS, NULL, 0,
+                    never_r1, 1) == 0);
+
+    /* Full never entry denies only the matching resource. */
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='alice@example.test/r1'"
+                             " type='chat' id='f1'><body>r1den</body>"
+                             "</message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_plain_delivered(&out.items[0], &f.conn_alice_r1,
+                              "alice@example.test/r1", "alice@example.test/r1",
+                              "chat", "f1", "r1den");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 0);
+
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='alice@example.test/r2'"
+                             " type='chat' id='f2'><body>r2ok</body>"
+                             "</message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_alice_r2,
+                            "alice@example.test/r1", "alice@example.test/r2",
+                            "chat", "f2", "r2ok", "alice@example.test", NULL,
+                            0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_rows(&f.messages, "alice@example.test", &pg) == 1);
+    if (pg.count == 1) {
+        sp_node *t = check_row_common(&pg.items[0], "alice@example.test",
+                                      "r2ok", "alice@example.test", NULL, 0);
+
+        CHECK_STR(mdg_sp_attr(t, "to"), "alice@example.test/r2");
+        mdg_sp_free(t);
+    }
+    xmp_archive_page_free(&pg);
+
+    /* Bare never entry matches the full self target's bare JID. */
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_ALWAYS, NULL, 0,
+                    never_bare, 1) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='alice@example.test/r1'"
+                             " type='chat' id='f3'><body>bareden</body>"
+                             "</message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_plain_delivered(&out.items[0], &f.conn_alice_r1,
+                              "alice@example.test/r1", "alice@example.test/r1",
+                              "chat", "f3", "bareden");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 1);
+
+    /* Default never with a full always entry matching the target resource. */
+    CHECK(set_prefs(&f, "alice@example.test", XMP_MAM_DEFAULT_NEVER,
+                    always_r1, 1, NULL, 0) == 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='alice@example.test/r1'"
+                             " type='chat' id='f4'><body>r1allow</body>"
+                             "</message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_archived_wire(&out.items[0], &f.conn_alice_r1,
+                            "alice@example.test/r1", "alice@example.test/r1",
+                            "chat", "f4", "r1allow", "alice@example.test",
+                            NULL, 0);
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 2);
+
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='alice@example.test/r2'"
+                             " type='chat' id='f5'><body>r2default</body>"
+                             "</message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        check_plain_delivered(&out.items[0], &f.conn_alice_r2,
+                              "alice@example.test/r1", "alice@example.test/r2",
+                              "chat", "f5", "r2default");
+    }
+    mdg_out_free(&out);
+    CHECK(archive_row_count(&f.messages, "alice@example.test") == 2);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_validation_and_errors();
@@ -2695,6 +3740,15 @@ int main(void)
     test_offline_step_limits();
     test_offline_step_skips_corrupt_blob();
     test_offline_step_errors_and_args();
+    test_prefs_recipient_never_online();
+    test_prefs_sender_never_online();
+    test_prefs_both_never_online();
+    test_prefs_always_overrides_never_default();
+    test_prefs_never_entry_bare_and_full_matching();
+    test_prefs_roster_default();
+    test_prefs_offline_denied_hidden();
+    test_prefs_self_message_online_and_offline();
+    test_prefs_self_never_full_target();
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

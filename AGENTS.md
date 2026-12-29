@@ -60,9 +60,9 @@ are linked PRIVATE.
   membership set above 32 targets, read-only target/status queries
   `mdg_presence_bare_targets` (MOST/ALL) and
   `mdg_presence_session_status`),
-  `mdg_message.[ch]` (message validation, RFC 6121 §8.5 routing, two-account
-  archiving in one write transaction, offline store and bounded offline
-  delivery step), `mdg_router.[ch]` (pure IQ routing/error rules,
+  `mdg_message.[ch]` (message validation, RFC 6121 §8.5 routing,
+  preference-gated two-account archiving in one write transaction, offline
+  store including hidden denied rows and bounded offline delivery step), `mdg_router.[ch]` (pure IQ routing/error rules,
   `MDG_ROUTE_SERVER`), `mdg_server.[ch]` (listeners, connections, transport
   glue, message/presence/roster dispatch, session-end presence, bounded
   offline drain, drain/shutdown, XmppConnection staging that grows from 4 KiB
@@ -234,19 +234,39 @@ are linked PRIVATE.
   extracted body is the first body's text (NULL when empty), all bodies and
   other children are preserved. Delivered or offline-stored body-bearing
   `normal`/`chat` messages are archived before emission in one write
-  transaction: sender row (skipped for a self-message) and recipient row (one
-  row for self), `kind = chat`, sender row `with_jid` = recipient bare,
-  recipient row `with_jid` = sender bare, recipient row `offline` = true iff
-  stored offline, `ts` = `xp_wall_ms()` milliseconds. Each blob is the
-  normalized stanza with every client `stanza-id` (`urn:xmpp:sid:0`) stripped
-  and `<stanza-id xmlns='urn:xmpp:sid:0' id='<uid>' by='<owner bare>'/>`
-  appended last; the wire copy carries the recipient's stanza-id (self: the
-  single row's), byte-identical to its stored blob. Body-less `normal`/`chat`
+  transaction with per-owner XEP-0441 preferences evaluated inside that
+  transaction before any `xmp_append`: sender row owner = sender bare with
+  outgoing target = canonical `to` (bare or full); recipient row owner =
+  recipient bare with incoming target = sender full matched bare against
+  sender bare; self-messages evaluate once as outgoing and keep one row
+  (owner and `with_jid` own bare). A stored entry containing `/` matches
+  `target_full` exactly, a bare entry matches `target_bare`; a matching
+  `never` entry denies (winning even if an out-of-band edit put the same JID
+  in both lists), else a matching `always` entry allows, else the default
+  applies (`always` allow, `never` deny, `roster` via `xmp_roster_get(owner,
+  target_bare)` allowing iff any roster item exists for that bare JID). A
+  denied owner gets no visible row and no server stanza-id; when an online
+  message is denied for both owners (or a denied self-message) no row is
+  written and delivery is plain (`deliver_plain_targets`, no stanza-id). For
+  written rows: sender row (skipped for self) and recipient row (one row for
+  self), `kind = chat`, sender row `with_jid` = recipient bare, recipient row
+  `with_jid` = sender bare, recipient row `offline` = true iff stored offline,
+  `ts` = `xp_wall_ms()` milliseconds. Visible blobs are the normalized stanza
+  with every client `stanza-id` (`urn:xmpp:sid:0`) stripped and
+  `<stanza-id xmlns='urn:xmpp:sid:0' id='<uid>' by='<owner bare>'/>` appended
+  last; the wire copy carries the recipient's stanza-id when the recipient
+  archived (self: the single row's), byte-identical to its stored blob, and is
+  plain (no server stanza-id) otherwise. A denied offline recipient (or
+  denied offline self-message) still writes a hidden pending row
+  (`offline = true`, `hidden = true`, own generated uid, normalized `from` =
+  sender full and `to` = canonical `to` with client stanza-ids stripped and no
+  server stanza-id); hidden rows are invisible to MAM page/bounds, delivered
+  once by `xmp_offline_take` and deleted. Body-less `normal`/`chat`
   and `headline`/`error`/`groupchat` deliveries have no archive row or
-  stanza-id. Store/uid/commit failure rolls back, logs, and answers
-  `wait`/`internal-server-error` with nothing emitted. An offline decision
-  emits nothing now (the stanza is archived with the recipient row flagged
-  `offline`); when a bound session's presence transitions from unavailable to
+  stanza-id. Prefs/roster/store/uid/commit failure rolls back, logs, and
+  answers `wait`/`internal-server-error` with nothing emitted. An offline
+  decision emits nothing now (the stanza is archived with the recipient row
+  flagged `offline`); when a bound session's presence transitions from unavailable to
   available with priority >= 0, the server sets `offline_drain` on the
   connection and drives it. Each schedule pass drains while
   `xm_out_pending(c->xm) + c->out_len < MDG_SRV_OFFLINE_LOW_WATER` (16 KiB):
@@ -259,8 +279,10 @@ are linked PRIVATE.
   and commits before building output. Each delivered copy is the stored blob
   parsed back with `<delay xmlns='urn:xmpp:delay' from='<domain>'
   stamp='YYYY-MM-DDTHH:MM:SSZ'/>` appended last (UTC whole seconds, stored ms
-  / 1000); the stored stanza-id and `from`/`to` stay intact; corrupt blobs are
-  logged and skipped. `offline_drain` clears when no pending rows remain, on
+  / 1000); the stored stanza-id (absent on hidden rows) and `from`/`to` stay
+  intact; corrupt blobs are logged and skipped. Hidden pending rows are
+  delivered with `<delay/>` and no server stanza-id and are deleted by the
+  take; non-hidden rows keep their `offline = false` state. `offline_drain` clears when no pending rows remain, on
   release/close/supersede/unavailable/negative priority, or on store failure
   (transaction rolled back, rows stay pending for the next availability
   transition); live messages may interleave with later batches.
@@ -480,9 +502,8 @@ are linked PRIVATE.
   `../Research/2026-12-28-madrigal-muc-plan.md`).
   MAM preferences and service discovery slice:
   `../Research/2026-12-29-madrigal-mam-prefs-disco-design.md` (XEP-0441
-  preferences IQ handling, now implemented).
-  Still later: archiving application of MAM preferences and disco
-  advertisement, MUC invitations/PMs/
+  preferences IQ handling and archive decisions, now implemented).
+  Still later: disco advertisement, MUC invitations/PMs/
   passwords/registration/history/status propagation/admin orphan tools, S2S,
   disco, virtual hosting, EXTERNAL/mTLS,
   self-registration, config-in-DB, SM resumption, roster versioning,

@@ -267,6 +267,108 @@ static int build_stanza_blob(const sp_node *root, const char *from,
     return 0;
 }
 
+/* Copies root with normalized from/to and strips every client stanza-id,
+ * adding no server stanza-id. Used for hidden offline rows (recipient opted
+ * out of archiving). */
+static int build_plain_blob(const sp_node *root, const char *from,
+                            const char *to, char **bytes, size_t *len)
+{
+    sg_node *node = NULL;
+
+    *bytes = NULL;
+    *len = 0;
+    if (mdg_sg_copy_with(root, from, to, &node) != MDG_SG_OK || !node) {
+        mdg_sg_free(node);
+        return -1;
+    }
+    if (mdg_sg_remove_children(node, MDG_STANZA_ID_NS, "stanza-id") < 0) {
+        mdg_sg_free(node);
+        return -1;
+    }
+    if (mdg_sg_serialize(node, bytes, len) != MDG_SG_OK) {
+        mdg_sg_free(node);
+        free(*bytes);
+        *bytes = NULL;
+        *len = 0;
+        return -1;
+    }
+    mdg_sg_free(node);
+    return 0;
+}
+
+static int prefs_entry_matches(const char *entry, const char *target_full,
+                               const char *target_bare)
+{
+    if (strchr(entry, '/')) {
+        return target_full && strcmp(entry, target_full) == 0;
+    }
+    return target_bare && strcmp(entry, target_bare) == 0;
+}
+
+/* Evaluates one owner's XEP-0441 preferences for a message target inside the
+ * caller's archive write transaction. Returns 0 with *allowed set, or -1 with
+ * err filled on a store failure. Never entries win over always entries even
+ * when an out-of-band edit put the same JID in both lists. */
+static int archive_allowed(xmp_txn *tx, const char *owner_bare,
+                           const char *target_full, const char *target_bare,
+                           int *allowed, xmp_error *err)
+{
+    xmp_mam_prefs prefs;
+    bool found = false;
+    size_t i;
+    int never_match = 0;
+    int always_match = 0;
+
+    *allowed = 0;
+    memset(&prefs, 0, sizeof prefs);
+    xmp_error_clear(err);
+    if (xmp_mam_prefs_get(tx, owner_bare, &prefs, &found, err) != XMP_OK) {
+        xmp_mam_prefs_free(&prefs);
+        return -1;
+    }
+    for (i = 0; i < prefs.never.count; i++) {
+        if (prefs_entry_matches(prefs.never.items[i], target_full,
+                                target_bare)) {
+            never_match = 1;
+            break;
+        }
+    }
+    if (!never_match) {
+        for (i = 0; i < prefs.always.count; i++) {
+            if (prefs_entry_matches(prefs.always.items[i], target_full,
+                                    target_bare)) {
+                always_match = 1;
+                break;
+            }
+        }
+    }
+    if (never_match) {
+        *allowed = 0;
+    } else if (always_match) {
+        *allowed = 1;
+    } else if (prefs.default_pref == XMP_MAM_DEFAULT_ALWAYS) {
+        *allowed = 1;
+    } else if (prefs.default_pref == XMP_MAM_DEFAULT_NEVER) {
+        *allowed = 0;
+    } else {
+        xmp_roster_item item;
+        bool item_found = false;
+
+        memset(&item, 0, sizeof item);
+        xmp_error_clear(err);
+        if (xmp_roster_get(tx, owner_bare, target_bare, &item, &item_found,
+                           err) != XMP_OK) {
+            xmp_roster_item_free(&item);
+            xmp_mam_prefs_free(&prefs);
+            return -1;
+        }
+        xmp_roster_item_free(&item);
+        *allowed = item_found ? 1 : 0;
+    }
+    xmp_mam_prefs_free(&prefs);
+    return 0;
+}
+
 static int route_bare(mdg_message *m, const mdg_session *sender,
                       const sp_node *root, const char *target_bare,
                       int msg_type, const char *raw_to, session_list *targets,
@@ -392,6 +494,13 @@ static int archive_and_deliver(mdg_message *m, const mdg_session *sender,
     int failed = 0;
     int duplicate = 0;
     const char *duplicate_archive = NULL;
+    int allow_sender = 0;
+    int allow_recipient = 0;
+    int recipient_visible;
+    int write_sender;
+    int write_recipient;
+    int visible_rows;
+    int hidden_offline;
 
     memset(uid_s, 0, sizeof uid_s);
     memset(uid_r, 0, sizeof uid_r);
@@ -408,17 +517,79 @@ static int archive_and_deliver(mdg_message *m, const mdg_session *sender,
     }
 
     xmp_error_clear(&err);
-    if (xmp_new_uid(m->store, uid_s, &err) != XMP_OK) {
+    if (xmp_write_begin(m->store, &tx, &err) != XMP_OK || !tx) {
+        if (tx) {
+            xmp_rollback(tx);
+            tx = NULL;
+        }
         mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
-                "uid generation failed archiving message from %s to %s "
+                "archive write failed for message from %s to %s "
                 "(status %d)",
                 sender->bare, target_bare, (int)err.code);
         return emit_error(sender, root, "wait", "internal-server-error",
                           error_from(root, sender), out);
     }
-    if (!is_self) {
+
+    if (is_self) {
+        if (archive_allowed(tx, sender->bare, canonical_to, target_bare,
+                            &allow_sender, &err) != 0) {
+            xmp_rollback(tx);
+            tx = NULL;
+            mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                    "archive prefs lookup failed archiving message from %s "
+                    "to %s (status %d)",
+                    sender->bare, target_bare, (int)err.code);
+            return emit_error(sender, root, "wait",
+                              "internal-server-error",
+                              error_from(root, sender), out);
+        }
+    } else {
+        int rc = archive_allowed(tx, sender->bare, canonical_to, target_bare,
+                                 &allow_sender, &err);
+
+        if (rc == 0) {
+            rc = archive_allowed(tx, target_bare, sender->full, sender->bare,
+                                 &allow_recipient, &err);
+        }
+        if (rc != 0) {
+            xmp_rollback(tx);
+            tx = NULL;
+            mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                    "archive prefs lookup failed archiving message from %s "
+                    "to %s (status %d)",
+                    sender->bare, target_bare, (int)err.code);
+            return emit_error(sender, root, "wait",
+                              "internal-server-error",
+                              error_from(root, sender), out);
+        }
+    }
+
+    recipient_visible = is_self ? allow_sender : allow_recipient;
+    write_sender = !is_self && allow_sender;
+    write_recipient = recipient_visible || offline;
+
+    if (!write_sender && !write_recipient) {
+        /* Online message denied for both owners: no archive work needed. */
+        xmp_rollback(tx);
+        tx = NULL;
+        if (route == ROUTE_DELIVER) {
+            if (deliver_plain_targets(sender, root, canonical_to, targets,
+                                      out) != 0) {
+                return -1;
+            }
+            mdg_log(MDG_LOG_DEBUG, MDG_MESSAGE_COMPONENT,
+                    "delivered message from %s to %s (%lu resource(s))",
+                    sender->bare, target_bare,
+                    (unsigned long)targets->count);
+        }
+        return 0;
+    }
+
+    if (write_sender) {
         xmp_error_clear(&err);
-        if (xmp_new_uid(m->store, uid_r, &err) != XMP_OK) {
+        if (xmp_new_uid(m->store, uid_s, &err) != XMP_OK) {
+            xmp_rollback(tx);
+            tx = NULL;
             mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
                     "uid generation failed archiving message from %s to %s "
                     "(status %d)",
@@ -427,27 +598,54 @@ static int archive_and_deliver(mdg_message *m, const mdg_session *sender,
                               "internal-server-error",
                               error_from(root, sender), out);
         }
-    } else {
-        memcpy(uid_r, uid_s, sizeof uid_r);
     }
-
-    if (!is_self) {
-        if (build_stanza_blob(root, sender->full, canonical_to, uid_s,
-                              sender->bare, &sender_bytes,
-                              &sender_len) != 0) {
+    if (write_recipient) {
+        xmp_error_clear(&err);
+        if (xmp_new_uid(m->store, uid_r, &err) != XMP_OK) {
+            xmp_rollback(tx);
+            tx = NULL;
             mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
-                    "allocation failure building archive blob for %s",
-                    sender->bare);
-            return -1;
+                    "uid generation failed archiving message from %s to %s "
+                    "(status %d)",
+                    sender->bare, target_bare, (int)err.code);
+            return emit_error(sender, root, "wait",
+                              "internal-server-error",
+                              error_from(root, sender), out);
         }
     }
-    if (build_stanza_blob(root, sender->full, canonical_to, uid_r,
-                          target_bare, &recv_bytes, &recv_len) != 0) {
-        free(sender_bytes);
+
+    if (write_sender &&
+        build_stanza_blob(root, sender->full, canonical_to, uid_s,
+                          sender->bare, &sender_bytes,
+                          &sender_len) != 0) {
+        xmp_rollback(tx);
+        tx = NULL;
         mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
                 "allocation failure building archive blob for %s",
-                target_bare);
+                sender->bare);
         return -1;
+    }
+    if (write_recipient) {
+        int blob_rc;
+
+        if (recipient_visible) {
+            blob_rc = build_stanza_blob(root, sender->full, canonical_to,
+                                        uid_r, target_bare, &recv_bytes,
+                                        &recv_len);
+        } else {
+            blob_rc = build_plain_blob(root, sender->full, canonical_to,
+                                       &recv_bytes, &recv_len);
+        }
+        if (blob_rc != 0) {
+            free(sender_bytes);
+            sender_bytes = NULL;
+            xmp_rollback(tx);
+            tx = NULL;
+            mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                    "allocation failure building archive blob for %s",
+                    target_bare);
+            return -1;
+        }
     }
 
     sm.kind = XMP_KIND_CHAT;
@@ -458,6 +656,7 @@ static int archive_and_deliver(mdg_message *m, const mdg_session *sender,
     sm.body = body;
     sm.mirror_of = NULL;
     sm.offline = false;
+    sm.hidden = false;
 
     rm.kind = XMP_KIND_CHAT;
     rm.with_jid = sender->bare;
@@ -467,16 +666,9 @@ static int archive_and_deliver(mdg_message *m, const mdg_session *sender,
     rm.body = body;
     rm.mirror_of = NULL;
     rm.offline = offline ? true : false;
+    rm.hidden = (offline && !recipient_visible) ? true : false;
 
-    xmp_error_clear(&err);
-    if (xmp_write_begin(m->store, &tx, &err) != XMP_OK || !tx) {
-        if (tx) {
-            xmp_rollback(tx);
-            tx = NULL;
-        }
-        failed = 1;
-    }
-    if (!failed && !is_self) {
+    if (write_sender) {
         xmp_error_clear(&err);
         if (xmp_append(tx, sender->bare, uid_s, &sm, &result, &err) !=
             XMP_OK) {
@@ -487,7 +679,7 @@ static int archive_and_deliver(mdg_message *m, const mdg_session *sender,
             failed = 1;
         }
     }
-    if (!failed) {
+    if (!failed && write_recipient) {
         xmp_error_clear(&err);
         if (xmp_append(tx, target_bare, uid_r, &rm, &result, &err) !=
             XMP_OK) {
@@ -499,10 +691,8 @@ static int archive_and_deliver(mdg_message *m, const mdg_session *sender,
         }
     }
     if (failed) {
-        if (tx) {
-            xmp_rollback(tx);
-            tx = NULL;
-        }
+        xmp_rollback(tx);
+        tx = NULL;
     } else {
         xmp_error_clear(&err);
         if (xmp_commit(tx, &err) != XMP_OK) {
@@ -533,13 +723,31 @@ static int archive_and_deliver(mdg_message *m, const mdg_session *sender,
                           error_from(root, sender), out);
     }
 
-    mdg_log(MDG_LOG_DEBUG, MDG_MESSAGE_COMPONENT,
-            "archived message from %s to %s (%s)", sender->bare, target_bare,
-            offline ? "offline" : "online");
+    visible_rows = (write_sender ? 1 : 0) +
+                   ((write_recipient && recipient_visible) ? 1 : 0);
+    hidden_offline = (write_recipient && !recipient_visible) ? 1 : 0;
+    if (visible_rows > 0) {
+        mdg_log(MDG_LOG_DEBUG, MDG_MESSAGE_COMPONENT,
+                "archived message from %s to %s (%s)", sender->bare,
+                target_bare, offline ? "offline" : "online");
+    }
+    if (hidden_offline) {
+        mdg_log(MDG_LOG_DEBUG, MDG_MESSAGE_COMPONENT,
+                "queued unarchived offline message from %s to %s",
+                sender->bare, target_bare);
+    }
     if (route == ROUTE_DELIVER) {
-        if (deliver_archived_targets(sender, root, canonical_to, target_bare,
-                                     uid_r, targets, out) != 0) {
-            return -1;
+        if (recipient_visible) {
+            if (deliver_archived_targets(sender, root, canonical_to,
+                                         target_bare, uid_r, targets,
+                                         out) != 0) {
+                return -1;
+            }
+        } else {
+            if (deliver_plain_targets(sender, root, canonical_to, targets,
+                                      out) != 0) {
+                return -1;
+            }
         }
         mdg_log(MDG_LOG_DEBUG, MDG_MESSAGE_COMPONENT,
                 "delivered message from %s to %s (%lu resource(s))",
