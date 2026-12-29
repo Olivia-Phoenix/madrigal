@@ -7,7 +7,7 @@ local 1:1 messaging with a durable offline archive
 `XmppConnection`, `xmpp-auth`,
 `xmpp-platform` (including its `xp_io` proactor), `xmpp-i18n`, `xmpp-sqlite`,
 `xmpp-crypto`, `xmpp-persistence`, `op_hashtable`, `StanzaParser` and
-`StanzaGenerator`. License: GPL-2.0-or-later.
+`StanzaGenerator`. License: MIT + NO CLAUDE (MITNC-1.0).
 
 ## Scope of the current build
 

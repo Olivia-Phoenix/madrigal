@@ -9,7 +9,7 @@ SQLite amalgamation under `xmpp-sqlite`, or provisioned libraries such as
 mbedTLS/Expat).
 
 C11 + CMake XMPP chat server (binary `madrigald`, core static library
-`madrigal_core`, C prefix `mdg_`, GPL-2.0-or-later); local-only repo, no remote;
+`madrigal_core`, C prefix `mdg_`, MIT + NO CLAUDE (MITNC-1.0)); local-only repo, no remote;
 all commits reach `main` via fast-forward from a verified branch/worktree (see
 the system-level `AGENTS.md`). Built on `XmppConnection`, `xmpp-auth`, `xmpp-platform`
 (proactor), `xmpp-i18n`, `xmpp-persistence`, `op_hashtable` and transitively
