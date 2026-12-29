@@ -2644,13 +2644,13 @@ static void test_groupchat_plain_and_stripping(void)
                          &out) == 0);
     {
         const sg_node *iq = out.count == 1 ? out.items[0].stanza : NULL;
-        const sg_node *err = iq ? sf_child(iq, "jabber:client", "error")
-                                : NULL;
+        const sg_node *ierr = iq ? sf_child(iq, "jabber:client", "error")
+                                 : NULL;
 
         CHECK(out.count == 1);
-        CHECK(err && sf_attr(err, "type") &&
-              strcmp(sf_attr(err, "type"), "auth") == 0);
-        CHECK(err && sf_child(err, STANZAS_NS, "forbidden") != NULL);
+        CHECK(ierr && sf_attr(ierr, "type") &&
+              strcmp(sf_attr(ierr, "type"), "auth") == 0);
+        CHECK(ierr && sf_child(ierr, STANZAS_NS, "forbidden") != NULL);
     }
     drop_out(&out);
     fixture_destroy(&f);
@@ -2698,13 +2698,13 @@ static void test_subject_changes(void)
                          &out) == 0);
     {
         const sg_node *iq = out.count == 1 ? out.items[0].stanza : NULL;
-        const sg_node *err = iq ? sf_child(iq, "jabber:client", "error")
-                                : NULL;
+        const sg_node *ierr = iq ? sf_child(iq, "jabber:client", "error")
+                                 : NULL;
 
         CHECK(out.count == 1);
-        CHECK(err && sf_attr(err, "type") &&
-              strcmp(sf_attr(err, "type"), "auth") == 0);
-        CHECK(err && sf_child(err, STANZAS_NS, "forbidden") != NULL);
+        CHECK(ierr && sf_attr(ierr, "type") &&
+              strcmp(sf_attr(ierr, "type"), "auth") == 0);
+        CHECK(ierr && sf_child(ierr, STANZAS_NS, "forbidden") != NULL);
     }
     drop_out(&out);
 
@@ -2835,13 +2835,13 @@ static void test_subject_changes(void)
                          &out) == 0);
     {
         const sg_node *iq = out.count == 1 ? out.items[0].stanza : NULL;
-        const sg_node *err = iq ? sf_child(iq, "jabber:client", "error")
-                                : NULL;
+        const sg_node *ierr = iq ? sf_child(iq, "jabber:client", "error")
+                                 : NULL;
 
         CHECK(out.count == 1);
-        CHECK(err && sf_attr(err, "type") &&
-              strcmp(sf_attr(err, "type"), "auth") == 0);
-        CHECK(err && sf_child(err, STANZAS_NS, "forbidden") != NULL);
+        CHECK(ierr && sf_attr(ierr, "type") &&
+              strcmp(sf_attr(ierr, "type"), "auth") == 0);
+        CHECK(ierr && sf_child(ierr, STANZAS_NS, "forbidden") != NULL);
     }
     drop_out(&out);
     fixture_destroy(&f);

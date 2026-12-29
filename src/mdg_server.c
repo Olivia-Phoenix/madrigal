@@ -15,6 +15,7 @@
 #include "mdg_log.h"
 #include "mdg_mam.h"
 #include "mdg_message.h"
+#include "mdg_muc.h"
 #include "mdg_presence.h"
 #include "mdg_registry.h"
 #include "mdg_roster.h"
@@ -51,7 +52,11 @@
 
 typedef struct mdg_conn mdg_conn;
 
-typedef enum { MDG_TIMER_CONN, MDG_TIMER_DRAIN } mdg_timer_kind;
+typedef enum {
+    MDG_TIMER_CONN,
+    MDG_TIMER_DRAIN,
+    MDG_TIMER_MUC
+} mdg_timer_kind;
 
 typedef struct {
     mdg_timer_kind kind;
@@ -106,6 +111,7 @@ struct mdg_server {
     mdg_router router;
     mdg_roster roster;
     mdg_mam mam;
+    mdg_muc muc;
     mdg_presence presence;
     mdg_message messages;
     xm_tls *tls;
@@ -117,6 +123,8 @@ struct mdg_server {
     int global_inited;
     xp_timer *drain_timer;
     mdg_timer_node drain_timer_node;
+    xp_timer *muc_timer;
+    mdg_timer_node muc_timer_node;
 };
 
 /* ---- small helpers ----------------------------------------------------- */
@@ -559,8 +567,20 @@ static void mdg_conn_release_session(mdg_conn *c)
     c->offline_drain = 0;
     if (c->session) {
         mdg_out out;
+        mdg_out mout;
         size_t i;
 
+        memset(&mout, 0, sizeof mout);
+        if (mdg_muc_session_leave_all(&c->srv->muc, c->session, &mout) != 0) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "muc leave handling failed");
+        } else {
+            for (i = 0; i < mout.count; i++) {
+                mdg_conn_deliver((mdg_conn *)mout.items[i].conn,
+                                 mout.items[i].stanza);
+            }
+        }
+        mdg_out_free(&mout);
         memset(&out, 0, sizeof out);
         if (mdg_presence_session_end(&c->srv->presence, c->session, &out) !=
             0) {
@@ -1039,6 +1059,39 @@ static void mdg_conn_event(void *user, const xm_event *ev)
         }
         if (ev->root && ev->root->ns &&
             strcmp(ev->root->ns, "jabber:client") == 0 && ev->root->local &&
+            (strcmp(ev->root->local, "presence") == 0 ||
+             strcmp(ev->root->local, "message") == 0 ||
+             strcmp(ev->root->local, "iq") == 0) &&
+            mdg_muc_is_target(&srv->muc, ev->root)) {
+            mdg_out mout;
+            size_t i;
+            int rc;
+
+            memset(&mout, 0, sizeof mout);
+            if (strcmp(ev->root->local, "presence") == 0) {
+                rc = mdg_muc_handle_presence(&srv->muc, c->session, ev->root,
+                                             &mout);
+            } else if (strcmp(ev->root->local, "message") == 0) {
+                rc = mdg_muc_handle_message(&srv->muc, c->session, ev->root,
+                                            &mout);
+            } else {
+                rc = mdg_muc_handle_iq(&srv->muc, c->session, ev->root,
+                                       &mout);
+            }
+            if (rc != 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "muc handling failed");
+            } else {
+                for (i = 0; i < mout.count; i++) {
+                    mdg_conn_deliver((mdg_conn *)mout.items[i].conn,
+                                     mout.items[i].stanza);
+                }
+                mdg_out_free(&mout);
+            }
+            break;
+        }
+        if (ev->root && ev->root->ns &&
+            strcmp(ev->root->ns, "jabber:client") == 0 && ev->root->local &&
             strcmp(ev->root->local, "presence") == 0) {
             mdg_out out;
             size_t i;
@@ -1060,10 +1113,28 @@ static void mdg_conn_event(void *user, const xm_event *ev)
                                      out.items[i].stanza);
                 }
                 if (mdg_presence_session_status(&srv->presence, c->session,
-                                                &now_avail, &now_prio) &&
-                    !was_avail && now_avail && now_prio >= 0) {
-                    c->offline_drain = 1;
-                    c->needs_drive = 1;
+                                                &now_avail, &now_prio)) {
+                    if (!was_avail && now_avail && now_prio >= 0) {
+                        c->offline_drain = 1;
+                        c->needs_drive = 1;
+                    }
+                    if (was_avail && !now_avail) {
+                        mdg_out mout;
+
+                        memset(&mout, 0, sizeof mout);
+                        if (mdg_muc_session_leave_all(
+                                &srv->muc, c->session, &mout) != 0) {
+                            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                                    "muc leave handling failed");
+                        } else {
+                            for (i = 0; i < mout.count; i++) {
+                                mdg_conn_deliver(
+                                    (mdg_conn *)mout.items[i].conn,
+                                    mout.items[i].stanza);
+                            }
+                        }
+                        mdg_out_free(&mout);
+                    }
                 }
             }
             mdg_out_free(&out);
@@ -1364,6 +1435,18 @@ static void mdg_server_start_shutdown(mdg_server *srv)
         xp_listener_free(srv->listener);
         srv->listener = NULL;
     }
+    {
+        mdg_out out;
+        size_t i;
+
+        memset(&out, 0, sizeof out);
+        mdg_muc_shutdown(&srv->muc, &out);
+        for (i = 0; i < out.count; i++) {
+            mdg_conn_deliver((mdg_conn *)out.items[i].conn,
+                             out.items[i].stanza);
+        }
+        mdg_out_free(&out);
+    }
     for (c = srv->conns; c; c = c->next) {
         if (c->xm && !c->xm_closed) {
             xm_status st;
@@ -1432,6 +1515,32 @@ static void mdg_server_on_timer(mdg_server *srv, const xp_io_completion *cpl)
         mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
                 "shutdown deadline reached; closing remaining connections");
         mdg_server_force_close_all(srv);
+    } else if (tn->kind == MDG_TIMER_MUC) {
+        srv->muc_timer = NULL;
+        if (!srv->stopping) {
+            mdg_out out;
+            size_t i;
+            int64_t now = (int64_t)xp_wall_ms();
+
+            memset(&out, 0, sizeof out);
+            if (mdg_muc_sweep(&srv->muc, now, &out) == 0) {
+                for (i = 0; i < out.count; i++) {
+                    mdg_conn_deliver((mdg_conn *)out.items[i].conn,
+                                     out.items[i].stanza);
+                }
+            } else {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT, "muc sweep failed");
+            }
+            mdg_out_free(&out);
+            if (srv->loop && !srv->stopping) {
+                srv->muc_timer_node.kind = MDG_TIMER_MUC;
+                srv->muc_timer_node.owner = srv;
+                srv->muc_timer = xp_io_timer_add(
+                    srv->loop,
+                    xp_io_now_ms(srv->loop) + MDG_MUC_SWEEP_INTERVAL_MS,
+                    &srv->muc_timer_node);
+            }
+        }
     }
 }
 
@@ -1545,6 +1654,12 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
     mdg_router_init(&srv->router, srv->registry, srv->cfg.domain);
     mdg_roster_init(&srv->roster, store, srv->registry, srv->cfg.domain);
     mdg_mam_init(&srv->mam, store);
+    mdg_muc_init(&srv->muc, store, &srv->mam, srv->cfg.domain,
+                 srv->cfg.has_muc_domain ? srv->cfg.muc_domain : NULL);
+    if (srv->cfg.has_muc_domain && mdg_muc_restore(&srv->muc) != 0) {
+        mdg_srv_set_err(err, err_cap, "cannot restore MUC rooms");
+        goto fail;
+    }
     mdg_presence_init(&srv->presence, store, db, srv->registry, &srv->roster,
                       srv->cfg.domain);
     mdg_roster_set_presence(&srv->roster, &srv->presence);
@@ -1634,6 +1749,11 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
         mdg_srv_set_err(err, err_cap, "cannot start accepting connections");
         goto fail;
     }
+    srv->muc_timer_node.kind = MDG_TIMER_MUC;
+    srv->muc_timer_node.owner = srv;
+    srv->muc_timer = xp_io_timer_add(
+        srv->loop, xp_io_now_ms(srv->loop) + MDG_MUC_SWEEP_INTERVAL_MS,
+        &srv->muc_timer_node);
     return srv;
 
 fail:
@@ -1700,6 +1820,10 @@ void mdg_server_destroy(mdg_server *srv)
         xp_io_timer_cancel(srv->loop, srv->drain_timer);
         srv->drain_timer = NULL;
     }
+    if (srv->muc_timer && srv->loop) {
+        xp_io_timer_cancel(srv->loop, srv->muc_timer);
+        srv->muc_timer = NULL;
+    }
     if (srv->loop) {
         xp_io_destroy(srv->loop);
         srv->loop = NULL;
@@ -1707,6 +1831,7 @@ void mdg_server_destroy(mdg_server *srv)
     while (srv->conns != NULL) {
         mdg_conn_free(srv->conns);
     }
+    mdg_muc_destroy(&srv->muc);
     mdg_presence_destroy(&srv->presence);
     if (srv->registry) {
         mdg_registry_destroy(srv->registry);

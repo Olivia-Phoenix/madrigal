@@ -43,7 +43,16 @@ are linked PRIVATE.
   `query` search with `jabber:x:data` filters + RSM + `flip-page`, form
   discovery and archive-metadata `get`s, `<result>`/`<forwarded>`/`<delay>`
   messages and `<fin>`, 48 KiB response cap with paging-aware truncation;
-  dispatched before roster for `urn:xmpp:mam:2` `query`/`metadata` children),
+  dispatched before roster for `urn:xmpp:mam:2` `query`/`metadata` children;
+  user-archive form includes `include-groupchat`; room-archive entry
+  `mdg_mam_handle_archive` takes the archive id, wire `from` and room mode),
+  `mdg_muc.[ch]` (XEP-0045 core MUC slice: RAM rooms/occupants over the
+  persistence room store, locked-room lifecycle with 60 s sweep timer,
+  presence join/create/leave/nick change, owner `muc#owner` config and
+  destroy, admin `muc#admin` lists and moderation deltas, groupchat
+  reflection with room archive + per-bare user-archive mirrors, subject
+  changes, room MAM delegation to `mdg_mam_handle_archive` after access
+  checks, session-end leave-all and shutdown 332 presences),
   `mdg_presence.[ch]` (RAM-only per-session presence state, RFC 6121 presence
   rules and Appendix A subscription transitions, pending re-delivery, removal
   side effects, directed target list with geometric vector growth and a hashed
@@ -84,10 +93,11 @@ are linked PRIVATE.
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
   `run-tests.ps1` (`madrigal` is the last runner item).
-- **Tests (17):** `mdg_settings`, `mdg_auth`, `mdg_cli_it`, `mdg_jid`,
+- **Tests (19):** `mdg_settings`, `mdg_auth`, `mdg_cli_it`, `mdg_jid`,
   `mdg_stanza`, `mdg_registry`, `mdg_roster`, `mdg_presence`, `mdg_message`,
-  `mdg_router`, `mdg_mam`, `mdg_server_it`, `mdg_routing_it`, `mdg_roster_it`,
-  `mdg_presence_it`, `mdg_message_it`, `mdg_mam_it`.
+  `mdg_router`, `mdg_mam`, `mdg_muc`, `mdg_server_it`, `mdg_routing_it`,
+  `mdg_roster_it`, `mdg_presence_it`, `mdg_message_it`, `mdg_mam_it`,
+  `mdg_muc_it`.
   Integration tests spawn `madrigald` over loopback with temp auth +
   `madrigal_db` databases and the cert fixtures.
 - **Config (`key = value`, `--config PATH` required, no default paths):**
@@ -95,8 +105,10 @@ are linked PRIVATE.
   and `madrigal_db` (persistence DB path opened via
   `xmp_sqlite_open_with_sync`, schema v4); optional `listen` (default
   `*:5222`; forms `PORT`, `*:PORT`, `HOST:PORT`, `[IPv6]:PORT`; port 0
-  allowed), `crl`, `db_sync` (`full` default, or `normal` WAL synchronous mode
-  for `madrigal_db`), `log_level` (`error|warn|info|debug`, default `info`).
+  allowed), `crl`, `muc_domain` (optional; canonicalized domain that must
+  differ from `domain`; absent disables MUC entirely), `db_sync` (`full`
+  default, or `normal` WAL synchronous mode for `madrigal_db`), `log_level`
+  (`error|warn|info|debug`, default `info`).
   `#`/`;` full-line comments,
   lowercase keys; unknown/duplicate keys and missing required values are errors;
   relative paths (`auth_db`, `madrigal_db`, cert/key/ca/crl) resolve against the
@@ -105,9 +117,11 @@ are linked PRIVATE.
   startup order: config resolve (server mode requires `cert`/`key`/`ca` then
   `madrigal_db`), auth DB open + readiness (default domain matches configured
   canonical domain and `xa_has_active_admin`), persistence store open (failure
-  -> `cannot open madrigal db '<path>' (status <n>)` on stderr, exit 1), TLS
-  material and listeners, info log `domain <d>, auth db <auth>, madrigal db
-  <path>`, then one `listening on <addr>:<port>` line per bound address.
+  -> `cannot open madrigal db '<path>' (status <n>)` on stderr, exit 1), MUC
+  restore when `muc_domain` is set (failure -> `cannot restore MUC rooms`),
+  TLS material and listeners plus the MUC sweep timer, info log
+  `domain <d>, auth db <auth>, madrigal db <path>`, then one
+  `listening on <addr>:<port>` line per bound address.
 - **CLI:** `madrigald --config PATH` / `madrigald run --config PATH`;
   `madrigald bootstrap --config PATH --jid JID`;
   `madrigald account add|password --config PATH --actor JID --jid JID`;
@@ -324,9 +338,11 @@ are linked PRIVATE.
   `submit` form (required hidden `FORM_TYPE`=`urn:xmpp:mam:2`; fields `with`
   bare JID only, `start`/`end` XEP-0082 DateTime as UTC ms with `end`
   inclusive mapped to the store's exclusive bound as `+1 ms`, `after-id`,
-  `before-id`, `ids` multi-value; unknown/duplicate field,
-  `include-groupchat`, malformed values -> `bad-request`; `field/@type`
-  ignored), optional RSM `set` (`max` digits clamped to 1000, default 50;
+  `before-id`, `ids` multi-value, `include-groupchat` boolean
+  `true`/`1`/`false`/`0` case-insensitive, one value, default exclude; unknown/
+  duplicate field, invalid `include-groupchat` value, malformed values ->
+  `bad-request`; `field/@type` ignored), optional RSM `set` (`max` digits
+  clamped to 1000, default 50;
   `after`; `before` UID or empty last page; after+before -> `bad-request`),
   optional empty `<flip-page/>`; `xmp_page` `XMP_NOT_FOUND`/malformed UID ->
   `cancel`/`item-not-found`, other failures -> `wait`/`internal-server-error`.
@@ -341,11 +357,67 @@ are linked PRIVATE.
   `set` carries `<first>`/`<last>` of the emitted rows or is empty; no
   `count`/`index`; `queryid` echoed verbatim on results and fin. `iq get` with
   empty `query` returns the discovery form (`with`, `start`, `end`,
-  `before-id`, `after-id`, `ids` with open xdata-validate); `iq get` with empty
+  `before-id`, `after-id`, `ids` with open xdata-validate, and
+  `include-groupchat` boolean for the user archive only); `iq get` with empty
   `metadata` returns empty `<metadata/>` or `<start>`/`<end>` from
   `xmp_bounds` (id + UTC seconds timestamp); `set` `metadata` and `get` query
   with children/`queryid` or metadata attrs/children -> `bad-request`. Pending
-  offline rows appear as ordinary rows.
+  offline rows appear as ordinary rows. Room-archive MAM IQs (`to` = room bare
+  in `muc_domain`, single child `query` or `metadata` in `urn:xmpp:mam:2`) are
+  dispatched from `mdg_muc` before the owner/admin fallbacks: room must exist
+  and be active in RAM (locked/nonexistent -> `cancel`/`item-not-found`);
+  requester affiliation is read in a read txn and `outcast` or
+  (`membersonly` and not member/admin/owner) -> `auth`/`forbidden`; on success
+  the live room archive `<room bare>#<generation>` is queried with
+  `include-groupchat=XMP_GC_NONE`, the `include-groupchat` form field is
+  rejected (`bad-request`), results/fin/error IQ `from` is the room bare and
+  `to` is the sender full, and discovery/metadata return the room-archive form
+  (without `include-groupchat`) and bounds; all other MAM rules are unchanged.
+  Room form-discovery/metadata share the same access check.
+  MUC (XEP-0045 core slice; only when `muc_domain` is configured; bound
+  `jabber:client` presence/message/IQ whose `to` parses into `muc_domain` is
+  dispatched to `mdg_muc` before the existing presence/message/router paths,
+  so with `muc_domain` absent existing remote-domain routing is unchanged):
+  rooms and occupants live in RAM over the persistence room store (room config
+  fields, affiliations, live generation archive `<room bare>#<n>`). Startup
+  sweeps expired locked rows, destroys leftover non-persistent active rooms and
+  restores persistent active rooms; a repeating 60 s timer sweeps expired
+  locked rooms (owner receives destroy-unavailable). Join/create via available
+  presence to `<room>@<muc_domain>/<nick>` with `<x
+  xmlns='http://jabber.org/protocol/muc'>` (only `history` child allowed): a
+  new room starts locked with the creator as owner (self presence 110+201,
+  jid when visible); while locked only its occupant owner is addressable
+  (others `cancel`/`item-not-found`); instant room by empty `muc#owner`
+  submit; config fields persistentroom, membersonly, moderatedroom,
+  changesubject, whois (`moderators`/`anyone`), maxusers (default 100, cap
+  1000), roomname, roomdesc (roomname/desc stored only when non-empty); owner
+  config get/form/submit/cancel/destroy; locked rooms are destroyed on owner
+  leave/cancel/destroy/disconnect (owner gets destroy-unavailable); joining
+  existing room sends existing occupants' presences, self presence 110 (+100
+  when `whois=anyone`), joiner presence to others, then subject message (with
+  delay when set); nick change 303/110, leave/global unavailable/disconnect
+  leave rooms, non-persistent active room destroyed on last leave, members-only
+  rejects non-members with `registration-required`, outcast join forbidden,
+  moderated-room members are visitors until voiced. Groupchat body messages
+  are stripped of client `stanza-id`/`muc#user`, get a room `stanza-id`, are
+  archived in the room archive (non-anonymous `<x muc#user><item jid=/>`
+  appended when `whois=anyone`) and mirrored per distinct occupant bare in
+  user archives (leaf `stanza-id`), delivered to every occupant with their
+  leaf id and sender's own copy; subject changes (moderator or changesubject
+  participant; visitor refused) broadcast with room `stanza-id` and archive
+  without mirrors. `muc#admin` get lists (affiliation lists sorted by jid;
+  role lists from RAM) and set deltas (1..64 uniform role or affiliation items,
+  whole set validated before mutation, hierarchy owner>admin>member>none,
+  outcast bans, role changes with actor/reason and 110/307/301 codes, result
+  IQ before remaining outputs, atomic rejection; self-ban/self-kick and
+  last-owner conflicts). Session end and global unavailable leave all rooms;
+  graceful shutdown queues 332 self-unavailables on occupants before closing
+  streams, and later leave-all calls are no-ops while shutting down. IQ errors
+  from room bare (or raw target) echo id+payload; presence/message errors from
+  the addressed room/occupant JID echo id only via existing error builders;
+  limits: lock timeout 300000 ms, sweep interval 60000 ms, max occupants 1000,
+  groupchat/room IQ serialized cap 32768 bytes, room text 1024 bytes, admin
+  batch 64.
   SIGINT/SIGTERM or Windows console control triggers graceful stop (drain to
   close completions within 2 s, destroy server, close persistence store and auth
   DB, exit 0). Limits: localpart/domain/resource/path 1024, JID 3073; roster
@@ -374,9 +446,13 @@ are linked PRIVATE.
   `../Research/2026-12-27-madrigal-messaging-plan.md`);
   `../Research/2026-12-28-madrigal-mam-design.md` (XEP-0313 MAM query, form
   discovery and archive metadata, now implemented; plan
-  `../Research/2026-12-28-madrigal-mam-plan.md`).
-  Still later: MAM preferences and `include-groupchat`/disco advertisement,
-  MUC, S2S, disco, virtual hosting, EXTERNAL/mTLS,
+  `../Research/2026-12-28-madrigal-mam-plan.md`);
+  `../Research/2026-12-28-madrigal-muc-design.md` (core MUC slice, room
+  archive MAM and user `include-groupchat`, now implemented; plan
+  `../Research/2026-12-28-madrigal-muc-plan.md`).
+  Still later: MAM preferences and disco advertisement, MUC invitations/PMs/
+  passwords/registration/history/status propagation/admin orphan tools, S2S,
+  disco, virtual hosting, EXTERNAL/mTLS,
   self-registration, config-in-DB, SM resumption, roster versioning,
   pre-approval, offline presence, worker pool, io_uring/IOCP backends,
   client/admin tool, fuzzing, packaging, policy enforcement.

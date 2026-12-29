@@ -769,7 +769,6 @@ static int join_create(mdg_muc *m, const mdg_session *sender,
     xmp_status st;
     mdg_muc_room *r;
     muc_config cfg;
-    mdg_muc_occupant *self;
     const int create_codes[2] = { 110, 201 };
     const char *id_attr = mdg_sp_attr(root, "id");
     int rc = -1;
@@ -886,7 +885,6 @@ static int join_create(mdg_muc *m, const mdg_session *sender,
                                  "internal-server-error",
                                  "muc occupant allocation failed");
         }
-        self = &r->occ[0];
         {
             char from[MDG_JID_MAX + 4];
             muc_presence_spec sp;
@@ -908,7 +906,6 @@ static int join_create(mdg_muc *m, const mdg_session *sender,
                 return -1;
             }
         }
-        (void)self;
         mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "created room %s",
                 r->bare);
         return 0;
@@ -1411,9 +1408,9 @@ static int leave_room(mdg_muc *m, const mdg_session *sender,
             mdg_out_free(out);
             return -1;
         }
-        room_drop_index(m, room_find_index(m, r->bare));
         mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT,
                 "destroyed locked room %s", r->bare);
+        room_drop_index(m, room_find_index(m, r->bare));
         return 0;
     }
 
@@ -2721,9 +2718,9 @@ static int handle_owner_destroy(mdg_muc *m, mdg_muc_room *r,
         mdg_out_free(out);
         return -1;
     }
-    room_drop_index(m, room_find_index(m, r->bare));
     mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "destroyed room %s",
             r->bare);
+    room_drop_index(m, room_find_index(m, r->bare));
     return 0;
 
 bad:
