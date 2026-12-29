@@ -14,6 +14,8 @@
 #define MDG_MAM_PAGE_MAX_DEFAULT 50u
 #define MDG_MAM_PAGE_LIMIT_MAX 1000u
 #define MDG_MAM_RESPONSE_XML_MAX 49152u
+#define MDG_MAM_PREFS_MAX_JIDS 64u
+#define MDG_MAM_PREFS_XML_MAX 32768u
 
 typedef struct mdg_mam {
     xmp_persistence *store;
@@ -21,8 +23,8 @@ typedef struct mdg_mam {
 
 void mdg_mam_init(mdg_mam *m, xmp_persistence *store);
 
-/* 1 when iq has a direct child query or metadata in MDG_MAM_NS; else 0
- * (including NULL / missing children). */
+/* 1 when iq has a direct child query, metadata or prefs in MDG_MAM_NS; else
+ * 0 (including NULL / missing children). */
 int mdg_mam_is_request(const sp_node *iq);
 
 /* Appends result/error stanzas for sender to out (zeroed on entry).

@@ -43,7 +43,8 @@ are linked PRIVATE.
   `query` search with `jabber:x:data` filters + RSM + `flip-page`, form
   discovery and archive-metadata `get`s, `<result>`/`<forwarded>`/`<delay>`
   messages and `<fin>`, 48 KiB response cap with paging-aware truncation;
-  dispatched before roster for `urn:xmpp:mam:2` `query`/`metadata` children;
+  XEP-0441 `<prefs/>` get/set backed by `xmp_mam_prefs_get/set`; dispatched
+  before roster for `urn:xmpp:mam:2` `query`/`metadata`/`prefs` children;
   user-archive form includes `include-groupchat`; room-archive entry
   `mdg_mam_handle_archive` takes the archive id, wire `from` and room mode),
   `mdg_muc.[ch]` (XEP-0045 core MUC slice: RAM rooms/occupants over the
@@ -103,7 +104,7 @@ are linked PRIVATE.
 - **Config (`key = value`, `--config PATH` required, no default paths):**
   required `domain` and `auth_db`; the server also requires `cert`, `key`, `ca`
   and `madrigal_db` (persistence DB path opened via
-  `xmp_sqlite_open_with_sync`, schema v4); optional `listen` (default
+  `xmp_sqlite_open_with_sync`, schema v5); optional `listen` (default
   `*:5222`; forms `PORT`, `*:PORT`, `HOST:PORT`, `[IPv6]:PORT`; port 0
   allowed), `crl`, `muc_domain` (optional; canonicalized domain that must
   differ from `domain`; absent disables MUC entirely), `db_sync` (`full`
@@ -330,8 +331,8 @@ are linked PRIVATE.
   at info, successful changes/pushes at debug, store/budget failures at
   error); fatal startup errors go to stderr and exit 1.
   MAM (XEP-0313, requester's own bare-JID archive; server-addressed IQ with a
-  single child `query` or `metadata` in `urn:xmpp:mam:2` is dispatched to
-  `mdg_mam_handle` before the roster fallback; a MAM child plus extra IQ
+  single child `query`, `metadata` or `prefs` in `urn:xmpp:mam:2` is dispatched
+  to `mdg_mam_handle` before the roster fallback; a MAM child plus extra IQ
   children -> `modify`/`bad-request`, `node` attr -> `cancel`/`item-not-found`,
   other attrs/children -> `bad-request`): `iq set` with `query` searches via
   `xmp_page` (read txn closed before building): optional `jabber:x:data`
@@ -361,8 +362,33 @@ are linked PRIVATE.
   `include-groupchat` boolean for the user archive only); `iq get` with empty
   `metadata` returns empty `<metadata/>` or `<start>`/`<end>` from
   `xmp_bounds` (id + UTC seconds timestamp); `set` `metadata` and `get` query
-  with children/`queryid` or metadata attrs/children -> `bad-request`. Pending
-  offline rows appear as ordinary rows. Room-archive MAM IQs (`to` = room bare
+  with children/`queryid` or metadata attrs/children -> `bad-request`.
+  XEP-0441 MAM preferences: a single `<prefs xmlns='urn:xmpp:mam:2'>` child is
+  handled before archive dispatch (`prefs` plus any other IQ child keeps
+  `mam iq must have exactly one child`; room MAM still accepts only
+  `query`/`metadata`). `get` requires an empty `<prefs/>` (no attrs, children
+  or text) and returns `<iq type='result'>` with `from` = sender bare, `to` =
+  sender full, id echoed, `<prefs default=...>` with `<always>` and `<never>`
+  always present (sorted canonical `<jid>` children; absent row = `always`
+  with empty lists). `set` requires `default='always'|'never'|'roster'` and at
+  most one `<always>`/`<never>` (each no attrs, zero or more `<jid>` children;
+  missing = empty); `<jid>` has no attrs/children and its text is parsed with
+  `mdg_jid_parse` (canonical bare `local@domain`, or full when a resource is
+  present; empty/malformed/domain-only/child-bearing -> `bad-request`);
+  duplicates within a list collapse; > 64 distinct per list
+  (`MDG_MAM_PREFS_MAX_JIDS`) and the same canonical JID in both lists ->
+  `bad-request`; non-whitespace text at prefs/always/never level or any other
+  child/namespace/duplicate list/attr -> `bad-request`. One write txn calls
+  `xmp_mam_prefs_set`, builds the canonical response `<prefs>` and measures it
+  against `MDG_MAM_PREFS_XML_MAX` (32768) inside the transaction (over ->
+  rollback + `cancel`/`resource-constraint`), commits, then emits the result;
+  a get whose stored prefs exceed the budget answers `wait`/
+  `internal-server-error` with an error log, never a partial result. Parse
+  attrs/children rules also apply to `get`; malformed -> `modify`/`bad-request`,
+  store/allocation failures -> `wait`/`internal-server-error`, with `from` =
+  sender bare, `to` = sender full, id and payload echoed; successes log at
+  debug, rejects at info, store/budget failures at error. Pending offline rows
+  appear as ordinary rows. Room-archive MAM IQs (`to` = room bare
   in `muc_domain`, single child `query` or `metadata` in `urn:xmpp:mam:2`) are
   dispatched from `mdg_muc` before the owner/admin fallbacks: room must exist
   and be active in RAM (locked/nonexistent -> `cancel`/`item-not-found`);
@@ -422,7 +448,9 @@ are linked PRIVATE.
   close completions within 2 s, destroy server, close persistence store and auth
   DB, exit 0). Limits: localpart/domain/resource/path 1024, JID 3073; roster
   name/group raw max 1024 bytes, groups max 64, serialized item max 8192 bytes,
-  roster query max 32768 bytes; presence max serialized stanza 32768 bytes
+  roster query max 32768 bytes; MAM preferences max 64 JIDs per list
+  (`MDG_MAM_PREFS_MAX_JIDS`), serialized prefs max 32768 bytes
+  (`MDG_MAM_PREFS_XML_MAX`); presence max serialized stanza 32768 bytes
   (`MDG_PRESENCE_XML_MAX`), directed targets max `directed_max` per resource
   (default `MDG_PRESENCE_DIRECTED_MAX` 1024); message max normalized stanza
   32768 bytes (`MDG_MESSAGE_XML_MAX`, before fixed server stanza-id/delay
@@ -450,7 +478,11 @@ are linked PRIVATE.
   `../Research/2026-12-28-madrigal-muc-design.md` (core MUC slice, room
   archive MAM and user `include-groupchat`, now implemented; plan
   `../Research/2026-12-28-madrigal-muc-plan.md`).
-  Still later: MAM preferences and disco advertisement, MUC invitations/PMs/
+  MAM preferences and service discovery slice:
+  `../Research/2026-12-29-madrigal-mam-prefs-disco-design.md` (XEP-0441
+  preferences IQ handling, now implemented).
+  Still later: archiving application of MAM preferences and disco
+  advertisement, MUC invitations/PMs/
   passwords/registration/history/status propagation/admin orphan tools, S2S,
   disco, virtual hosting, EXTERNAL/mTLS,
   self-registration, config-in-DB, SM resumption, roster versioning,

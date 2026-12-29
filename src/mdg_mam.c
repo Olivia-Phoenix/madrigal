@@ -1333,6 +1333,466 @@ static int handle_metadata_get(mdg_mam *m, const mdg_session *sender,
     return 0;
 }
 
+/* ---- MAM preferences (XEP-0441) ----------------------------------------- */
+
+typedef struct {
+    xmp_mam_default default_pref;
+    char *always[MDG_MAM_PREFS_MAX_JIDS];
+    size_t always_count;
+    char *never[MDG_MAM_PREFS_MAX_JIDS];
+    size_t never_count;
+} prefs_spec;
+
+enum { PREFS_PARSE_OK = 0, PREFS_PARSE_BAD = 1, PREFS_PARSE_ALLOC = -1 };
+
+static void prefs_spec_free(prefs_spec *s)
+{
+    size_t i;
+
+    for (i = 0; i < s->always_count; i++) {
+        free(s->always[i]);
+    }
+    for (i = 0; i < s->never_count; i++) {
+        free(s->never[i]);
+    }
+    memset(s, 0, sizeof *s);
+}
+
+static int prefs_is_ws(const char *s)
+{
+    if (!s) {
+        return 1;
+    }
+    for (; *s; s++) {
+        if (*s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int prefs_list_add(char **items, size_t *count, const char *jid)
+{
+    size_t i;
+    char *copy;
+
+    for (i = 0; i < *count; i++) {
+        if (strcmp(items[i], jid) == 0) {
+            return PREFS_PARSE_OK;
+        }
+    }
+    if (*count >= MDG_MAM_PREFS_MAX_JIDS) {
+        return PREFS_PARSE_BAD;
+    }
+    copy = dup_str(jid);
+    if (!copy) {
+        return PREFS_PARSE_ALLOC;
+    }
+    items[(*count)++] = copy;
+    return PREFS_PARSE_OK;
+}
+
+static int prefs_parse_set(const sp_node *prefs, prefs_spec *out)
+{
+    const char *def = NULL;
+    int seen_always = 0;
+    int seen_never = 0;
+    size_t i;
+
+    if (prefs->attr_count > 0 && !prefs->attrs) {
+        return PREFS_PARSE_ALLOC;
+    }
+    for (i = 0; i < prefs->attr_count; i++) {
+        const sp_attr *a = &prefs->attrs[i];
+        const char *ans = a->ns ? a->ns : "";
+
+        if (ans[0] != '\0' || !a->local ||
+            strcmp(a->local, "default") != 0 || def) {
+            return PREFS_PARSE_BAD;
+        }
+        def = a->value;
+    }
+    if (!def) {
+        return PREFS_PARSE_BAD;
+    }
+    if (strcmp(def, "always") == 0) {
+        out->default_pref = XMP_MAM_DEFAULT_ALWAYS;
+    } else if (strcmp(def, "never") == 0) {
+        out->default_pref = XMP_MAM_DEFAULT_NEVER;
+    } else if (strcmp(def, "roster") == 0) {
+        out->default_pref = XMP_MAM_DEFAULT_ROSTER;
+    } else {
+        return PREFS_PARSE_BAD;
+    }
+    if (!prefs_is_ws(prefs->text)) {
+        return PREFS_PARSE_BAD;
+    }
+    if (prefs->child_count > 0 && !prefs->children) {
+        return PREFS_PARSE_ALLOC;
+    }
+    for (i = 0; i < prefs->child_count; i++) {
+        const sp_node *c = &prefs->children[i];
+        const char *cns = c->ns ? c->ns : "";
+        char **items;
+        size_t *count;
+        size_t j;
+
+        if (strcmp(cns, MDG_MAM_NS) != 0 || !c->local) {
+            return PREFS_PARSE_BAD;
+        }
+        if (strcmp(c->local, "always") == 0) {
+            if (seen_always) {
+                return PREFS_PARSE_BAD;
+            }
+            seen_always = 1;
+            items = out->always;
+            count = &out->always_count;
+        } else if (strcmp(c->local, "never") == 0) {
+            if (seen_never) {
+                return PREFS_PARSE_BAD;
+            }
+            seen_never = 1;
+            items = out->never;
+            count = &out->never_count;
+        } else {
+            return PREFS_PARSE_BAD;
+        }
+        if (c->attr_count != 0 || !prefs_is_ws(c->text)) {
+            return PREFS_PARSE_BAD;
+        }
+        if (c->child_count > 0 && !c->children) {
+            return PREFS_PARSE_ALLOC;
+        }
+        for (j = 0; j < c->child_count; j++) {
+            const sp_node *jn = &c->children[j];
+            const char *val;
+            mdg_jid jid;
+            int rc;
+
+            if (!jn->ns || strcmp(jn->ns, MDG_MAM_NS) != 0 || !jn->local ||
+                strcmp(jn->local, "jid") != 0) {
+                return PREFS_PARSE_BAD;
+            }
+            if (jn->attr_count != 0 || jn->child_count != 0) {
+                return PREFS_PARSE_BAD;
+            }
+            val = jn->text ? jn->text : "";
+            if (val[0] == '\0' || mdg_jid_parse(val, &jid) != MDG_JID_OK ||
+                !jid.has_localpart) {
+                return PREFS_PARSE_BAD;
+            }
+            rc = prefs_list_add(items, count,
+                                jid.has_resource ? jid.full : jid.bare);
+            if (rc != PREFS_PARSE_OK) {
+                return rc;
+            }
+        }
+    }
+    return PREFS_PARSE_OK;
+}
+
+static int prefs_jid_cmp(const void *a, const void *b)
+{
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+
+    return strcmp(sa, sb);
+}
+
+static void prefs_spec_sort(prefs_spec *s)
+{
+    if (s->always_count > 1) {
+        qsort(s->always, s->always_count, sizeof s->always[0],
+              prefs_jid_cmp);
+    }
+    if (s->never_count > 1) {
+        qsort(s->never, s->never_count, sizeof s->never[0], prefs_jid_cmp);
+    }
+}
+
+static int prefs_spec_overlap(const prefs_spec *s)
+{
+    size_t i;
+    size_t j;
+
+    for (i = 0; i < s->always_count; i++) {
+        for (j = 0; j < s->never_count; j++) {
+            if (strcmp(s->always[i], s->never[j]) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void prefs_spec_to_xmp(prefs_spec *s, xmp_mam_prefs *p)
+{
+    memset(p, 0, sizeof *p);
+    p->default_pref = s->default_pref;
+    p->always.items = s->always;
+    p->always.count = s->always_count;
+    p->never.items = s->never;
+    p->never.count = s->never_count;
+}
+
+static const char *prefs_default_str(xmp_mam_default d)
+{
+    switch (d) {
+    case XMP_MAM_DEFAULT_NEVER:
+        return "never";
+    case XMP_MAM_DEFAULT_ROSTER:
+        return "roster";
+    case XMP_MAM_DEFAULT_ALWAYS:
+    default:
+        return "always";
+    }
+}
+
+static int add_prefs_jid_list(sg_node *prefs, const char *name,
+                              char *const *items, size_t count)
+{
+    sg_node *list = node_new(MDG_MAM_NS, name);
+    size_t i;
+
+    if (!list) {
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        if (node_add_text_child(list, MDG_MAM_NS, "jid", items[i]) != 0) {
+            mdg_sg_free(list);
+            return -1;
+        }
+    }
+    if (node_add_child(prefs, list) != 0) {
+        mdg_sg_free(list);
+        return -1;
+    }
+    return 0;
+}
+
+static sg_node *build_prefs_node(const xmp_mam_prefs *p)
+{
+    sg_node *prefs = node_new(MDG_MAM_NS, "prefs");
+
+    if (!prefs) {
+        return NULL;
+    }
+    if (node_add_attr(prefs, "default", prefs_default_str(p->default_pref)) !=
+            0 ||
+        add_prefs_jid_list(prefs, "always", p->always.items,
+                           p->always.count) != 0 ||
+        add_prefs_jid_list(prefs, "never", p->never.items,
+                           p->never.count) != 0) {
+        mdg_sg_free(prefs);
+        return NULL;
+    }
+    return prefs;
+}
+
+static sg_node *build_prefs_result_iq(const sp_node *root,
+                                      const mdg_session *sender,
+                                      sg_node *prefs)
+{
+    sg_node *iq = iq_new("result", error_id(root), sender->bare, sender->full);
+
+    if (!iq) {
+        return NULL;
+    }
+    if (node_add_child(iq, prefs) != 0) {
+        mdg_sg_free(iq);
+        return NULL;
+    }
+    return iq;
+}
+
+static int handle_prefs_get(mdg_mam *m, const mdg_session *sender,
+                            const sp_node *root, const sp_node *prefs,
+                            mdg_out *out)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_mam_prefs pref;
+    bool found = false;
+    xmp_status st;
+    sg_node *prefs_node;
+    sg_node *iq;
+    int measure;
+
+    if (prefs->attr_count > 0 && !prefs->attrs) {
+        return -1;
+    }
+    if (prefs->attr_count != 0 || prefs->child_count != 0 ||
+        (prefs->text && prefs->text[0] != '\0')) {
+        return fail_with_error(out, sender, root, sender->bare, "modify",
+                               "bad-request", "mam prefs get malformed");
+    }
+    memset(&pref, 0, sizeof pref);
+    xmp_error_clear(&err);
+    st = xmp_read_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        log_store_error("prefs read begin", st);
+        return fail_with_error(out, sender, root, sender->bare, "wait",
+                               "internal-server-error", "mam prefs read failed");
+    }
+    st = xmp_mam_prefs_get(tx, sender->bare, &pref, &found, &err);
+    xmp_rollback(tx);
+    if (st != XMP_OK) {
+        xmp_mam_prefs_free(&pref);
+        log_store_error("prefs get", st);
+        return fail_with_error(out, sender, root, sender->bare, "wait",
+                               "internal-server-error", "mam prefs get failed");
+    }
+    prefs_node = build_prefs_node(&pref);
+    xmp_mam_prefs_free(&pref);
+    if (!prefs_node) {
+        return -1;
+    }
+    measure = mdg_sg_measure(prefs_node, MDG_MAM_PREFS_XML_MAX);
+    if (measure == 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_MAM_COMPONENT,
+                "stored mam prefs for %s exceed response budget",
+                sender->bare);
+        mdg_sg_free(prefs_node);
+        return fail_with_error(out, sender, root, sender->bare, "wait",
+                               "internal-server-error", "mam prefs too large");
+    }
+    if (measure < 0) {
+        mdg_sg_free(prefs_node);
+        return -1;
+    }
+    iq = build_prefs_result_iq(root, sender, prefs_node);
+    if (!iq) {
+        mdg_sg_free(prefs_node);
+        return -1;
+    }
+    if (mdg_out_add(out, sender->conn, iq) != 0) {
+        mdg_sg_free(iq);
+        mdg_out_free(out);
+        return -1;
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_MAM_COMPONENT, "serving mam prefs for %s",
+            sender->full);
+    return 0;
+}
+
+static int handle_prefs_set(mdg_mam *m, const mdg_session *sender,
+                            const sp_node *root, const sp_node *prefs,
+                            mdg_out *out)
+{
+    prefs_spec spec;
+    xmp_mam_prefs store_prefs;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_status st;
+    sg_node *prefs_node;
+    sg_node *iq;
+    int rc;
+    int measure;
+
+    memset(&spec, 0, sizeof spec);
+    rc = prefs_parse_set(prefs, &spec);
+    if (rc != PREFS_PARSE_OK) {
+        prefs_spec_free(&spec);
+        if (rc == PREFS_PARSE_ALLOC) {
+            mdg_log(MDG_LOG_ERROR, MDG_MAM_COMPONENT,
+                    "mam prefs parse allocation failed for %s", sender->bare);
+            return fail_with_error(out, sender, root, sender->bare, "wait",
+                                   "internal-server-error",
+                                   "mam prefs parse failed");
+        }
+        return fail_with_error(out, sender, root, sender->bare, "modify",
+                               "bad-request", "mam prefs malformed");
+    }
+    prefs_spec_sort(&spec);
+    if (prefs_spec_overlap(&spec)) {
+        prefs_spec_free(&spec);
+        return fail_with_error(out, sender, root, sender->bare, "modify",
+                               "bad-request", "mam prefs jid overlap");
+    }
+    prefs_spec_to_xmp(&spec, &store_prefs);
+    xmp_error_clear(&err);
+    st = xmp_write_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        prefs_spec_free(&spec);
+        log_store_error("prefs write begin", st);
+        return fail_with_error(out, sender, root, sender->bare, "wait",
+                               "internal-server-error",
+                               "mam prefs write failed");
+    }
+    st = xmp_mam_prefs_set(tx, sender->bare, &store_prefs, &err);
+    if (st != XMP_OK) {
+        xmp_rollback(tx);
+        prefs_spec_free(&spec);
+        log_store_error("prefs set", st);
+        return fail_with_error(out, sender, root, sender->bare, "wait",
+                               "internal-server-error", "mam prefs set failed");
+    }
+    prefs_node = build_prefs_node(&store_prefs);
+    if (!prefs_node) {
+        xmp_rollback(tx);
+        prefs_spec_free(&spec);
+        return -1;
+    }
+    measure = mdg_sg_measure(prefs_node, MDG_MAM_PREFS_XML_MAX);
+    if (measure == 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_MAM_COMPONENT,
+                "mam prefs response for %s exceeds budget", sender->bare);
+        mdg_sg_free(prefs_node);
+        xmp_rollback(tx);
+        prefs_spec_free(&spec);
+        return fail_with_error(out, sender, root, sender->bare, "cancel",
+                               "resource-constraint", "mam prefs too large");
+    }
+    if (measure < 0) {
+        mdg_sg_free(prefs_node);
+        xmp_rollback(tx);
+        prefs_spec_free(&spec);
+        return -1;
+    }
+    iq = build_prefs_result_iq(root, sender, prefs_node);
+    if (!iq) {
+        mdg_sg_free(prefs_node);
+        xmp_rollback(tx);
+        prefs_spec_free(&spec);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    st = xmp_commit(tx, &err);
+    if (st != XMP_OK) {
+        mdg_sg_free(iq);
+        prefs_spec_free(&spec);
+        log_store_error("prefs commit", st);
+        return fail_with_error(out, sender, root, sender->bare, "wait",
+                               "internal-server-error",
+                               "mam prefs commit failed");
+    }
+    prefs_spec_free(&spec);
+    if (mdg_out_add(out, sender->conn, iq) != 0) {
+        mdg_sg_free(iq);
+        mdg_out_free(out);
+        return -1;
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_MAM_COMPONENT, "updated mam prefs for %s",
+            sender->full);
+    return 0;
+}
+
+static int handle_prefs(mdg_mam *m, const mdg_session *sender,
+                        const sp_node *root, const sp_node *prefs,
+                        mdg_out *out)
+{
+    const char *type = mdg_sp_attr(root, "type");
+
+    if (!type || (strcmp(type, "get") != 0 && strcmp(type, "set") != 0)) {
+        return fail_with_error(out, sender, root, sender->bare, "modify",
+                               "bad-request", "unsupported iq type");
+    }
+    if (strcmp(type, "get") == 0) {
+        return handle_prefs_get(m, sender, root, prefs, out);
+    }
+    return handle_prefs_set(m, sender, root, prefs, out);
+}
+
 void mdg_mam_init(mdg_mam *m, xmp_persistence *store)
 {
     if (!m) {
@@ -1353,7 +1813,8 @@ int mdg_mam_is_request(const sp_node *iq)
 
         if (c->ns && strcmp(c->ns, MDG_MAM_NS) == 0 && c->local &&
             (strcmp(c->local, "query") == 0 ||
-             strcmp(c->local, "metadata") == 0)) {
+             strcmp(c->local, "metadata") == 0 ||
+             strcmp(c->local, "prefs") == 0)) {
             return 1;
         }
     }
@@ -1465,6 +1926,12 @@ int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
     memset(out, 0, sizeof *out);
     if (!m || !m->store || !sender || !root) {
         return -1;
+    }
+    if (root->child_count == 1 && root->children &&
+        root->children[0].ns && root->children[0].local &&
+        strcmp(root->children[0].ns, MDG_MAM_NS) == 0 &&
+        strcmp(root->children[0].local, "prefs") == 0) {
+        return handle_prefs(m, sender, root, &root->children[0], out);
     }
     return mdg_mam_handle_archive(m, sender, root, sender->bare, sender->bare,
                                   false, out);

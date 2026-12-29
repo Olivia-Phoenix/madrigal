@@ -1864,6 +1864,442 @@ static void test_metadata(void)
     fixture_destroy(&f);
 }
 
+/* ---- MAM preferences ---------------------------------------------------- */
+
+static void check_jid_list(const sg_node *prefs, const char *list_name,
+                           const char *const *expected, size_t expected_n)
+{
+    const sg_node *list = sg_child(prefs, MDG_MAM_NS, list_name);
+
+    CHECK(list != NULL);
+    if (!list) {
+        return;
+    }
+    CHECK(list->attr_count == 0);
+    CHECK(list->child_count == expected_n);
+    if (list->child_count == expected_n) {
+        size_t i;
+
+        for (i = 0; i < expected_n; i++) {
+            const sg_node *j = &list->children[i];
+
+            CHECK_STR(j->ns, MDG_MAM_NS);
+            CHECK_STR(j->local, "jid");
+            CHECK(j->attr_count == 0);
+            CHECK(j->child_count == 0);
+            CHECK_STR(j->text, expected[i]);
+        }
+    }
+}
+
+static void check_prefs_result(const mdg_out *out, const mdg_session *sender,
+                               const char *id, const char *def,
+                               const char *const *always, size_t always_n,
+                               const char *const *never, size_t never_n)
+{
+    const sg_node *root;
+    const sg_node *prefs;
+
+    CHECK(out->count == 1);
+    if (out->count != 1) {
+        return;
+    }
+    CHECK(out->items[0].conn == sender->conn);
+    root = out->items[0].stanza;
+    check_iq_full(root, "result", id, sender->bare, sender->full);
+    if (!root) {
+        return;
+    }
+    CHECK(root->child_count == 1);
+    prefs = sg_child(root, MDG_MAM_NS, "prefs");
+    CHECK(prefs != NULL);
+    if (!prefs) {
+        return;
+    }
+    CHECK(prefs->attr_count == 1);
+    CHECK_STR(sg_attr_val(prefs, "default"), def);
+    CHECK(prefs->child_count == 2);
+    if (prefs->child_count == 2) {
+        CHECK_STR(prefs->children[0].ns, MDG_MAM_NS);
+        CHECK_STR(prefs->children[0].local, "always");
+        CHECK_STR(prefs->children[1].ns, MDG_MAM_NS);
+        CHECK_STR(prefs->children[1].local, "never");
+    }
+    check_jid_list(prefs, "always", always, always_n);
+    check_jid_list(prefs, "never", never, never_n);
+}
+
+static void test_prefs_get_default(void)
+{
+    fixture f;
+    mdg_out out;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='p1' from='alice@example.test/r1' "
+                     "to='alice@example.test'>"
+                     "<prefs xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    check_prefs_result(&out, &f.alice_r1, "p1", "always", NULL, 0, NULL, 0);
+    mdg_out_free(&out);
+    fixture_destroy(&f);
+}
+
+static void test_prefs_set_roundtrip_and_get(void)
+{
+    fixture f;
+    mdg_out out;
+    static const char *const always1[] = {
+        "romeo@example.test/R2", "z@example.test"};
+    static const char *const never1[] = {"montague@example.test"};
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='set' id='s1'>"
+                     "<prefs xmlns='urn:xmpp:mam:2' default='roster'>"
+                     "<always><jid>z@EXAMPLE.test</jid>"
+                     "<jid>romeo@example.test/R2</jid></always>"
+                     "<never><jid>montague@example.test</jid></never>"
+                     "</prefs></iq>",
+                     &out) == 0);
+    check_prefs_result(&out, &f.alice_r1, "s1", "roster", always1, 2,
+                       never1, 1);
+    mdg_out_free(&out);
+
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='g1'>"
+                     "<prefs xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    check_prefs_result(&out, &f.alice_r1, "g1", "roster", always1, 2,
+                       never1, 1);
+    mdg_out_free(&out);
+
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='set' id='s2'>"
+                     "<prefs xmlns='urn:xmpp:mam:2' default='never'/>"
+                     "</iq>",
+                     &out) == 0);
+    check_prefs_result(&out, &f.alice_r1, "s2", "never", NULL, 0, NULL, 0);
+    mdg_out_free(&out);
+
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='g2'>"
+                     "<prefs xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    check_prefs_result(&out, &f.alice_r1, "g2", "never", NULL, 0, NULL, 0);
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
+static void test_prefs_set_canonical_collapse(void)
+{
+    fixture f;
+    mdg_out out;
+    static const char *const exp[] = {"a@example.test"};
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='set' id='c1'>"
+                     "<prefs xmlns='urn:xmpp:mam:2' default='always'>\n"
+                     "  <always>\n"
+                     "    <jid>a@example.test</jid>\n"
+                     "    <jid>A@EXAMPLE.TEST</jid>\n"
+                     "  </always>\n"
+                     "</prefs></iq>",
+                     &out) == 0);
+    check_prefs_result(&out, &f.alice_r1, "c1", "always", exp, 1, NULL, 0);
+    mdg_out_free(&out);
+    fixture_destroy(&f);
+}
+
+static void test_prefs_set_rejections(void)
+{
+    fixture f;
+    mdg_out out;
+    static const char *const base_always[] = {"romeo@example.test/R2"};
+    static const char *const base_never[] = {"montague@example.test"};
+    static const char *const bad[] = {
+        "<prefs xmlns='urn:xmpp:mam:2'/>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='sometimes'/>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='always' x='1'/>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='always'>"
+        "<always/><always/></prefs>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='always'>"
+        "<never/><never/></prefs>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='always'><foo/></prefs>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='always'>"
+        "<always xmlns='urn:other'/></prefs>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='always'>"
+        "<always><jid x='1'>a@example.test</jid></always></prefs>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='always'>"
+        "<always><jid/></always></prefs>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='always'>"
+        "<always><jid>not a jid</jid></always></prefs>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='always'>"
+        "<always><jid>example.test</jid></always></prefs>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='always'>"
+        "<always><jid>Romeo@EXAMPLE.test</jid></always>"
+        "<never><jid>romeo@example.test</jid></never></prefs>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='always'>"
+        "<always><jid>a@example.test<b/></jid></always></prefs>",
+        "<prefs xmlns='urn:xmpp:mam:2' default='always'>junk</prefs>",
+    };
+    size_t i;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='set' id='base'>"
+                     "<prefs xmlns='urn:xmpp:mam:2' default='roster'>"
+                     "<always><jid>romeo@example.test/R2</jid></always>"
+                     "<never><jid>montague@example.test</jid></never>"
+                     "</prefs></iq>",
+                     &out) == 0);
+    check_prefs_result(&out, &f.alice_r1, "base", "roster", base_always, 1,
+                       base_never, 1);
+    mdg_out_free(&out);
+
+    for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        char xml[2048];
+
+        snprintf(xml, sizeof xml, "<iq type='set' id='r'>%s</iq>", bad[i]);
+        CHECK(handle_xml(&f.mam, &f.alice_r1, xml, &out) == 0);
+        expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "r", 1);
+        mdg_out_free(&out);
+        CHECK(handle_xml(&f.mam, &f.alice_r1,
+                         "<iq type='get' id='rg'>"
+                         "<prefs xmlns='urn:xmpp:mam:2'/></iq>",
+                         &out) == 0);
+        check_prefs_result(&out, &f.alice_r1, "rg", "roster", base_always, 1,
+                           base_never, 1);
+        mdg_out_free(&out);
+    }
+
+    /* 65 distinct JIDs in always -> bad-request, previous prefs intact. */
+    {
+        char prefs[4096];
+        char xml[4200];
+        size_t off;
+        int k;
+
+        off = (size_t)snprintf(prefs, sizeof prefs,
+                               "<prefs xmlns='urn:xmpp:mam:2' "
+                               "default='always'><always>");
+        for (k = 1; k <= 65; k++) {
+            off += (size_t)snprintf(prefs + off, sizeof prefs - off,
+                                    "<jid>j%02d@example.test</jid>", k);
+        }
+        snprintf(prefs + off, sizeof prefs - off, "</always></prefs>");
+        snprintf(xml, sizeof xml, "<iq type='set' id='r65'>%s</iq>", prefs);
+        CHECK(handle_xml(&f.mam, &f.alice_r1, xml, &out) == 0);
+        expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "r65", 1);
+        mdg_out_free(&out);
+        CHECK(handle_xml(&f.mam, &f.alice_r1,
+                         "<iq type='get' id='rg2'>"
+                         "<prefs xmlns='urn:xmpp:mam:2'/></iq>",
+                         &out) == 0);
+        check_prefs_result(&out, &f.alice_r1, "rg2", "roster", base_always, 1,
+                           base_never, 1);
+        mdg_out_free(&out);
+    }
+
+    /* 64 distinct JIDs accepted; response has sorted list. */
+    {
+        char prefs[4096];
+        char xml[4200];
+        size_t off;
+        int k;
+
+        off = (size_t)snprintf(prefs, sizeof prefs,
+                               "<prefs xmlns='urn:xmpp:mam:2' "
+                               "default='always'><always>");
+        for (k = 1; k <= 64; k++) {
+            off += (size_t)snprintf(prefs + off, sizeof prefs - off,
+                                    "<jid>j%02d@example.test</jid>", k);
+        }
+        snprintf(prefs + off, sizeof prefs - off, "</always></prefs>");
+        snprintf(xml, sizeof xml, "<iq type='set' id='k64'>%s</iq>", prefs);
+        CHECK(handle_xml(&f.mam, &f.alice_r1, xml, &out) == 0);
+        CHECK(out.count == 1);
+        if (out.count == 1) {
+            const sg_node *root = out.items[0].stanza;
+            const sg_node *prefsn =
+                root ? sg_child(root, MDG_MAM_NS, "prefs") : NULL;
+            const sg_node *alw =
+                prefsn ? sg_child(prefsn, MDG_MAM_NS, "always") : NULL;
+
+            CHECK(alw != NULL && alw->child_count == 64);
+            if (alw && alw->child_count == 64) {
+                CHECK_STR(alw->children[0].text, "j01@example.test");
+                CHECK_STR(alw->children[63].text, "j64@example.test");
+            }
+        }
+        mdg_out_free(&out);
+    }
+
+    fixture_destroy(&f);
+}
+
+static void test_prefs_get_rejections(void)
+{
+    fixture f;
+    mdg_out out;
+    sp_node *sp = NULL;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='gr1'>"
+                     "<prefs xmlns='urn:xmpp:mam:2' default='always'/></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "gr1", 1);
+    mdg_out_free(&out);
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='gr2'>"
+                     "<prefs xmlns='urn:xmpp:mam:2'><always/></prefs></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "gr2", 1);
+    mdg_out_free(&out);
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='gr3'>"
+                     "<prefs xmlns='urn:xmpp:mam:2'>"
+                     "<jid>a@example.test</jid></prefs></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "gr3", 1);
+    mdg_out_free(&out);
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='gr4'>"
+                     "<prefs xmlns='urn:xmpp:mam:2'>text</prefs></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "gr4", 1);
+    mdg_out_free(&out);
+
+    CHECK(parse_sp("<iq type='get' id='p'>"
+                   "<prefs xmlns='urn:xmpp:mam:2'/></iq>",
+                   &sp) == 0);
+    CHECK(sp != NULL && mdg_mam_is_request(sp) == 1);
+    mdg_sp_free(sp);
+    sp = NULL;
+    CHECK(parse_sp("<iq type='get' id='p'>"
+                   "<prefs xmlns='urn:other'/></iq>",
+                   &sp) == 0);
+    CHECK(sp != NULL && mdg_mam_is_request(sp) == 0);
+    mdg_sp_free(sp);
+    sp = NULL;
+    CHECK(parse_sp("<iq type='get' id='p'>"
+                   "<foo xmlns='urn:xmpp:mam:2'/></iq>",
+                   &sp) == 0);
+    CHECK(sp != NULL && mdg_mam_is_request(sp) == 0);
+    mdg_sp_free(sp);
+    sp = NULL;
+
+    fixture_destroy(&f);
+}
+
+static void test_prefs_budget(void)
+{
+    fixture f;
+    mdg_out out;
+    static const char *const base_always[] = {"bob@example.test"};
+    static char prefs[49152];
+    static char xml[50176];
+    size_t off;
+    int k;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='set' id='bb'>"
+                     "<prefs xmlns='urn:xmpp:mam:2' default='always'>"
+                     "<always><jid>bob@example.test</jid></always>"
+                     "</prefs></iq>",
+                     &out) == 0);
+    check_prefs_result(&out, &f.alice_r1, "bb", "always", base_always, 1,
+                       NULL, 0);
+    mdg_out_free(&out);
+
+    off = (size_t)snprintf(prefs, sizeof prefs,
+                           "<prefs xmlns='urn:xmpp:mam:2' "
+                           "default='always'><always>");
+    for (k = 0; k < 40; k++) {
+        char a[901];
+        int j;
+
+        a[0] = 'u';
+        a[1] = (char)('0' + (k / 10));
+        a[2] = (char)('0' + (k % 10));
+        for (j = 3; j < 900; j++) {
+            a[j] = 'a';
+        }
+        a[900] = '\0';
+        off += (size_t)snprintf(prefs + off, sizeof prefs - off,
+                                "<jid>%s@example.test</jid>", a);
+    }
+    snprintf(prefs + off, sizeof prefs - off, "</always></prefs>");
+    snprintf(xml, sizeof xml, "<iq type='set' id='bg'>%s</iq>", prefs);
+    CHECK(handle_xml(&f.mam, &f.alice_r1, xml, &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "cancel", "resource-constraint", "bg",
+                    1);
+    mdg_out_free(&out);
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='bg2'>"
+                     "<prefs xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    check_prefs_result(&out, &f.alice_r1, "bg2", "always", base_always, 1,
+                       NULL, 0);
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
+static void test_prefs_mixed_children(void)
+{
+    fixture f;
+    mdg_out out;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='mx1'>"
+                     "<prefs xmlns='urn:xmpp:mam:2'/>"
+                     "<query xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "mx1", 2);
+    mdg_out_free(&out);
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='mx2'>"
+                     "<query xmlns='urn:xmpp:mam:2'/>"
+                     "<prefs xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "mx2", 2);
+    mdg_out_free(&out);
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='mx3'>"
+                     "<prefs xmlns='urn:xmpp:mam:2'/>"
+                     "<query xmlns='jabber:iq:roster'/></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "mx3", 2);
+    mdg_out_free(&out);
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='result' id='mx4'>"
+                     "<prefs xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    expect_iq_error(&out, &f.alice_r1, "modify", "bad-request", "mx4", 1);
+    mdg_out_free(&out);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_is_request_and_dispatch_validation();
@@ -1877,6 +2313,13 @@ int main(void)
     test_byte_cap_forward_and_backward();
     test_form_discovery();
     test_metadata();
+    test_prefs_get_default();
+    test_prefs_set_roundtrip_and_get();
+    test_prefs_set_canonical_collapse();
+    test_prefs_set_rejections();
+    test_prefs_get_rejections();
+    test_prefs_budget();
+    test_prefs_mixed_children();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

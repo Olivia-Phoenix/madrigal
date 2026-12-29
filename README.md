@@ -38,8 +38,8 @@ local 1:1 messaging with a durable offline archive
   and bounded delivery on the recipient's next non-negative available presence
   with XEP-0203 `<delay/>`.
 - Durable roster and message store in `madrigal_db` (`xmpp-persistence` schema
-  v4); roster items, pending-subscription state and message archives (including
-  pending offline rows) survive server restart.
+  v5); roster items, pending-subscription state, MAM preferences and message
+  archives (including pending offline rows) survive server restart.
 - `madrigald` admin CLI for bootstrap and account creation/password reset.
 
 Out of scope for now: pre-approval (the `approved` attribute and RFC 6121
@@ -192,7 +192,7 @@ log_level = info
 | `ca` | server: yes | CA bundle used for TLS (PEM). |
 | `crl` | no | Optional CRL (PEM). |
 | `auth_db` | yes | `xmpp-auth` SQLite database path (created if missing). |
-| `madrigal_db` | server: yes | `xmpp-persistence` SQLite database path for durable server state (roster store, message archive and pending offline queue, schema v4; created if missing). Required for `run`; optional for CLI subcommands but validated if present. |
+| `madrigal_db` | server: yes | `xmpp-persistence` SQLite database path for durable server state (roster store, message archive, MAM preferences and pending offline queue, schema v5; created if missing). Required for `run`; optional for CLI subcommands but validated if present. |
 | `db_sync` | no | SQLite `synchronous` mode for `madrigal_db`: `full` (default; commits fsync and survive power loss) or `normal` (WAL `synchronous=NORMAL`; faster archived-message commits, survives application crashes, but recent commits can be lost on power loss or OS crash). |
 | `log_level` | no | `error`, `warn`, `info` (default) or `debug`. |
 
@@ -367,6 +367,32 @@ madrigald --config madrigal.conf
   stay intact; corrupt blobs are logged and skipped. Body-less `normal`/`chat`
   and `headline`/`error`/`groupchat` deliveries are never archived and carry no
   stanza-id.
+- **MAM preferences (`urn:xmpp:mam:2` `<prefs/>`, XEP-0441):** a single
+  `prefs` IQ child is dispatched to `mdg_mam_handle` (mixed IQ children keep
+  `modify`/`bad-request`; room MAM still accepts only `query`/`metadata`).
+  `get` with an empty `<prefs/>` (no attributes, children or text) returns the
+  account's stored preferences as `<iq type='result'>` with `from` = sender
+  bare, `to` = sender full, id echoed, and
+  `<prefs default='always'|'never'|'roster'>` containing `<always>` and
+  `<never>` (both always present, sorted
+  canonical `<jid>` children; absent stored row means `default='always'` with
+  empty lists). `set` accepts only `default` (required) and at most one
+  `<always>` and one `<never>`, each with zero or more `<jid>` children with no
+  attributes; JIDs are canonicalized (bare `local@domain`, or full with
+  resource; empty, malformed, domain-only and child-bearing JIDs rejected),
+  duplicates within a list collapse, the same canonical JID in both lists and
+  more than 64 distinct JIDs per list (`MDG_MAM_PREFS_MAX_JIDS`) are rejected;
+  unknown attributes/children/namespaces, duplicate lists and non-whitespace
+  text are `modify`/`bad-request`. A set writes through `xmp_mam_prefs_set` in
+  one transaction, measures the canonical response `<prefs>` against
+  `MDG_MAM_PREFS_XML_MAX` (32768 bytes) before committing (over ->
+  rollback + `cancel`/`resource-constraint`), and commits before emitting; a
+  get whose stored prefs exceed the budget answers `wait`/
+  `internal-server-error` with no partial result. Store/allocation failures
+  answer `wait`/`internal-server-error`; errors use `from` = sender bare,
+  `to` = sender full and echo id and payload; successes log at debug, rejects
+  at info, store/budget failures at error. Preferences are persisted in
+  `madrigal_db` schema v5.
 - **Presence (`jabber:client`):** presence from a bound active session may be
   available (no `type`), `unavailable`, `subscribe`, `subscribed`,
   `unsubscribe`, `unsubscribed` or `probe`; `type='error'` is dropped silently
@@ -539,7 +565,9 @@ madrigald --config madrigal.conf
   1024, `MDG_JID_MAX` 3073; roster `MDG_ROSTER_NAME_MAX` 1024 bytes,
   `MDG_ROSTER_GROUP_MAX` 1024 bytes, `MDG_ROSTER_GROUPS_MAX` 64,
   `MDG_ROSTER_ITEM_XML_MAX` 8192 bytes, `MDG_ROSTER_QUERY_XML_MAX` 32768
-  bytes; presence `MDG_PRESENCE_XML_MAX` 32768 bytes and
+  bytes; MAM preferences `MDG_MAM_PREFS_MAX_JIDS` 64 per list and
+  `MDG_MAM_PREFS_XML_MAX` 32768 bytes serialized; presence
+  `MDG_PRESENCE_XML_MAX` 32768 bytes and
   `MDG_PRESENCE_DIRECTED_MAX` 1024 directed targets per resource; message
   `MDG_MESSAGE_XML_MAX` 32768 bytes; offline drain low water
   `MDG_SRV_OFFLINE_LOW_WATER` 16 KiB (16384 bytes), batch
