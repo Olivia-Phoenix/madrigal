@@ -2117,6 +2117,43 @@ static void test_session_end(void)
     fixture_destroy(&f);
 }
 
+static void test_session_end_collection_failure_removes_entry(void)
+{
+    fixture f;
+    mdg_out res;
+    int available = 0;
+    int priority = 0;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test",
+              XMP_ROSTER_BOTH, 0);
+    seed_item(&f, "bob@example.test", "alice@example.test",
+              XMP_ROSTER_BOTH, 0);
+    CHECK(presence_handle_xml(&f, f.alice_r1, "<presence/>", &res) == 0);
+    mdg_out_free(&res);
+    CHECK(presence_handle_xml(&f, f.bob_r1, "<presence/>", &res) == 0);
+    mdg_out_free(&res);
+
+    mdg_test_fail_presence_alloc_after(0);
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, f.alice_r1, &res) == -1);
+    mdg_out_free(&res);
+    CHECK(mdg_presence_session_status(&f.presence, f.alice_r1, &available,
+                                      &priority) == 0);
+
+    mdg_test_fail_presence_alloc_after(-1);
+    memset(&res, 0, sizeof res);
+    CHECK(mdg_presence_session_end(&f.presence, f.alice_r1, &res) == 0);
+    CHECK(res.count == 0);
+    mdg_out_free(&res);
+
+    fixture_destroy(&f);
+}
+
 static void test_session_end_supersession(void)
 {
     fixture f;
@@ -5778,6 +5815,7 @@ int main(void)
     test_unavailable_broadcast();
     test_unavailable_not_available();
     test_session_end();
+    test_session_end_collection_failure_removes_entry();
     test_session_end_supersession();
     test_from_rules();
     test_budget_and_store_failure();

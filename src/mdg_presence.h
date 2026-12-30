@@ -77,6 +77,11 @@ int mdg_presence_session_status(const mdg_presence *p,
                                 const mdg_session *session, int *available,
                                 int *priority);
 
+/* Test-only allocation-failure injection for the presence recipient list.
+ * Fails after `count` further recipient insertions (0 fails the next one);
+ * a negative count disables injection. Production never calls this. */
+void mdg_test_fail_presence_alloc_after(int count);
+
 typedef struct {
     unsigned char to, from, ask, pending_in;
 } mdg_sub_bits;
