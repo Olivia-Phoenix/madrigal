@@ -99,4 +99,10 @@ int mdg_test_wait_exit(mdg_test_child *child, int timeout_ms, int *exit_code);
  * handle. Safe to call multiple times and after mdg_test_wait_exit. */
 void mdg_test_child_cleanup(mdg_test_child *child);
 
+/* Test-only allocation-failure injection for the presence recipient list.
+ * Fails after `count` further recipient insertions (0 fails the next one);
+ * a negative count disables injection. Defined by madrigal_core only when
+ * built with MDG_TEST_HOOKS (MDG_BUILD_TESTS=ON). */
+void mdg_test_fail_presence_alloc_after(int count);
+
 #endif

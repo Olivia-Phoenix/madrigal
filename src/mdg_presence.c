@@ -626,12 +626,14 @@ static void recipient_list_free(recipient_list *list)
     memset(list, 0, sizeof *list);
 }
 
+#ifdef MDG_TEST_HOOKS
 static int g_test_fail_alloc_after = -1;
 
 void mdg_test_fail_presence_alloc_after(int count)
 {
     g_test_fail_alloc_after = count;
 }
+#endif
 
 static int recipient_list_add(recipient_list *list, mdg_session *session,
                               const char *to)
@@ -646,6 +648,7 @@ static int recipient_list_add(recipient_list *list, mdg_session *session,
     if (!list || !session || !to) {
         return -1;
     }
+#ifdef MDG_TEST_HOOKS
     if (g_test_fail_alloc_after >= 0) {
         if (g_test_fail_alloc_after == 0) {
             g_test_fail_alloc_after = -1;
@@ -653,6 +656,7 @@ static int recipient_list_add(recipient_list *list, mdg_session *session,
         }
         g_test_fail_alloc_after--;
     }
+#endif
     if (list->set_cap == 0 || list->count + 1 > list->set_cap / 2) {
         if (recipient_set_grow(list) != 0) {
             return -1;

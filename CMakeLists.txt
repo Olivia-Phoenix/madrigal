@@ -91,6 +91,7 @@ target_link_libraries(madrigald PRIVATE madrigal_core)
 mdg_enable_warnings(madrigald)
 
 if(MDG_BUILD_TESTS)
+    target_compile_definitions(madrigal_core PRIVATE MDG_TEST_HOOKS)
     enable_testing()
     add_executable(test_mdg_settings tests/mdg_unit_settings.c)
     target_link_libraries(test_mdg_settings PRIVATE madrigal_core xmpp_platform xmpp_i18n)
