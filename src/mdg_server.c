@@ -46,6 +46,7 @@
 #define MDG_SRV_OFFLINE_LOW_WATER 16384u
 #define MDG_SRV_OFFLINE_BATCH_ITEMS 16u
 #define MDG_SRV_OFFLINE_BATCH_BYTES 24576u
+#define MDG_IQ_XML_MAX 32768ul
 #define MDG_SRV_MAX_FILE (1024u * 1024u)
 #define MDG_SRV_DRAIN_MS 2000u
 #define MDG_SRV_WRITE_STALL_MS 5000u
@@ -1037,6 +1038,56 @@ static void mdg_conn_deliver(mdg_conn *target, const sg_node *stanza)
             "cannot send stanza (%d); dropping stanza", (int)st);
 }
 
+/* Returns 1 when the IQ was dropped or rejected (oversize or unmeasurable),
+ * 0 when it fits and may proceed to IQ dispatch. */
+static int reject_oversize_iq(mdg_conn *c, const sp_node *root)
+{
+    sg_node *clone = NULL;
+    sg_node *err = NULL;
+    const char *raw_to;
+    const char *id;
+    int fits;
+
+    if (mdg_sg_from_sp(root, NULL, &clone) != MDG_SG_OK || !clone) {
+        mdg_sg_free(clone);
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                "cannot measure inbound iq");
+        return 1;
+    }
+    fits = mdg_sg_measure(clone, MDG_IQ_XML_MAX);
+    mdg_sg_free(clone);
+    if (fits > 0) {
+        return 0;
+    }
+    if (fits < 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                "cannot measure inbound iq");
+        return 1;
+    }
+    raw_to = mdg_sp_attr(root, "to");
+    if (raw_to && raw_to[0] == '\0') {
+        raw_to = NULL;
+    }
+    id = mdg_sp_attr(root, "id");
+    if (id && id[0] == '\0') {
+        id = NULL;
+    }
+    if (mdg_sg_iq_error(id, raw_to ? raw_to : c->session->bare,
+                        c->session->full, "cancel", "resource-constraint",
+                        NULL, &err) != MDG_SG_OK ||
+        !err) {
+        mdg_sg_free(err);
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                "cannot build oversize iq error");
+        return 1;
+    }
+    mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
+            "sending error to sender: resource-constraint (iq too large)");
+    mdg_conn_deliver(c, err);
+    mdg_sg_free(err);
+    return 1;
+}
+
 static void mdg_conn_event(void *user, const xm_event *ev)
 {
     mdg_conn *c = (mdg_conn *)user;
@@ -1090,6 +1141,13 @@ static void mdg_conn_event(void *user, const xm_event *ev)
                 mdg_out_free(&mout);
             }
             break;
+        }
+        if (ev->root && ev->root->ns &&
+            strcmp(ev->root->ns, "jabber:client") == 0 && ev->root->local &&
+            strcmp(ev->root->local, "iq") == 0) {
+            if (reject_oversize_iq(c, ev->root) != 0) {
+                break;
+            }
         }
         if (ev->root && ev->root->ns &&
             strcmp(ev->root->ns, "jabber:client") == 0 && ev->root->local &&

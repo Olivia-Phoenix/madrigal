@@ -561,6 +561,47 @@ static void check_error_stanza(const char *label, const sp_node *root,
     }
 }
 
+static void check_minimal_error_stanza(const char *label, const sp_node *root,
+                                       const char *err_type, const char *from,
+                                       const char *to, const char *id,
+                                       const char *condition)
+{
+    const sp_node *err;
+    const sp_node *cond;
+
+    if (!root) {
+        return;
+    }
+    check_name(label, root, "jabber:client", "iq");
+    check_attr(label, root, "type", "error");
+    check_attr(label, root, "from", from);
+    check_attr(label, root, "to", to);
+    check_attr(label, root, "id", id);
+    if (root->child_count != 1) {
+        fprintf(stderr,
+                "FAIL [%s]: minimal error iq has %lu children, want 1\n",
+                label, (unsigned long)root->child_count);
+        g_failures++;
+        return;
+    }
+    err = &root->children[0];
+    check_name(label, err, "jabber:client", "error");
+    check_attr(label, err, "type", err_type);
+    if (err->child_count != 1) {
+        fprintf(stderr, "FAIL [%s]: error has %lu conditions, want 1\n",
+                label, (unsigned long)err->child_count);
+        g_failures++;
+        return;
+    }
+    cond = &err->children[0];
+    check_name(label, cond, "urn:ietf:params:xml:ns:xmpp-stanzas", condition);
+    if (cond->child_count != 0 || (cond->text && cond->text[0] != '\0')) {
+        fprintf(stderr, "FAIL [%s]: condition has unexpected content\n",
+                label);
+        g_failures++;
+    }
+}
+
 static sp_node *collect_iq(mdg_tc *tc, const char *label, int timeout_ms)
 {
     sp_node *s = NULL;
@@ -619,6 +660,51 @@ static void expect_error(mdg_tc *tc, const char *label, int timeout_ms,
     check_error_stanza(label, s, err_type, from, to, id, condition,
                        child_n);
     mdg_tc_stanza_free(s);
+}
+
+static void expect_minimal_error(mdg_tc *tc, const char *label,
+                                 int timeout_ms, const char *err_type,
+                                 const char *from, const char *to,
+                                 const char *id, const char *condition)
+{
+    sp_node *s = collect_iq(tc, label, timeout_ms);
+
+    if (!s) {
+        return;
+    }
+    check_minimal_error_stanza(label, s, err_type, from, to, id, condition);
+    mdg_tc_stanza_free(s);
+}
+
+static void send_oversize_iq(mdg_tc *tc, const char *label, const char *id,
+                             const char *to)
+{
+    enum { PAD_LEN = 33000 };
+    char *pad = malloc(PAD_LEN + 1);
+    iq_request req;
+
+    if (!pad) {
+        fprintf(stderr, "FAIL [%s]: out of memory\n", label);
+        g_failures++;
+        return;
+    }
+    memset(pad, 'a', PAD_LEN);
+    pad[PAD_LEN] = '\0';
+    memset(&req, 0, sizeof req);
+    req.type = "get";
+    req.id = id;
+    req.to = to;
+    req.has_child = 1;
+    req.child_ns = "urn:madrigal:test";
+    req.child_local = "q";
+    req.child_attr_local = "n";
+    req.child_attr_value = "1";
+    req.child_text = pad;
+    if (send_iq_raw(tc, &req) != 0) {
+        fprintf(stderr, "FAIL [%s]: send failed\n", label);
+        g_failures++;
+    }
+    free(pad);
 }
 
 static const char *attr_or_absent(const sp_node *s, const char *attr)
@@ -1049,6 +1135,75 @@ static void test_lifecycle(void)
     mdg_test_remove_dir(g_dir);
 }
 
+static void test_oversize_iq_rejected(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned v4 = 0;
+    unsigned v6 = 0;
+    const char *afull;
+    const char *bfull;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dir("example.test") != 0) {
+        return;
+    }
+    setup_accounts();
+    if (start_server(&child, &v4, &v6) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            if (a) {
+                mdg_tc_disable_stream_management(a);
+            }
+            if (a && client_connect(a, "127.0.0.1", v4, "alice", "alicepw",
+                                    "a", "alice") == 0 &&
+                expect_ready(a, "alice", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(a), "alice@example.test/a") == 0);
+            }
+            b = new_client(loop);
+            if (b) {
+                mdg_tc_disable_stream_management(b);
+            }
+            if (b && client_connect(b, "127.0.0.1", v4, "admin", "adminpw",
+                                    "r-b", "admin") == 0 &&
+                expect_ready(b, "admin", 5000) == 0) {
+                CHECK(strcmp(mdg_tc_jid(b), "admin@example.test/r-b") == 0);
+            }
+            if (a && b && mdg_tc_is_ready(a) && mdg_tc_is_ready(b)) {
+                afull = mdg_tc_jid(a);
+                bfull = mdg_tc_jid(b);
+
+                send_oversize_iq(a, "oversize iq remote", "big1",
+                                 "nobody@example.net");
+                expect_minimal_error(a, "oversize iq remote", 3000, "cancel",
+                                     "nobody@example.net", afull, "big1",
+                                     "resource-constraint");
+
+                send_oversize_iq(a, "oversize iq forward", "big2", bfull);
+                expect_minimal_error(a, "oversize iq forward", 3000,
+                                     "cancel", bfull, afull, "big2",
+                                     "resource-constraint");
+                expect_no_stanza(b, "oversize iq forward target", 200);
+
+                healthy_exchange(a, b, "after oversize", "hbig", "1", "2");
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop) {
+        xp_io_destroy(loop);
+    }
+    stop_server(&child, "oversize iq scenario");
+    dump_log_if_failed("oversize iq", before);
+    mdg_test_remove_dir(g_dir);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -1058,6 +1213,7 @@ int main(void)
     test_forwarding();
     test_errors();
     test_lifecycle();
+    test_oversize_iq_rejected();
     xp_io_global_cleanup();
 
     if (g_failures != 0) {
