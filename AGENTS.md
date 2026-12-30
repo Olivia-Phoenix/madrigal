@@ -35,17 +35,24 @@ and `regionq` are linked PRIVATE.
   `mdg_stanza.[ch]` (`sp_node`->`sg_node`
   conversion, deep clones, presence/IQ/message error builders, stored-stanza
   serialize/parse, direct-child removal, `stanza-id`/`delay` append helpers,
-  serialized-size check),
+  serialized-size check; internal arena-backed builders `mdg_sg_from_sp_a`/
+  `mdg_sg_copy_with_a`/`mdg_sg_iq_error_a` and arena node helpers allocate all
+  nodes/attrs/children/strings with `rq_alloc` from a caller arena),
   `mdg_out.[ch]` (ordered `{conn, sg_node}` output list shared by server
-  handlers, geometric capacity growth), `mdg_registry.[ch]` (session reserve/commit/
+  handlers, geometric capacity growth; heap/arena/shared ownership modes with
+  `mdg_out_init_arena`/`mdg_out_init_shared`, range-checked `mdg_out_add`, and
+  `mdg_out_free` destroying the arena or releasing the shared ref), `mdg_registry.[ch]` (session reserve/commit/
   cancel/release/supersede over `op_hashtable`, plus a bare-JID index for
   `mdg_registry_visit_bare`),
   `mdg_roster.[ch]` (roster IQ handler, exported result/push/budget helpers,
-  serialized-size budgets, removal delegation),
+  serialized-size budgets, removal delegation; handler responses build in an
+  arena sized from `MDG_ROSTER_QUERY_XML_MAX` + overhead while exported
+  helpers/presence pushes keep heap mode),
   `mdg_mam.[ch]` (XEP-0313 MAM handler for the requester's own archive:
   `query` search with `jabber:x:data` filters + RSM + `flip-page`, form
   discovery and archive-metadata `get`s, `<result>`/`<forwarded>`/`<delay>`
   messages and `<fin>`, 48 KiB response cap with paging-aware truncation;
+  responses build in an arena sized from `MDG_MAM_RESPONSE_XML_MAX` + overhead;
   XEP-0441 `<prefs/>` get/set backed by `xmp_mam_prefs_get/set`; dispatched
   before roster for `urn:xmpp:mam:2` `query`/`metadata`/`prefs` children;
   user-archive form includes `include-groupchat`; room-archive entry
@@ -57,7 +64,8 @@ and `regionq` are linked PRIVATE.
   `mdg_registry_visit_bare`; `mdg_disco_handle_muc` for the MUC service
   identity/features, sorted active-room items via
   `mdg_muc_visit_active_rooms`, and active-room info features + roominfo form
-  via `mdg_muc_room_view_get`; `MDG_DISCO_XML_MAX` 32768-byte result cap),
+  via `mdg_muc_room_view_get`; `MDG_DISCO_XML_MAX` 32768-byte result cap;
+  results/errors build in an arena sized from that cap + overhead),
   `mdg_muc.[ch]` (XEP-0045 core MUC slice: RAM rooms/occupants over the
   persistence room store, locked-room lifecycle with 60 s sweep timer,
   presence join/create/leave/nick change, owner `muc#owner` config and
@@ -76,7 +84,8 @@ and `regionq` are linked PRIVATE.
   `mdg_message.[ch]` (message validation, RFC 6121 §8.5 routing,
   preference-gated two-account archiving in one write transaction, offline
   store including hidden denied rows and bounded offline delivery step), `mdg_router.[ch]` (pure IQ routing/error rules,
-  `MDG_ROUTE_SERVER`), `mdg_server.[ch]` (listeners, connections, transport
+  `MDG_ROUTE_SERVER`; forwarded/error stanzas build in a per-result arena
+  capped at 1 MiB and freed by `mdg_router_result_free`), `mdg_server.[ch]` (listeners, connections, transport
   glue, message/presence/roster dispatch, session-end presence, bounded
   offline drain, drain/shutdown, XmppConnection staging that grows from 4 KiB
   to 64 KiB on demand; receive buffer grows from 4 KiB to 16 KiB on demand and
@@ -113,6 +122,10 @@ and `regionq` are linked PRIVATE.
   `mdg_muc`, `mdg_server_it`, `mdg_routing_it`, `mdg_roster_it`,
   `mdg_presence_it`, `mdg_message_it`, `mdg_mam_it`, `mdg_muc_it`,
   `mdg_disco_it`.
+  Unit tests include arena ownership/round-trip, `mdg_out` heap/arena/shared
+  mode separation, router arena cap/failure, and forced arena allocation
+  failures via the test-only `mdg_sg_test_fail_arena_alloc_after` hook
+  (`MDG_TEST_HOOKS` only; absent from production builds).
   Integration tests spawn `madrigald` over loopback with temp auth +
   `madrigal_db` databases and the cert fixtures.
 - **Config (`key = value`, `--config PATH` required, no default paths):**
