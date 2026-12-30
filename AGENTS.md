@@ -283,8 +283,8 @@ are linked PRIVATE.
   sender full and `to` = canonical `to` with client stanza-ids stripped and no
   server stanza-id); hidden rows are invisible to MAM page/bounds, delivered
   once by `xmp_offline_take` and deleted. Body-less `normal`/`chat`
-  and `headline`/`error`/`groupchat` deliveries have no archive row or
-  stanza-id. Prefs/roster/store/uid/commit failure rolls back, logs, and
+  and `headline`/`error`/`groupchat` deliveries strip client stanza-ids and
+  have no archive row or server stanza-id. Prefs/roster/store/uid/commit failure rolls back, logs, and
   answers `wait`/`internal-server-error` with nothing emitted. An offline
   decision emits nothing now (the stanza is archived with the recipient row
   flagged `offline`); when a bound session's presence transitions from unavailable to
@@ -343,8 +343,9 @@ are linked PRIVATE.
   Probes require `to`; bare target authorized by its roster item's `from` bit
   returns each available resource's in-memory last available presence (else
   generated unavailable from bare target); full target authorized by
-  subscription or directed presence returns bare available when
-  active+available else unavailable; unauthorized probe runs inbound
+  subscription or directed presence (whether or not the target is globally
+  available) returns bare available when active+available else unavailable;
+  unauthorized probe runs inbound
   `unsubscribed` on the prober's item, delivering the stanza before any push;
   replies go to prober's available resources with `to` = prober bare;
   self-probes ordinary.
@@ -439,8 +440,8 @@ are linked PRIVATE.
   requester affiliation is read in a read txn and `outcast` or
   (`membersonly` and not member/admin/owner) -> `auth`/`forbidden`; on success
   the live room archive `<room bare>#<generation>` is queried with
-  `include-groupchat=XMP_GC_NONE`, the `include-groupchat` form field is
-  rejected (`bad-request`), results/fin/error IQ `from` is the room bare and
+  `include-groupchat=XMP_GC_NONE`, the `with` and `include-groupchat` form
+  fields are rejected (`bad-request`), results/fin/error IQ `from` is the room bare and
   `to` is the sender full, and discovery/metadata return the room-archive form
   (without `include-groupchat`) and bounds; all other MAM rules are unchanged.
   Room form-discovery/metadata share the same access check.
@@ -480,7 +481,8 @@ are linked PRIVATE.
   whole set validated before mutation, hierarchy owner>admin>member>none,
   outcast bans, role changes with actor/reason and 110/307/301 codes, result
   IQ before remaining outputs, atomic rejection; self-ban/self-kick and
-  last-owner conflicts). Session end and global unavailable leave all rooms;
+  last-owner conflicts including a batch that would leave no owner). Session
+  end and global unavailable leave all rooms;
   graceful shutdown queues 332 self-unavailables on occupants before closing
   streams, and later leave-all calls are no-ops while shutting down. IQ errors
   from room bare (or raw target) echo id+payload; presence/message errors from
@@ -539,7 +541,10 @@ are linked PRIVATE.
   (`MDG_MAM_PREFS_MAX_JIDS`), serialized prefs max 32768 bytes
   (`MDG_MAM_PREFS_XML_MAX`), disco result max 32768 bytes
   (`MDG_DISCO_XML_MAX`); presence max serialized stanza 32768 bytes
-  (`MDG_PRESENCE_XML_MAX`), directed targets max `directed_max` per resource
+  (`MDG_PRESENCE_XML_MAX`), inbound IQ max serialized stanza 32768 bytes
+  (`MDG_IQ_XML_MAX`, rejected `cancel`/`resource-constraint` with minimal
+  error and no payload echo before routing), directed targets max
+  `directed_max` per resource
   (default `MDG_PRESENCE_DIRECTED_MAX` 1024); message max normalized stanza
   32768 bytes (`MDG_MESSAGE_XML_MAX`, before fixed server stanza-id/delay
   additions), offline drain low water 16 KiB (`MDG_SRV_OFFLINE_LOW_WATER`
