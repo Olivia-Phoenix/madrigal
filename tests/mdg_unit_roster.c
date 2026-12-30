@@ -1965,6 +1965,72 @@ static void test_invalid_args(void)
     fixture_destroy(&f);
 }
 
+static void test_arena_ownership_and_failure(void)
+{
+    fixture f;
+    mdg_out out;
+    int n;
+
+    fixture_init(&f);
+    if (!f.store || !f.reg) {
+        return;
+    }
+
+    CHECK(handle_xml(&f.roster, f.alice_r1,
+                     "<iq type='set' id='ar1'>"
+                     "<query xmlns='jabber:iq:roster'>"
+                     "<item jid='bob@example.test' name='Bob'/>"
+                     "</query></iq>",
+                     &out) == 0);
+    CHECK(out.count >= 1);
+    CHECK(out.mode == MDG_OUT_ARENA && out.arena != NULL);
+    mdg_out_free(&out);
+    CHECK(out.mode == MDG_OUT_HEAP && out.arena == NULL);
+
+    CHECK(handle_xml(&f.roster, f.alice_r1,
+                     "<iq type='get' id='ar2'>"
+                     "<query xmlns='jabber:iq:roster'/></iq>",
+                     &out) == 0);
+    CHECK(out.count == 1 && out.mode == MDG_OUT_ARENA && out.arena != NULL);
+    mdg_out_free(&out);
+
+    /* Validation errors are arena-backed too. */
+    CHECK(handle_xml(&f.roster, f.alice_r1,
+                     "<iq type='get' id='ar3'>"
+                     "<query xmlns='jabber:iq:roster'><item/></query></iq>",
+                     &out) == 0);
+    CHECK(out.count == 1 && out.mode == MDG_OUT_ARENA && out.arena != NULL);
+    mdg_out_free(&out);
+
+    /* Forced arena failures leave no stale arena and free cleanly. */
+    for (n = 0; n < 48; n++) {
+        int rc;
+
+        mdg_sg_test_fail_arena_alloc_after(n);
+        memset(&out, 0, sizeof out);
+        rc = handle_xml(&f.roster, f.alice_r1,
+                        "<iq type='get' id='ar4'>"
+                        "<query xmlns='jabber:iq:roster'/></iq>",
+                        &out);
+        mdg_sg_test_fail_arena_alloc_after(-1);
+        if (rc == 0) {
+            CHECK(out.mode == MDG_OUT_ARENA && out.arena != NULL);
+            mdg_out_free(&out);
+        } else {
+            CHECK(out.count == 0 && out.mode == MDG_OUT_HEAP &&
+                  out.arena == NULL);
+        }
+    }
+    CHECK(handle_xml(&f.roster, f.alice_r1,
+                     "<iq type='get' id='ar5'>"
+                     "<query xmlns='jabber:iq:roster'/></iq>",
+                     &out) == 0);
+    CHECK(out.count == 1 && out.mode == MDG_OUT_ARENA);
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_empty_get();
@@ -1979,6 +2045,7 @@ int main(void)
     test_get_over_budget_oob();
     test_exported_push_and_result();
     test_invalid_args();
+    test_arena_ownership_and_failure();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
