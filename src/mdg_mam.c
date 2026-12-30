@@ -8,6 +8,7 @@
 
 #include "mdg_jid.h"
 #include "mdg_log.h"
+#include "regionq.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -22,8 +23,9 @@
 #define MDG_MAM_DELAY_NS "urn:xmpp:delay"
 #define MDG_MAM_DATA_NS "jabber:x:data"
 #define MDG_MAM_XDATA_VALIDATE_NS "http://jabber.org/protocol/xdata-validate"
+#define MDG_MAM_ARENA_CAP (MDG_MAM_RESPONSE_XML_MAX * 16u + 65536u)
 
-/* ---- sg_node builders (all strings heap-owned; freed by mdg_sg_free) ---- */
+/* ---- sg_node builders (arena-owned) ------------------------------------- */
 
 static char *dup_str(const char *s)
 {
@@ -41,102 +43,53 @@ static char *dup_str(const char *s)
     return d;
 }
 
-static sg_node *node_new(const char *ns, const char *local)
+static sg_node *node_new(rq_arena *a, const char *ns, const char *local)
 {
-    sg_node *n = calloc(1, sizeof *n);
-
-    if (!n) {
-        return NULL;
-    }
-    n->ns = dup_str(ns ? ns : "");
-    n->local = dup_str(local);
-    if (!n->ns || !n->local) {
-        mdg_sg_free(n);
-        return NULL;
-    }
-    return n;
+    return mdg_sg_arena_node_new(a, ns ? ns : "", local);
 }
 
-static int node_add_attr(sg_node *n, const char *local, const char *value)
+static int node_add_attr(rq_arena *a, sg_node *n, const char *local,
+                         const char *value)
 {
-    sg_attr *grown;
-    sg_attr *a;
-
-    grown = realloc((void *)n->attrs,
-                    (n->attr_count + 1) * sizeof *grown);
-    if (!grown) {
-        return -1;
-    }
-    n->attrs = grown;
-    a = (sg_attr *)&n->attrs[n->attr_count];
-    memset(a, 0, sizeof *a);
-    a->ns = dup_str("");
-    a->local = dup_str(local);
-    a->value = dup_str(value);
-    if (!a->ns || !a->local || !a->value) {
-        free((void *)a->ns);
-        free((void *)a->local);
-        free((void *)a->value);
-        memset(a, 0, sizeof *a);
-        return -1;
-    }
-    n->attr_count++;
-    return 0;
+    return mdg_sg_arena_node_add_attr(a, n, local, value);
 }
 
-/* Appends child to parent and frees only child's container struct; the child
- * pointer is invalid after this call (the node lives inside parent's array). */
-static int node_add_child(sg_node *parent, sg_node *child)
+/* Appends child to parent; the child container is copied into the parent's
+ * arena array and the caller must not use child afterwards. */
+static int node_add_child(rq_arena *a, sg_node *parent, sg_node *child)
 {
-    sg_node *grown;
-
-    grown = realloc((void *)parent->children,
-                    (parent->child_count + 1) * sizeof *grown);
-    if (!grown) {
-        return -1;
-    }
-    parent->children = grown;
-    grown[parent->child_count] = *child;
-    parent->child_count++;
-    free(child);
-    return 0;
+    return mdg_sg_arena_node_add_child(a, parent, child);
 }
 
-static int node_add_text_child(sg_node *parent, const char *ns,
+static int node_add_text_child(rq_arena *a, sg_node *parent, const char *ns,
                                const char *local, const char *text)
 {
-    sg_node *c = node_new(ns, local);
+    sg_node *c = node_new(a, ns, local);
 
     if (!c) {
         return -1;
     }
-    if (text) {
-        c->text = dup_str(text);
-        if (!c->text) {
-            mdg_sg_free(c);
-            return -1;
-        }
+    if (text && mdg_sg_arena_node_set_text(a, c, text) != 0) {
+        return -1;
     }
-    if (node_add_child(parent, c) != 0) {
-        mdg_sg_free(c);
+    if (node_add_child(a, parent, c) != 0) {
         return -1;
     }
     return 0;
 }
 
-static sg_node *iq_new(const char *type, const char *id, const char *from,
-                       const char *to)
+static sg_node *iq_new(rq_arena *a, const char *type, const char *id,
+                       const char *from, const char *to)
 {
-    sg_node *iq = node_new(MDG_MAM_CLIENT_NS, "iq");
+    sg_node *iq = node_new(a, MDG_MAM_CLIENT_NS, "iq");
 
     if (!iq) {
         return NULL;
     }
-    if (node_add_attr(iq, "type", type) != 0 ||
-        (id && node_add_attr(iq, "id", id) != 0) ||
-        (from && node_add_attr(iq, "from", from) != 0) ||
-        (to && node_add_attr(iq, "to", to) != 0)) {
-        mdg_sg_free(iq);
+    if (node_add_attr(a, iq, "type", type) != 0 ||
+        (id && node_add_attr(a, iq, "id", id) != 0) ||
+        (from && node_add_attr(a, iq, "from", from) != 0) ||
+        (to && node_add_attr(a, iq, "to", to) != 0)) {
         return NULL;
     }
     return iq;
@@ -187,7 +140,7 @@ static void log_store_error(const char *what, xmp_status st)
             "mam store error during %s (status %d)", what, (int)st);
 }
 
-static int mam_error(mdg_out *out, const mdg_session *sender,
+static int mam_error(rq_arena *a, mdg_out *out, const mdg_session *sender,
                      const sp_node *root, const char *wire_from,
                      const char *err_type, const char *condition,
                      const char *reason)
@@ -196,24 +149,23 @@ static int mam_error(mdg_out *out, const mdg_session *sender,
 
     mdg_log(MDG_LOG_INFO, MDG_MAM_COMPONENT,
             "sending error to sender: %s (%s)", condition, reason);
-    if (mdg_sg_iq_error(error_id(root), wire_from, sender->full, err_type,
-                        condition, root, &stanza) != MDG_SG_OK ||
+    if (mdg_sg_iq_error_a(error_id(root), wire_from, sender->full, err_type,
+                          condition, root, a, &stanza) != MDG_SG_OK ||
         !stanza) {
         return -1;
     }
     if (mdg_out_add(out, sender->conn, stanza) != 0) {
-        mdg_sg_free(stanza);
         return -1;
     }
     return 0;
 }
 
-static int fail_with_error(mdg_out *out, const mdg_session *sender,
-                           const sp_node *root, const char *wire_from,
-                           const char *err_type, const char *condition,
-                           const char *reason)
+static int fail_with_error(rq_arena *a, mdg_out *out,
+                           const mdg_session *sender, const sp_node *root,
+                           const char *wire_from, const char *err_type,
+                           const char *condition, const char *reason)
 {
-    if (mam_error(out, sender, root, wire_from, err_type, condition,
+    if (mam_error(a, out, sender, root, wire_from, err_type, condition,
                   reason) != 0) {
         mdg_out_free(out);
         return -1;
@@ -223,65 +175,54 @@ static int fail_with_error(mdg_out *out, const mdg_session *sender,
 
 /* ---- response builders -------------------------------------------------- */
 
-static sg_node *build_fin_iq(const char *id, const char *from, const char *to,
-                             const char *queryid, bool complete,
-                             const char *first_uid, const char *last_uid)
+static sg_node *build_fin_iq(rq_arena *a, const char *id, const char *from,
+                             const char *to, const char *queryid,
+                             bool complete, const char *first_uid,
+                             const char *last_uid)
 {
-    sg_node *iq = iq_new("result", id, from, to);
+    sg_node *iq = iq_new(a, "result", id, from, to);
     sg_node *fin = NULL;
     sg_node *set = NULL;
 
     if (!iq) {
         return NULL;
     }
-    fin = node_new(MDG_MAM_NS, "fin");
+    fin = node_new(a, MDG_MAM_NS, "fin");
     if (!fin) {
-        mdg_sg_free(iq);
         return NULL;
     }
-    if ((complete && node_add_attr(fin, "complete", "true") != 0) ||
-        (queryid && node_add_attr(fin, "queryid", queryid) != 0)) {
-        mdg_sg_free(fin);
-        mdg_sg_free(iq);
+    if ((complete && node_add_attr(a, fin, "complete", "true") != 0) ||
+        (queryid && node_add_attr(a, fin, "queryid", queryid) != 0)) {
         return NULL;
     }
-    set = node_new(MDG_MAM_RSM_NS, "set");
+    set = node_new(a, MDG_MAM_RSM_NS, "set");
     if (!set) {
-        mdg_sg_free(fin);
-        mdg_sg_free(iq);
         return NULL;
     }
     if (first_uid && last_uid) {
-        if (node_add_text_child(set, MDG_MAM_RSM_NS, "first", first_uid) !=
+        if (node_add_text_child(a, set, MDG_MAM_RSM_NS, "first", first_uid) !=
                 0 ||
-            node_add_text_child(set, MDG_MAM_RSM_NS, "last", last_uid) != 0) {
-            mdg_sg_free(set);
-            mdg_sg_free(fin);
-            mdg_sg_free(iq);
+            node_add_text_child(a, set, MDG_MAM_RSM_NS, "last", last_uid) !=
+                0) {
             return NULL;
         }
     }
-    if (node_add_child(fin, set) != 0) {
-        mdg_sg_free(set);
-        mdg_sg_free(fin);
-        mdg_sg_free(iq);
+    if (node_add_child(a, fin, set) != 0) {
         return NULL;
     }
-    if (node_add_child(iq, fin) != 0) {
-        mdg_sg_free(fin);
-        mdg_sg_free(iq);
+    if (node_add_child(a, iq, fin) != 0) {
         return NULL;
     }
     return iq;
 }
 
-static int mam_build_result_message(const char *archive,
+static int mam_build_result_message(rq_arena *a, const char *archive,
                                     const char *requester_full,
                                     const char *queryid,
                                     const xmp_archived_message *row,
                                     sg_node **out)
 {
-    sg_node *msg = node_new(MDG_MAM_CLIENT_NS, "message");
+    sg_node *msg = node_new(a, MDG_MAM_CLIENT_NS, "message");
     sg_node *result = NULL;
     sg_node *fwd = NULL;
     sg_node *delay = NULL;
@@ -291,30 +232,30 @@ static int mam_build_result_message(const char *archive,
     if (!msg) {
         return -1;
     }
-    if (node_add_attr(msg, "from", archive) != 0 ||
-        node_add_attr(msg, "to", requester_full) != 0) {
+    if (node_add_attr(a, msg, "from", archive) != 0 ||
+        node_add_attr(a, msg, "to", requester_full) != 0) {
         goto fail;
     }
-    result = node_new(MDG_MAM_NS, "result");
+    result = node_new(a, MDG_MAM_NS, "result");
     if (!result) {
         goto fail;
     }
-    if (node_add_attr(result, "id", row->uid) != 0 ||
-        (queryid && node_add_attr(result, "queryid", queryid) != 0)) {
+    if (node_add_attr(a, result, "id", row->uid) != 0 ||
+        (queryid && node_add_attr(a, result, "queryid", queryid) != 0)) {
         goto fail;
     }
-    fwd = node_new(MDG_MAM_FORWARD_NS, "forwarded");
+    fwd = node_new(a, MDG_MAM_FORWARD_NS, "forwarded");
     if (!fwd) {
         goto fail;
     }
     if (mam_format_timestamp(row->ts, stamp) != 0) {
         goto fail;
     }
-    delay = node_new(MDG_MAM_DELAY_NS, "delay");
-    if (!delay || node_add_attr(delay, "stamp", stamp) != 0) {
+    delay = node_new(a, MDG_MAM_DELAY_NS, "delay");
+    if (!delay || node_add_attr(a, delay, "stamp", stamp) != 0) {
         goto fail;
     }
-    if (node_add_child(fwd, delay) != 0) {
+    if (node_add_child(a, fwd, delay) != 0) {
         goto fail;
     }
     delay = NULL;
@@ -327,31 +268,30 @@ static int mam_build_result_message(const char *archive,
             !sp) {
             goto fail;
         }
-        if (mdg_sg_from_sp(sp, NULL, &inner) != MDG_SG_OK || !inner) {
+        if (mdg_sg_from_sp_a(sp, NULL, a, &inner) != MDG_SG_OK || !inner) {
             mdg_sp_free(sp);
             goto fail;
         }
         mdg_sp_free(sp);
-        if (node_add_child(fwd, inner) != 0) {
-            mdg_sg_free(inner);
+        if (node_add_child(a, fwd, inner) != 0) {
             goto fail;
         }
     }
-    if (node_add_child(result, fwd) != 0) {
+    if (node_add_child(a, result, fwd) != 0) {
         goto fail;
     }
     fwd = NULL;
-    if (node_add_child(msg, result) != 0) {
+    if (node_add_child(a, msg, result) != 0) {
         goto fail;
     }
     result = NULL;
     *out = msg;
     return 0;
 fail:
-    mdg_sg_free(delay);
-    mdg_sg_free(fwd);
-    mdg_sg_free(result);
-    mdg_sg_free(msg);
+    (void)delay;
+    (void)fwd;
+    (void)result;
+    (void)msg;
     return -1;
 }
 
@@ -920,7 +860,7 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
                             const sp_node *root, const sp_node *query,
                             const char *queryid, const char *archive,
                             const char *wire_from, bool room_mode,
-                            mdg_out *out)
+                            rq_arena *a, mdg_out *out)
 {
     xmp_txn *tx = NULL;
     xmp_error err;
@@ -942,7 +882,7 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
     memset(&spec, 0, sizeof spec);
     if (mam_parse_query(query, &spec, room_mode) != 0) {
         mam_spec_free(&spec);
-        return fail_with_error(out, sender, root, wire_from, "modify",
+        return fail_with_error(a, out, sender, root, wire_from, "modify",
                                "bad-request", "mam query malformed");
     }
     backward = spec.rsm_before != NULL || spec.rsm_last_page;
@@ -971,7 +911,7 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
     if (st != XMP_OK || !tx) {
         log_store_error("read begin", st);
         mam_spec_free(&spec);
-        return fail_with_error(out, sender, root, wire_from, "wait",
+        return fail_with_error(a, out, sender, root, wire_from, "wait",
                                "internal-server-error", "mam read failed");
     }
     st = xmp_page(tx, archive, &q, &page, &err);
@@ -980,11 +920,11 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
     if (st != XMP_OK) {
         xmp_archive_page_free(&page);
         if (st == XMP_NOT_FOUND || st == XMP_INVALID_ARGUMENT) {
-            return fail_with_error(out, sender, root, wire_from, "cancel",
+            return fail_with_error(a, out, sender, root, wire_from, "cancel",
                                    "item-not-found", "mam cursor unknown");
         }
         log_store_error("page", st);
-        return fail_with_error(out, sender, root, wire_from, "wait",
+        return fail_with_error(a, out, sender, root, wire_from, "wait",
                                "internal-server-error", "mam page failed");
     }
 
@@ -994,20 +934,24 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
         if (!nodes || !lens) {
             build_failed = true;
         } else {
+            /* First pass measures each result message in the arena and
+             * resets between rows; any corrupt blob fails the whole page. */
             for (i = 0; i < page.count; i++) {
+                sg_node *tmp = NULL;
                 char *bytes = NULL;
                 size_t blen = 0;
 
-                if (mam_build_result_message(wire_from, sender->full,
+                if (mam_build_result_message(a, wire_from, sender->full,
                                              queryid, &page.items[i],
-                                             &nodes[i]) != 0 ||
-                    mdg_sg_serialize(nodes[i], &bytes, &blen) != MDG_SG_OK) {
+                                             &tmp) != 0 ||
+                    mdg_sg_serialize(tmp, &bytes, &blen) != MDG_SG_OK) {
                     free(bytes);
                     build_failed = true;
                     break;
                 }
                 free(bytes);
                 lens[i] = blen;
+                rq_reset(a);
             }
         }
     }
@@ -1044,23 +988,31 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
             start = 0;
             end = i;
         }
-        iq = build_fin_iq(error_id(root), wire_from, sender->full, queryid,
-                          page.complete && (end - start) == page.count,
+        rq_reset(a);
+        iq = build_fin_iq(a, error_id(root), wire_from, sender->full,
+                          queryid, page.complete && (end - start) == page.count,
                           end > start ? page.items[start].uid : NULL,
                           end > start ? page.items[end - 1].uid : NULL);
         if (!iq) {
             build_failed = true;
+        } else {
+            for (i = start; i < end; i++) {
+                if (mam_build_result_message(a, wire_from, sender->full,
+                                             queryid, &page.items[i],
+                                             &nodes[i]) != 0) {
+                    build_failed = true;
+                    break;
+                }
+            }
         }
     }
 
     if (build_failed) {
-        for (i = 0; i < page.count; i++) {
-            mdg_sg_free(nodes ? nodes[i] : NULL);
-        }
+        rq_reset(a);
         free(nodes);
         free(lens);
         xmp_archive_page_free(&page);
-        return fail_with_error(out, sender, root, wire_from, "wait",
+        return fail_with_error(a, out, sender, root, wire_from, "wait",
                                "internal-server-error",
                                "mam response build failed");
     }
@@ -1075,7 +1027,6 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
 
             nodes[idx] = NULL;
             if (mdg_out_add(out, sender->conn, node) != 0) {
-                mdg_sg_free(node);
                 build_failed = true;
                 break;
             }
@@ -1083,24 +1034,16 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
         }
     }
     if (build_failed) {
-        for (i = 0; i < page.count; i++) {
-            mdg_sg_free(nodes ? nodes[i] : NULL);
-        }
         free(nodes);
         free(lens);
-        mdg_sg_free(iq);
         xmp_archive_page_free(&page);
         mdg_out_free(out);
         return -1;
-    }
-    for (i = 0; i < page.count; i++) {
-        mdg_sg_free(nodes ? nodes[i] : NULL);
     }
     free(nodes);
     free(lens);
     xmp_archive_page_free(&page);
     if (mdg_out_add(out, sender->conn, iq) != 0) {
-        mdg_sg_free(iq);
         mdg_out_free(out);
         return -1;
     }
@@ -1109,27 +1052,27 @@ static int handle_query_set(mdg_mam *m, const mdg_session *sender,
     return 0;
 }
 
-static int add_form_field(sg_node *x, const char *var, const char *type)
+static int add_form_field(rq_arena *a, sg_node *x, const char *var,
+                          const char *type)
 {
-    sg_node *field = node_new(MDG_MAM_DATA_NS, "field");
+    sg_node *field = node_new(a, MDG_MAM_DATA_NS, "field");
 
     if (!field) {
         return -1;
     }
-    if (node_add_attr(field, "var", var) != 0 ||
-        node_add_attr(field, "type", type) != 0) {
-        mdg_sg_free(field);
+    if (node_add_attr(a, field, "var", var) != 0 ||
+        node_add_attr(a, field, "type", type) != 0) {
         return -1;
     }
-    if (node_add_child(x, field) != 0) {
-        mdg_sg_free(field);
+    if (node_add_child(a, x, field) != 0) {
         return -1;
     }
     return 0;
 }
 
-static sg_node *build_form_discovery_iq(const char *id, const char *from,
-                                        const char *to, bool room_mode)
+static sg_node *build_form_discovery_iq(rq_arena *a, const char *id,
+                                        const char *from, const char *to,
+                                        bool room_mode)
 {
     sg_node *iq;
     sg_node *query = NULL;
@@ -1139,72 +1082,73 @@ static sg_node *build_form_discovery_iq(const char *id, const char *from,
     sg_node *ft;
     sg_node *idsf;
 
-    iq = iq_new("result", id, from, to);
+    iq = iq_new(a, "result", id, from, to);
     if (!iq) {
         return NULL;
     }
-    query = node_new(MDG_MAM_NS, "query");
-    x = node_new(MDG_MAM_DATA_NS, "x");
+    query = node_new(a, MDG_MAM_NS, "query");
+    x = node_new(a, MDG_MAM_DATA_NS, "x");
     if (!query || !x) {
         goto fail;
     }
-    if (node_add_attr(x, "type", "form") != 0 ||
-        add_form_field(x, "FORM_TYPE", "hidden") != 0) {
+    if (node_add_attr(a, x, "type", "form") != 0 ||
+        add_form_field(a, x, "FORM_TYPE", "hidden") != 0) {
         goto fail;
     }
     ft = (sg_node *)&x->children[x->child_count - 1];
-    if (node_add_text_child(ft, MDG_MAM_DATA_NS, "value", MDG_MAM_NS) != 0) {
+    if (node_add_text_child(a, ft, MDG_MAM_DATA_NS, "value", MDG_MAM_NS) !=
+        0) {
         goto fail;
     }
-    if (add_form_field(x, "with", "jid-single") != 0 ||
-        add_form_field(x, "start", "text-single") != 0 ||
-        add_form_field(x, "end", "text-single") != 0 ||
-        add_form_field(x, "before-id", "text-single") != 0 ||
-        add_form_field(x, "after-id", "text-single") != 0 ||
-        add_form_field(x, "ids", "list-multi") != 0) {
+    if (add_form_field(a, x, "with", "jid-single") != 0 ||
+        add_form_field(a, x, "start", "text-single") != 0 ||
+        add_form_field(a, x, "end", "text-single") != 0 ||
+        add_form_field(a, x, "before-id", "text-single") != 0 ||
+        add_form_field(a, x, "after-id", "text-single") != 0 ||
+        add_form_field(a, x, "ids", "list-multi") != 0) {
         goto fail;
     }
     idsf = (sg_node *)&x->children[x->child_count - 1];
-    validate = node_new(MDG_MAM_XDATA_VALIDATE_NS, "validate");
+    validate = node_new(a, MDG_MAM_XDATA_VALIDATE_NS, "validate");
     if (!validate ||
-        node_add_attr(validate, "datatype", "xs:string") != 0) {
+        node_add_attr(a, validate, "datatype", "xs:string") != 0) {
         goto fail;
     }
-    open = node_new(MDG_MAM_XDATA_VALIDATE_NS, "open");
+    open = node_new(a, MDG_MAM_XDATA_VALIDATE_NS, "open");
     if (!open) {
         goto fail;
     }
-    if (node_add_child(validate, open) != 0) {
+    if (node_add_child(a, validate, open) != 0) {
         goto fail;
     }
     open = NULL;
-    if (node_add_child(idsf, validate) != 0) {
+    if (node_add_child(a, idsf, validate) != 0) {
         goto fail;
     }
     validate = NULL;
     if (!room_mode &&
-        add_form_field(x, "include-groupchat", "boolean") != 0) {
+        add_form_field(a, x, "include-groupchat", "boolean") != 0) {
         goto fail;
     }
-    if (node_add_child(query, x) != 0) {
+    if (node_add_child(a, query, x) != 0) {
         goto fail;
     }
     x = NULL;
-    if (node_add_child(iq, query) != 0) {
+    if (node_add_child(a, iq, query) != 0) {
         goto fail;
     }
     return iq;
 fail:
-    mdg_sg_free(open);
-    mdg_sg_free(validate);
-    mdg_sg_free(x);
-    mdg_sg_free(query);
-    mdg_sg_free(iq);
+    (void)open;
+    (void)validate;
+    (void)x;
+    (void)query;
+    (void)iq;
     return NULL;
 }
 
-static sg_node *build_metadata_iq(const char *id, const char *from,
-                                  const char *to,
+static sg_node *build_metadata_iq(rq_arena *a, const char *id,
+                                  const char *from, const char *to,
                                   const xmp_archive_bounds *b,
                                   bool has_bounds)
 {
@@ -1215,11 +1159,11 @@ static sg_node *build_metadata_iq(const char *id, const char *from,
     char s_ts[21];
     char e_ts[21];
 
-    iq = iq_new("result", id, from, to);
+    iq = iq_new(a, "result", id, from, to);
     if (!iq) {
         return NULL;
     }
-    md = node_new(MDG_MAM_NS, "metadata");
+    md = node_new(a, MDG_MAM_NS, "metadata");
     if (!md) {
         goto fail;
     }
@@ -1228,56 +1172,56 @@ static sg_node *build_metadata_iq(const char *id, const char *from,
             mam_format_timestamp(b->last_ts, e_ts) != 0) {
             goto fail;
         }
-        start = node_new(MDG_MAM_NS, "start");
-        if (!start || node_add_attr(start, "id", b->first_uid) != 0 ||
-            node_add_attr(start, "timestamp", s_ts) != 0) {
+        start = node_new(a, MDG_MAM_NS, "start");
+        if (!start || node_add_attr(a, start, "id", b->first_uid) != 0 ||
+            node_add_attr(a, start, "timestamp", s_ts) != 0) {
             goto fail;
         }
-        end = node_new(MDG_MAM_NS, "end");
-        if (!end || node_add_attr(end, "id", b->last_uid) != 0 ||
-            node_add_attr(end, "timestamp", e_ts) != 0) {
+        end = node_new(a, MDG_MAM_NS, "end");
+        if (!end || node_add_attr(a, end, "id", b->last_uid) != 0 ||
+            node_add_attr(a, end, "timestamp", e_ts) != 0) {
             goto fail;
         }
-        if (node_add_child(md, start) != 0) {
+        if (node_add_child(a, md, start) != 0) {
             goto fail;
         }
         start = NULL;
-        if (node_add_child(md, end) != 0) {
+        if (node_add_child(a, md, end) != 0) {
             goto fail;
         }
         end = NULL;
     }
-    if (node_add_child(iq, md) != 0) {
+    if (node_add_child(a, iq, md) != 0) {
         goto fail;
     }
     md = NULL;
     return iq;
 fail:
-    mdg_sg_free(start);
-    mdg_sg_free(end);
-    mdg_sg_free(md);
-    mdg_sg_free(iq);
+    (void)start;
+    (void)end;
+    (void)md;
+    (void)iq;
     return NULL;
 }
 
-static int handle_query_get(const mdg_session *sender, const sp_node *root,
-                            const sp_node *query, const char *wire_from,
-                            bool room_mode, mdg_out *out)
+static int handle_query_get(rq_arena *a, const mdg_session *sender,
+                            const sp_node *root, const sp_node *query,
+                            const char *wire_from, bool room_mode,
+                            mdg_out *out)
 {
     sg_node *iq;
 
     if (mdg_sp_attr(query, "queryid") != NULL || query->child_count > 0) {
-        return fail_with_error(out, sender, root, wire_from, "modify",
+        return fail_with_error(a, out, sender, root, wire_from, "modify",
                                "bad-request", "mam query get malformed");
     }
-    iq = build_form_discovery_iq(error_id(root), wire_from, sender->full,
+    iq = build_form_discovery_iq(a, error_id(root), wire_from, sender->full,
                                  room_mode);
     if (!iq) {
         mdg_out_free(out);
         return -1;
     }
     if (mdg_out_add(out, sender->conn, iq) != 0) {
-        mdg_sg_free(iq);
         mdg_out_free(out);
         return -1;
     }
@@ -1286,10 +1230,10 @@ static int handle_query_get(const mdg_session *sender, const sp_node *root,
     return 0;
 }
 
-static int handle_metadata_get(mdg_mam *m, const mdg_session *sender,
-                               const sp_node *root, const sp_node *metadata,
-                               const char *archive, const char *wire_from,
-                               mdg_out *out)
+static int handle_metadata_get(rq_arena *a, mdg_mam *m,
+                               const mdg_session *sender, const sp_node *root,
+                               const sp_node *metadata, const char *archive,
+                               const char *wire_from, mdg_out *out)
 {
     xmp_txn *tx = NULL;
     xmp_error err;
@@ -1299,7 +1243,7 @@ static int handle_metadata_get(mdg_mam *m, const mdg_session *sender,
     sg_node *iq;
 
     if (metadata->child_count > 0) {
-        return fail_with_error(out, sender, root, wire_from, "modify",
+        return fail_with_error(a, out, sender, root, wire_from, "modify",
                                "bad-request", "mam metadata has children");
     }
     memset(&bounds, 0, sizeof bounds);
@@ -1307,25 +1251,25 @@ static int handle_metadata_get(mdg_mam *m, const mdg_session *sender,
     st = xmp_read_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         log_store_error("read begin", st);
-        return fail_with_error(out, sender, root, wire_from, "wait",
+        return fail_with_error(a, out, sender, root, wire_from, "wait",
                                "internal-server-error", "mam read failed");
     }
     st = xmp_bounds(tx, archive, &bounds, &has_bounds, &err);
     xmp_rollback(tx);
     if (st != XMP_OK) {
         log_store_error("bounds", st);
-        return fail_with_error(out, sender, root, wire_from, "wait",
+        return fail_with_error(a, out, sender, root, wire_from, "wait",
                                "internal-server-error", "mam bounds failed");
     }
-    iq = build_metadata_iq(error_id(root), wire_from, sender->full, &bounds,
-                           has_bounds);
+    iq = build_metadata_iq(a, error_id(root), wire_from, sender->full,
+                           &bounds, has_bounds);
     if (!iq) {
-        return fail_with_error(out, sender, root, wire_from, "wait",
+        rq_reset(a);
+        return fail_with_error(a, out, sender, root, wire_from, "wait",
                                "internal-server-error",
                                "mam metadata build failed");
     }
     if (mdg_out_add(out, sender->conn, iq) != 0) {
-        mdg_sg_free(iq);
         mdg_out_free(out);
         return -1;
     }
@@ -1549,66 +1493,63 @@ static const char *prefs_default_str(xmp_mam_default d)
     }
 }
 
-static int add_prefs_jid_list(sg_node *prefs, const char *name,
+static int add_prefs_jid_list(rq_arena *a, sg_node *prefs, const char *name,
                               char *const *items, size_t count)
 {
-    sg_node *list = node_new(MDG_MAM_NS, name);
+    sg_node *list = node_new(a, MDG_MAM_NS, name);
     size_t i;
 
     if (!list) {
         return -1;
     }
     for (i = 0; i < count; i++) {
-        if (node_add_text_child(list, MDG_MAM_NS, "jid", items[i]) != 0) {
-            mdg_sg_free(list);
+        if (node_add_text_child(a, list, MDG_MAM_NS, "jid", items[i]) != 0) {
             return -1;
         }
     }
-    if (node_add_child(prefs, list) != 0) {
-        mdg_sg_free(list);
+    if (node_add_child(a, prefs, list) != 0) {
         return -1;
     }
     return 0;
 }
 
-static sg_node *build_prefs_node(const xmp_mam_prefs *p)
+static sg_node *build_prefs_node(rq_arena *a, const xmp_mam_prefs *p)
 {
-    sg_node *prefs = node_new(MDG_MAM_NS, "prefs");
+    sg_node *prefs = node_new(a, MDG_MAM_NS, "prefs");
 
     if (!prefs) {
         return NULL;
     }
-    if (node_add_attr(prefs, "default", prefs_default_str(p->default_pref)) !=
-            0 ||
-        add_prefs_jid_list(prefs, "always", p->always.items,
+    if (node_add_attr(a, prefs, "default",
+                      prefs_default_str(p->default_pref)) != 0 ||
+        add_prefs_jid_list(a, prefs, "always", p->always.items,
                            p->always.count) != 0 ||
-        add_prefs_jid_list(prefs, "never", p->never.items,
+        add_prefs_jid_list(a, prefs, "never", p->never.items,
                            p->never.count) != 0) {
-        mdg_sg_free(prefs);
         return NULL;
     }
     return prefs;
 }
 
-static sg_node *build_prefs_result_iq(const sp_node *root,
+static sg_node *build_prefs_result_iq(rq_arena *a, const sp_node *root,
                                       const mdg_session *sender,
                                       sg_node *prefs)
 {
-    sg_node *iq = iq_new("result", error_id(root), sender->bare, sender->full);
+    sg_node *iq = iq_new(a, "result", error_id(root), sender->bare,
+                         sender->full);
 
     if (!iq) {
         return NULL;
     }
-    if (node_add_child(iq, prefs) != 0) {
-        mdg_sg_free(iq);
+    if (node_add_child(a, iq, prefs) != 0) {
         return NULL;
     }
     return iq;
 }
 
-static int handle_prefs_get(mdg_mam *m, const mdg_session *sender,
-                            const sp_node *root, const sp_node *prefs,
-                            mdg_out *out)
+static int handle_prefs_get(rq_arena *a, mdg_mam *m,
+                            const mdg_session *sender, const sp_node *root,
+                            const sp_node *prefs, mdg_out *out)
 {
     xmp_txn *tx = NULL;
     xmp_error err;
@@ -1624,7 +1565,7 @@ static int handle_prefs_get(mdg_mam *m, const mdg_session *sender,
     }
     if (prefs->attr_count != 0 || prefs->child_count != 0 ||
         (prefs->text && prefs->text[0] != '\0')) {
-        return fail_with_error(out, sender, root, sender->bare, "modify",
+        return fail_with_error(a, out, sender, root, sender->bare, "modify",
                                "bad-request", "mam prefs get malformed");
     }
     memset(&pref, 0, sizeof pref);
@@ -1632,7 +1573,7 @@ static int handle_prefs_get(mdg_mam *m, const mdg_session *sender,
     st = xmp_read_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         log_store_error("prefs read begin", st);
-        return fail_with_error(out, sender, root, sender->bare, "wait",
+        return fail_with_error(a, out, sender, root, sender->bare, "wait",
                                "internal-server-error", "mam prefs read failed");
     }
     st = xmp_mam_prefs_get(tx, sender->bare, &pref, &found, &err);
@@ -1640,10 +1581,10 @@ static int handle_prefs_get(mdg_mam *m, const mdg_session *sender,
     if (st != XMP_OK) {
         xmp_mam_prefs_free(&pref);
         log_store_error("prefs get", st);
-        return fail_with_error(out, sender, root, sender->bare, "wait",
+        return fail_with_error(a, out, sender, root, sender->bare, "wait",
                                "internal-server-error", "mam prefs get failed");
     }
-    prefs_node = build_prefs_node(&pref);
+    prefs_node = build_prefs_node(a, &pref);
     xmp_mam_prefs_free(&pref);
     if (!prefs_node) {
         return -1;
@@ -1653,21 +1594,18 @@ static int handle_prefs_get(mdg_mam *m, const mdg_session *sender,
         mdg_log(MDG_LOG_ERROR, MDG_MAM_COMPONENT,
                 "stored mam prefs for %s exceed response budget",
                 sender->bare);
-        mdg_sg_free(prefs_node);
-        return fail_with_error(out, sender, root, sender->bare, "wait",
+        rq_reset(a);
+        return fail_with_error(a, out, sender, root, sender->bare, "wait",
                                "internal-server-error", "mam prefs too large");
     }
     if (measure < 0) {
-        mdg_sg_free(prefs_node);
         return -1;
     }
-    iq = build_prefs_result_iq(root, sender, prefs_node);
+    iq = build_prefs_result_iq(a, root, sender, prefs_node);
     if (!iq) {
-        mdg_sg_free(prefs_node);
         return -1;
     }
     if (mdg_out_add(out, sender->conn, iq) != 0) {
-        mdg_sg_free(iq);
         mdg_out_free(out);
         return -1;
     }
@@ -1676,9 +1614,9 @@ static int handle_prefs_get(mdg_mam *m, const mdg_session *sender,
     return 0;
 }
 
-static int handle_prefs_set(mdg_mam *m, const mdg_session *sender,
-                            const sp_node *root, const sp_node *prefs,
-                            mdg_out *out)
+static int handle_prefs_set(rq_arena *a, mdg_mam *m,
+                            const mdg_session *sender, const sp_node *root,
+                            const sp_node *prefs, mdg_out *out)
 {
     prefs_spec spec;
     xmp_mam_prefs store_prefs;
@@ -1697,17 +1635,17 @@ static int handle_prefs_set(mdg_mam *m, const mdg_session *sender,
         if (rc == PREFS_PARSE_ALLOC) {
             mdg_log(MDG_LOG_ERROR, MDG_MAM_COMPONENT,
                     "mam prefs parse allocation failed for %s", sender->bare);
-            return fail_with_error(out, sender, root, sender->bare, "wait",
+            return fail_with_error(a, out, sender, root, sender->bare, "wait",
                                    "internal-server-error",
                                    "mam prefs parse failed");
         }
-        return fail_with_error(out, sender, root, sender->bare, "modify",
+        return fail_with_error(a, out, sender, root, sender->bare, "modify",
                                "bad-request", "mam prefs malformed");
     }
     prefs_spec_sort(&spec);
     if (prefs_spec_overlap(&spec)) {
         prefs_spec_free(&spec);
-        return fail_with_error(out, sender, root, sender->bare, "modify",
+        return fail_with_error(a, out, sender, root, sender->bare, "modify",
                                "bad-request", "mam prefs jid overlap");
     }
     prefs_spec_to_xmp(&spec, &store_prefs);
@@ -1716,7 +1654,7 @@ static int handle_prefs_set(mdg_mam *m, const mdg_session *sender,
     if (st != XMP_OK || !tx) {
         prefs_spec_free(&spec);
         log_store_error("prefs write begin", st);
-        return fail_with_error(out, sender, root, sender->bare, "wait",
+        return fail_with_error(a, out, sender, root, sender->bare, "wait",
                                "internal-server-error",
                                "mam prefs write failed");
     }
@@ -1725,10 +1663,10 @@ static int handle_prefs_set(mdg_mam *m, const mdg_session *sender,
         xmp_rollback(tx);
         prefs_spec_free(&spec);
         log_store_error("prefs set", st);
-        return fail_with_error(out, sender, root, sender->bare, "wait",
+        return fail_with_error(a, out, sender, root, sender->bare, "wait",
                                "internal-server-error", "mam prefs set failed");
     }
-    prefs_node = build_prefs_node(&store_prefs);
+    prefs_node = build_prefs_node(a, &store_prefs);
     if (!prefs_node) {
         xmp_rollback(tx);
         prefs_spec_free(&spec);
@@ -1738,21 +1676,19 @@ static int handle_prefs_set(mdg_mam *m, const mdg_session *sender,
     if (measure == 0) {
         mdg_log(MDG_LOG_ERROR, MDG_MAM_COMPONENT,
                 "mam prefs response for %s exceeds budget", sender->bare);
-        mdg_sg_free(prefs_node);
         xmp_rollback(tx);
         prefs_spec_free(&spec);
-        return fail_with_error(out, sender, root, sender->bare, "cancel",
+        rq_reset(a);
+        return fail_with_error(a, out, sender, root, sender->bare, "cancel",
                                "resource-constraint", "mam prefs too large");
     }
     if (measure < 0) {
-        mdg_sg_free(prefs_node);
         xmp_rollback(tx);
         prefs_spec_free(&spec);
         return -1;
     }
-    iq = build_prefs_result_iq(root, sender, prefs_node);
+    iq = build_prefs_result_iq(a, root, sender, prefs_node);
     if (!iq) {
-        mdg_sg_free(prefs_node);
         xmp_rollback(tx);
         prefs_spec_free(&spec);
         return -1;
@@ -1760,16 +1696,15 @@ static int handle_prefs_set(mdg_mam *m, const mdg_session *sender,
     xmp_error_clear(&err);
     st = xmp_commit(tx, &err);
     if (st != XMP_OK) {
-        mdg_sg_free(iq);
         prefs_spec_free(&spec);
         log_store_error("prefs commit", st);
-        return fail_with_error(out, sender, root, sender->bare, "wait",
+        rq_reset(a);
+        return fail_with_error(a, out, sender, root, sender->bare, "wait",
                                "internal-server-error",
                                "mam prefs commit failed");
     }
     prefs_spec_free(&spec);
     if (mdg_out_add(out, sender->conn, iq) != 0) {
-        mdg_sg_free(iq);
         mdg_out_free(out);
         return -1;
     }
@@ -1778,20 +1713,20 @@ static int handle_prefs_set(mdg_mam *m, const mdg_session *sender,
     return 0;
 }
 
-static int handle_prefs(mdg_mam *m, const mdg_session *sender,
+static int handle_prefs(rq_arena *a, mdg_mam *m, const mdg_session *sender,
                         const sp_node *root, const sp_node *prefs,
                         mdg_out *out)
 {
     const char *type = mdg_sp_attr(root, "type");
 
     if (!type || (strcmp(type, "get") != 0 && strcmp(type, "set") != 0)) {
-        return fail_with_error(out, sender, root, sender->bare, "modify",
+        return fail_with_error(a, out, sender, root, sender->bare, "modify",
                                "bad-request", "unsupported iq type");
     }
     if (strcmp(type, "get") == 0) {
-        return handle_prefs_get(m, sender, root, prefs, out);
+        return handle_prefs_get(a, m, sender, root, prefs, out);
     }
-    return handle_prefs_set(m, sender, root, prefs, out);
+    return handle_prefs_set(a, m, sender, root, prefs, out);
 }
 
 void mdg_mam_init(mdg_mam *m, xmp_persistence *store)
@@ -1822,10 +1757,26 @@ int mdg_mam_is_request(const sp_node *iq)
     return 0;
 }
 
-int mdg_mam_handle_archive(mdg_mam *m, const mdg_session *sender,
-                           const sp_node *root, const char *archive,
-                           const char *wire_from, bool room_mode,
-                           mdg_out *out)
+static int mam_out_begin(mdg_out *out, rq_arena **arena)
+{
+    rq_arena *a;
+
+    a = rq_arena_new(MDG_MAM_ARENA_CAP);
+    if (!a) {
+        return -1;
+    }
+    if (mdg_out_init_arena(out, a) != 0) {
+        rq_arena_destroy(a);
+        return -1;
+    }
+    *arena = a;
+    return 0;
+}
+
+static int mam_handle_archive_impl(mdg_mam *m, const mdg_session *sender,
+                                   const sp_node *root, const char *archive,
+                                   const char *wire_from, bool room_mode,
+                                   rq_arena *ar, mdg_out *out)
 {
     const char *type;
     const sp_node *child;
@@ -1835,20 +1786,13 @@ int mdg_mam_handle_archive(mdg_mam *m, const mdg_session *sender,
     int is_query;
     int is_meta;
 
-    if (!out) {
-        return -1;
-    }
-    memset(out, 0, sizeof *out);
-    if (!m || !m->store || !sender || !root || !archive || archive[0] == '\0' ||
-        !wire_from || wire_from[0] == '\0') {
-        return -1;
-    }
     if (root->child_count > 0 && !root->children) {
         return -1;
     }
     if (root->child_count != 1) {
-        return fail_with_error(out, sender, root, wire_from, "modify",
-                               "bad-request", "mam iq must have exactly one child");
+        return fail_with_error(ar, out, sender, root, wire_from, "modify",
+                               "bad-request",
+                               "mam iq must have exactly one child");
     }
     child = &root->children[0];
     cns = child->ns ? child->ns : "";
@@ -1857,7 +1801,7 @@ int mdg_mam_handle_archive(mdg_mam *m, const mdg_session *sender,
     is_meta = strcmp(cns, MDG_MAM_NS) == 0 &&
               strcmp(clocal, "metadata") == 0;
     if (!is_query && !is_meta) {
-        return fail_with_error(out, sender, root, wire_from, "modify",
+        return fail_with_error(ar, out, sender, root, wire_from, "modify",
                                "bad-request", "unexpected mam child");
     }
 
@@ -1871,56 +1815,87 @@ int mdg_mam_handle_archive(mdg_mam *m, const mdg_session *sender,
             return -1;
         }
         for (i = 0; i < child->attr_count; i++) {
-            const sp_attr *a = &child->attrs[i];
-            const char *ans = a->ns ? a->ns : "";
+            const sp_attr *at = &child->attrs[i];
+            const char *ans = at->ns ? at->ns : "";
 
-            if (ans[0] != '\0' || !a->local) {
-                return fail_with_error(out, sender, root, wire_from, "modify",
-                                       "bad-request", "mam attribute ns");
+            if (ans[0] != '\0' || !at->local) {
+                return fail_with_error(ar, out, sender, root, wire_from,
+                                       "modify", "bad-request",
+                                       "mam attribute ns");
             }
-            if (is_query && strcmp(a->local, "queryid") == 0 &&
+            if (is_query && strcmp(at->local, "queryid") == 0 &&
                 !seen_queryid) {
                 seen_queryid = 1;
-                queryid = a->value ? a->value : "";
-            } else if (is_query && strcmp(a->local, "node") == 0 &&
+                queryid = at->value ? at->value : "";
+            } else if (is_query && strcmp(at->local, "node") == 0 &&
                        !seen_node) {
                 seen_node = 1;
             } else {
-                return fail_with_error(out, sender, root, wire_from, "modify",
-                                       "bad-request",
+                return fail_with_error(ar, out, sender, root, wire_from,
+                                       "modify", "bad-request",
                                        "mam attribute rejected");
             }
         }
         if (seen_node) {
-            return fail_with_error(out, sender, root, wire_from, "cancel",
+            return fail_with_error(ar, out, sender, root, wire_from, "cancel",
                                    "item-not-found", "mam node unsupported");
         }
     }
 
     type = mdg_sp_attr(root, "type");
     if (!type || (strcmp(type, "get") != 0 && strcmp(type, "set") != 0)) {
-        return fail_with_error(out, sender, root, wire_from, "modify",
+        return fail_with_error(ar, out, sender, root, wire_from, "modify",
                                "bad-request", "unsupported iq type");
     }
     if (is_meta) {
         if (strcmp(type, "set") == 0) {
-            return fail_with_error(out, sender, root, wire_from, "modify",
+            return fail_with_error(ar, out, sender, root, wire_from, "modify",
                                    "bad-request", "mam metadata set");
         }
-        return handle_metadata_get(m, sender, root, child, archive, wire_from,
-                                   out);
+        return handle_metadata_get(ar, m, sender, root, child, archive,
+                                   wire_from, out);
     }
     if (strcmp(type, "get") == 0) {
-        return handle_query_get(sender, root, child, wire_from, room_mode,
+        return handle_query_get(ar, sender, root, child, wire_from, room_mode,
                                 out);
     }
     return handle_query_set(m, sender, root, child, queryid, archive,
-                            wire_from, room_mode, out);
+                            wire_from, room_mode, ar, out);
+}
+
+int mdg_mam_handle_archive(mdg_mam *m, const mdg_session *sender,
+                           const sp_node *root, const char *archive,
+                           const char *wire_from, bool room_mode,
+                           mdg_out *out)
+{
+    rq_arena *a = NULL;
+    int rc;
+
+    if (!out) {
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    if (!m || !m->store || !sender || !root || !archive || archive[0] == '\0' ||
+        !wire_from || wire_from[0] == '\0') {
+        return -1;
+    }
+    if (mam_out_begin(out, &a) != 0) {
+        return -1;
+    }
+    rc = mam_handle_archive_impl(m, sender, root, archive, wire_from,
+                                 room_mode, a, out);
+    if (rc != 0) {
+        mdg_out_free(out);
+    }
+    return rc;
 }
 
 int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
                    const sp_node *root, mdg_out *out)
 {
+    rq_arena *a = NULL;
+    int rc;
+
     if (!out) {
         return -1;
     }
@@ -1928,12 +1903,20 @@ int mdg_mam_handle(mdg_mam *m, const mdg_session *sender,
     if (!m || !m->store || !sender || !root) {
         return -1;
     }
+    if (mam_out_begin(out, &a) != 0) {
+        return -1;
+    }
     if (root->child_count == 1 && root->children &&
         root->children[0].ns && root->children[0].local &&
         strcmp(root->children[0].ns, MDG_MAM_NS) == 0 &&
         strcmp(root->children[0].local, "prefs") == 0) {
-        return handle_prefs(m, sender, root, &root->children[0], out);
+        rc = handle_prefs(a, m, sender, root, &root->children[0], out);
+    } else {
+        rc = mam_handle_archive_impl(m, sender, root, sender->bare,
+                                     sender->bare, false, a, out);
     }
-    return mdg_mam_handle_archive(m, sender, root, sender->bare, sender->bare,
-                                  false, out);
+    if (rc != 0) {
+        mdg_out_free(out);
+    }
+    return rc;
 }

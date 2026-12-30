@@ -2300,6 +2300,67 @@ static void test_prefs_mixed_children(void)
     fixture_destroy(&f);
 }
 
+static void test_arena_ownership_and_failure(void)
+{
+    fixture f;
+    mdg_out out;
+    int n;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(run_query(&f, &f.alice_r1, "ma1", "", &out) == 0);
+    CHECK(out.count >= 1);
+    CHECK(out.mode == MDG_OUT_ARENA && out.arena != NULL);
+    mdg_out_free(&out);
+    CHECK(out.mode == MDG_OUT_HEAP && out.arena == NULL);
+
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='ma2'>"
+                     "<prefs xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    CHECK(out.count == 1 && out.mode == MDG_OUT_ARENA && out.arena != NULL);
+    mdg_out_free(&out);
+
+    /* Validation errors are arena-backed too. */
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='ma3'>"
+                     "<query xmlns='urn:xmpp:mam:2' node='x'/></iq>",
+                     &out) == 0);
+    CHECK(out.count == 1 && out.mode == MDG_OUT_ARENA && out.arena != NULL);
+    mdg_out_free(&out);
+
+    /* Forced arena failures fail cleanly with no stale arena. */
+    for (n = 0; n < 32; n++) {
+        int rc;
+
+        mdg_sg_test_fail_arena_alloc_after(n);
+        memset(&out, 0, sizeof out);
+        rc = handle_xml(&f.mam, &f.alice_r1,
+                        "<iq type='get' id='ma4'>"
+                        "<prefs xmlns='urn:xmpp:mam:2'/></iq>",
+                        &out);
+        mdg_sg_test_fail_arena_alloc_after(-1);
+        if (rc == 0) {
+            CHECK(out.count == 1);
+            CHECK(out.mode == MDG_OUT_ARENA && out.arena != NULL);
+        } else {
+            CHECK(rc == -1);
+            CHECK(out.count == 0 && out.mode == MDG_OUT_HEAP &&
+                  out.arena == NULL);
+        }
+        mdg_out_free(&out);
+    }
+    CHECK(handle_xml(&f.mam, &f.alice_r1,
+                     "<iq type='get' id='ma5'>"
+                     "<prefs xmlns='urn:xmpp:mam:2'/></iq>",
+                     &out) == 0);
+    CHECK(out.count == 1 && out.mode == MDG_OUT_ARENA);
+    mdg_out_free(&out);
+
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_is_request_and_dispatch_validation();
@@ -2320,6 +2381,7 @@ int main(void)
     test_prefs_get_rejections();
     test_prefs_budget();
     test_prefs_mixed_children();
+    test_arena_ownership_and_failure();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
