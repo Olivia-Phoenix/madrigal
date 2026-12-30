@@ -1391,7 +1391,10 @@ static int leave_room(mdg_muc *m, const mdg_session *sender,
                                      "wait", "internal-server-error",
                                      "muc store failure");
             }
-            return 0;
+            copy_str(nick, sizeof nick, r->occ[idx].nick);
+            occ_remove_at(r, idx);
+            room_drop_index(m, room_find_index(m, r->bare));
+            return -1;
         }
         xmp_error_clear(&err);
         st = xmp_commit(tx, &err);
@@ -1405,7 +1408,10 @@ static int leave_room(mdg_muc *m, const mdg_session *sender,
                                      "wait", "internal-server-error",
                                      "muc store failure");
             }
-            return 0;
+            copy_str(nick, sizeof nick, r->occ[idx].nick);
+            occ_remove_at(r, idx);
+            room_drop_index(m, room_find_index(m, r->bare));
+            return -1;
         }
         copy_str(nick, sizeof nick, r->occ[idx].nick);
         occ_remove_at(r, idx);
@@ -1718,6 +1724,7 @@ int mdg_muc_session_leave_all(mdg_muc *m, const mdg_session *session,
                               mdg_out *out)
 {
     size_t i;
+    int failed = 0;
 
     if (!out) {
         return -1;
@@ -1739,14 +1746,13 @@ int mdg_muc_session_leave_all(mdg_muc *m, const mdg_session *session,
             continue;
         }
         if (leave_room(m, session, NULL, r, 0, out) != 0) {
-            mdg_out_free(out);
-            return -1;
+            failed = 1;
         }
         if (i < m->room_count && m->rooms[i] == r) {
             i++;
         }
     }
-    return 0;
+    return failed ? -1 : 0;
 }
 
 void mdg_muc_shutdown(mdg_muc *m, mdg_out *out)

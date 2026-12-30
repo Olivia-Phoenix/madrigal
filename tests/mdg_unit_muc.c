@@ -1270,6 +1270,49 @@ static void test_session_leave_and_shutdown(void)
     fixture_destroy(&f);
 }
 
+static void test_session_end_locked_room_store_failure(void)
+{
+    fixture f;
+    mdg_out out;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    join_ok(&f, &f.alice_r1, "room@conference.example.test", "n1", &out);
+    drop_out(&out);
+    CHECK(mdg_muc_occupant_count(&f.muc,
+                                 "room@conference.example.test") == 1);
+    f.muc.store = NULL;
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_muc_session_leave_all(&f.muc, &f.alice_r1, &out) != 0);
+    drop_out(&out);
+    CHECK(mdg_muc_occupant_count(&f.muc,
+                                 "room@conference.example.test") == 0);
+    CHECK(mdg_muc_room_count(&f.muc) == 0);
+    f.muc.store = f.store;
+    fixture_destroy(&f);
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    join_ok(&f, &f.alice_r1, "r1@conference.example.test", "n1", &out);
+    drop_out(&out);
+    join_ok(&f, &f.alice_r1, "r2@conference.example.test", "n2", &out);
+    drop_out(&out);
+    CHECK(mdg_muc_room_count(&f.muc) == 2);
+    f.muc.store = NULL;
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_muc_session_leave_all(&f.muc, &f.alice_r1, &out) != 0);
+    drop_out(&out);
+    CHECK(mdg_muc_occupant_count(&f.muc,
+                                 "r1@conference.example.test") == 0);
+    CHECK(mdg_muc_occupant_count(&f.muc,
+                                 "r2@conference.example.test") == 0);
+    CHECK(mdg_muc_room_count(&f.muc) == 0);
+    f.muc.store = f.store;
+    fixture_destroy(&f);
+}
+
 /* ---- IQ test helpers ---------------------------------------------------- */
 
 static int handle_iq(fixture *f, const mdg_session *sender, const char *xml,
@@ -4675,6 +4718,7 @@ int main(void)
     test_locked_room_leave_destroys();
     test_sweep_expiry_notifies_owner();
     test_session_leave_and_shutdown();
+    test_session_end_locked_room_store_failure();
     test_config_defaults_and_instant();
     test_config_validation_and_reconfigure();
     test_groupchat_archive_and_mirrors();
