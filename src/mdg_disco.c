@@ -2,12 +2,14 @@
 
 #include "mdg_log.h"
 #include "mdg_stanza.h"
+#include "regionq.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define MDG_DISCO_COMPONENT "mdg_disco"
+#define MDG_DISCO_ARENA_CAP (MDG_DISCO_XML_MAX * 8u + 4096u)
 #define MDG_DISCO_CLIENT_NS "jabber:client"
 #define MDG_DISCO_MAM_NS "urn:xmpp:mam:2"
 #define MDG_DISCO_MAM_EXTENDED_NS "urn:xmpp:mam:2#extended"
@@ -36,184 +38,128 @@ static char *dup_str(const char *s)
     return d;
 }
 
-static sg_node *node_new(const char *ns, const char *local)
+static sg_node *node_new(rq_arena *a, const char *ns, const char *local)
 {
-    sg_node *n = calloc(1, sizeof *n);
-
-    if (!n) {
-        return NULL;
-    }
-    n->ns = dup_str(ns ? ns : "");
-    n->local = dup_str(local);
-    if (!n->ns || !n->local) {
-        mdg_sg_free(n);
-        return NULL;
-    }
-    return n;
+    return mdg_sg_arena_node_new(a, ns ? ns : "", local);
 }
 
-static int node_add_attr(sg_node *n, const char *local, const char *value)
+static int node_add_attr(rq_arena *a, sg_node *n, const char *local,
+                         const char *value)
 {
-    sg_attr *grown;
-    sg_attr *a;
-
-    grown = realloc((void *)n->attrs,
-                    (n->attr_count + 1) * sizeof *grown);
-    if (!grown) {
-        return -1;
-    }
-    n->attrs = grown;
-    a = (sg_attr *)&n->attrs[n->attr_count];
-    memset(a, 0, sizeof *a);
-    a->ns = dup_str("");
-    a->local = dup_str(local);
-    a->value = dup_str(value);
-    if (!a->ns || !a->local || !a->value) {
-        free((void *)a->ns);
-        free((void *)a->local);
-        free((void *)a->value);
-        memset(a, 0, sizeof *a);
-        return -1;
-    }
-    n->attr_count++;
-    return 0;
+    return mdg_sg_arena_node_add_attr(a, n, local, value);
 }
 
-/* Appends child to parent and frees only child's container struct on
- * success; on failure the parent is unchanged and the caller frees child. */
-static int node_add_child(sg_node *parent, sg_node *child)
+/* Appends child to parent (arena arrays grow geometrically; old array is
+ * abandoned in the arena). */
+static int node_add_child(rq_arena *a, sg_node *parent, sg_node *child)
 {
-    sg_node *grown;
-
-    grown = realloc((void *)parent->children,
-                    (parent->child_count + 1) * sizeof *grown);
-    if (!grown) {
-        return -1;
-    }
-    parent->children = grown;
-    grown[parent->child_count] = *child;
-    parent->child_count++;
-    free(child);
-    return 0;
+    return mdg_sg_arena_node_add_child(a, parent, child);
 }
 
-static sg_node *iq_new(const char *type, const char *id, const char *from,
-                       const char *to)
+static sg_node *iq_new(rq_arena *a, const char *type, const char *id,
+                       const char *from, const char *to)
 {
-    sg_node *iq = node_new(MDG_DISCO_CLIENT_NS, "iq");
+    sg_node *iq = node_new(a, MDG_DISCO_CLIENT_NS, "iq");
 
     if (!iq) {
         return NULL;
     }
-    if (node_add_attr(iq, "type", type) != 0 ||
-        (id && node_add_attr(iq, "id", id) != 0) ||
-        (from && node_add_attr(iq, "from", from) != 0) ||
-        (to && node_add_attr(iq, "to", to) != 0)) {
-        mdg_sg_free(iq);
+    if (node_add_attr(a, iq, "type", type) != 0 ||
+        (id && node_add_attr(a, iq, "id", id) != 0) ||
+        (from && node_add_attr(a, iq, "from", from) != 0) ||
+        (to && node_add_attr(a, iq, "to", to) != 0)) {
         return NULL;
     }
     return iq;
 }
 
-static int add_identity(sg_node *query, const char *category,
+static int add_identity(rq_arena *a, sg_node *query, const char *category,
                         const char *type, const char *name)
 {
-    sg_node *id = node_new(MDG_DISCO_INFO_NS, "identity");
+    sg_node *id = node_new(a, MDG_DISCO_INFO_NS, "identity");
 
     if (!id) {
         return -1;
     }
-    if (node_add_attr(id, "category", category) != 0 ||
-        node_add_attr(id, "type", type) != 0 ||
-        (name && node_add_attr(id, "name", name) != 0)) {
-        mdg_sg_free(id);
+    if (node_add_attr(a, id, "category", category) != 0 ||
+        node_add_attr(a, id, "type", type) != 0 ||
+        (name && node_add_attr(a, id, "name", name) != 0)) {
         return -1;
     }
-    if (node_add_child(query, id) != 0) {
-        mdg_sg_free(id);
+    if (node_add_child(a, query, id) != 0) {
         return -1;
     }
     return 0;
 }
 
-static int add_feature(sg_node *query, const char *var)
+static int add_feature(rq_arena *a, sg_node *query, const char *var)
 {
-    sg_node *f = node_new(MDG_DISCO_INFO_NS, "feature");
+    sg_node *f = node_new(a, MDG_DISCO_INFO_NS, "feature");
 
     if (!f) {
         return -1;
     }
-    if (node_add_attr(f, "var", var) != 0) {
-        mdg_sg_free(f);
+    if (node_add_attr(a, f, "var", var) != 0) {
         return -1;
     }
-    if (node_add_child(query, f) != 0) {
-        mdg_sg_free(f);
+    if (node_add_child(a, query, f) != 0) {
         return -1;
     }
     return 0;
 }
 
-static int add_item(sg_node *query, const char *jid, const char *name)
+static int add_item(rq_arena *a, sg_node *query, const char *jid,
+                    const char *name)
 {
-    sg_node *item = node_new(MDG_DISCO_ITEMS_NS, "item");
+    sg_node *item = node_new(a, MDG_DISCO_ITEMS_NS, "item");
 
     if (!item) {
         return -1;
     }
-    if (node_add_attr(item, "jid", jid) != 0 ||
-        (name && node_add_attr(item, "name", name) != 0)) {
-        mdg_sg_free(item);
+    if (node_add_attr(a, item, "jid", jid) != 0 ||
+        (name && node_add_attr(a, item, "name", name) != 0)) {
         return -1;
     }
-    if (node_add_child(query, item) != 0) {
-        mdg_sg_free(item);
+    if (node_add_child(a, query, item) != 0) {
         return -1;
     }
     return 0;
 }
 
-static int add_text_child(sg_node *parent, const char *ns, const char *local,
-                          const char *text)
+static int add_text_child(rq_arena *a, sg_node *parent, const char *ns,
+                          const char *local, const char *text)
 {
-    sg_node *c = node_new(ns, local);
+    sg_node *c = node_new(a, ns, local);
 
     if (!c) {
         return -1;
     }
-    if (text) {
-        c->text = dup_str(text);
-        if (!c->text) {
-            mdg_sg_free(c);
-            return -1;
-        }
+    if (text && mdg_sg_arena_node_set_text(a, c, text) != 0) {
+        return -1;
     }
-    if (node_add_child(parent, c) != 0) {
-        mdg_sg_free(c);
+    if (node_add_child(a, parent, c) != 0) {
         return -1;
     }
     return 0;
 }
 
-static int add_form_field(sg_node *x, const char *var, const char *type,
-                          const char *value)
+static int add_form_field(rq_arena *a, sg_node *x, const char *var,
+                          const char *type, const char *value)
 {
-    sg_node *f = node_new(MDG_DISCO_DATA_NS, "field");
+    sg_node *f = node_new(a, MDG_DISCO_DATA_NS, "field");
 
     if (!f) {
         return -1;
     }
-    if (node_add_attr(f, "var", var) != 0 ||
-        node_add_attr(f, "type", type) != 0) {
-        mdg_sg_free(f);
+    if (node_add_attr(a, f, "var", var) != 0 ||
+        node_add_attr(a, f, "type", type) != 0) {
         return -1;
     }
-    if (value && add_text_child(f, MDG_DISCO_DATA_NS, "value", value) != 0) {
-        mdg_sg_free(f);
+    if (value &&
+        add_text_child(a, f, MDG_DISCO_DATA_NS, "value", value) != 0) {
         return -1;
     }
-    if (node_add_child(x, f) != 0) {
-        mdg_sg_free(f);
+    if (node_add_child(a, x, f) != 0) {
         return -1;
     }
     return 0;
@@ -241,7 +187,7 @@ static int is_ws(const char *s)
     return 1;
 }
 
-static int disco_fail(mdg_out *out, const mdg_session *sender,
+static int disco_fail(rq_arena *a, mdg_out *out, const mdg_session *sender,
                       const sp_node *root, const char *wire_from,
                       const char *err_type, const char *condition,
                       const char *reason)
@@ -250,24 +196,23 @@ static int disco_fail(mdg_out *out, const mdg_session *sender,
 
     mdg_log(MDG_LOG_INFO, MDG_DISCO_COMPONENT,
             "sending error to sender: %s (%s)", condition, reason);
-    if (mdg_sg_iq_error(error_id(root), wire_from, sender->full, err_type,
-                        condition, root, &stanza) != MDG_SG_OK ||
+    if (mdg_sg_iq_error_a(error_id(root), wire_from, sender->full, err_type,
+                          condition, root, a, &stanza) != MDG_SG_OK ||
         !stanza) {
         return -1;
     }
     if (mdg_out_add(out, sender->conn, stanza) != 0) {
-        mdg_sg_free(stanza);
         return -1;
     }
     return 0;
 }
 
-static int fail_with_error(mdg_out *out, const mdg_session *sender,
-                           const sp_node *root, const char *wire_from,
-                           const char *err_type, const char *condition,
-                           const char *reason)
+static int fail_with_error(rq_arena *a, mdg_out *out,
+                           const mdg_session *sender, const sp_node *root,
+                           const char *wire_from, const char *err_type,
+                           const char *condition, const char *reason)
 {
-    if (disco_fail(out, sender, root, wire_from, err_type, condition,
+    if (disco_fail(a, out, sender, root, wire_from, err_type, condition,
                    reason) != 0) {
         mdg_out_free(out);
         return -1;
@@ -278,9 +223,10 @@ static int fail_with_error(mdg_out *out, const mdg_session *sender,
 /* Validates an IQ carrying a disco query. Returns 0 when valid (setting
  * *is_info and *query_ns), 1 when an error response was emitted, -1 on
  * allocation/build failure. */
-static int validate_disco_query(mdg_out *out, const mdg_session *sender,
-                                const sp_node *root, const char *wire_from,
-                                int *is_info, const char **query_ns)
+static int validate_disco_query(rq_arena *a, mdg_out *out,
+                                const mdg_session *sender, const sp_node *root,
+                                const char *wire_from, int *is_info,
+                                const char **query_ns)
 {
     const char *type;
     const sp_node *child;
@@ -294,13 +240,13 @@ static int validate_disco_query(mdg_out *out, const mdg_session *sender,
     }
     type = mdg_sp_attr(root, "type");
     if (!type || strcmp(type, "get") != 0) {
-        return fail_with_error(out, sender, root, wire_from, "modify",
+        return fail_with_error(a, out, sender, root, wire_from, "modify",
                                "bad-request", "disco iq type") == 0
                    ? 1
                    : -1;
     }
     if (root->child_count != 1) {
-        return fail_with_error(out, sender, root, wire_from, "modify",
+        return fail_with_error(a, out, sender, root, wire_from, "modify",
                                "bad-request",
                                "disco iq must have exactly one child") == 0
                    ? 1
@@ -311,7 +257,7 @@ static int validate_disco_query(mdg_out *out, const mdg_session *sender,
     if (!child->local || strcmp(child->local, "query") != 0 ||
         (strcmp(cns, MDG_DISCO_INFO_NS) != 0 &&
          strcmp(cns, MDG_DISCO_ITEMS_NS) != 0)) {
-        return fail_with_error(out, sender, root, wire_from, "modify",
+        return fail_with_error(a, out, sender, root, wire_from, "modify",
                                "bad-request", "disco iq child") == 0
                    ? 1
                    : -1;
@@ -320,18 +266,19 @@ static int validate_disco_query(mdg_out *out, const mdg_session *sender,
         return -1;
     }
     for (i = 0; i < child->attr_count; i++) {
-        const sp_attr *a = &child->attrs[i];
-        const char *ans = a->ns ? a->ns : "";
+        const sp_attr *at = &child->attrs[i];
+        const char *ans = at->ns ? at->ns : "";
 
-        if (ans[0] != '\0' || !a->local ||
-            strcmp(a->local, "node") != 0) {
-            return fail_with_error(out, sender, root, wire_from, "modify",
-                                   "bad-request", "disco query attribute") == 0
+        if (ans[0] != '\0' || !at->local ||
+            strcmp(at->local, "node") != 0) {
+            return fail_with_error(a, out, sender, root, wire_from, "modify",
+                                   "bad-request",
+                                   "disco query attribute") == 0
                        ? 1
                        : -1;
         }
         if (seen_node) {
-            return fail_with_error(out, sender, root, wire_from, "modify",
+            return fail_with_error(a, out, sender, root, wire_from, "modify",
                                    "bad-request",
                                    "disco query duplicate attribute") == 0
                        ? 1
@@ -340,8 +287,9 @@ static int validate_disco_query(mdg_out *out, const mdg_session *sender,
         seen_node = 1;
     }
     if (seen_node) {
-        return fail_with_error(out, sender, root, wire_from, "cancel",
-                               "item-not-found", "disco node unsupported") == 0
+        return fail_with_error(a, out, sender, root, wire_from, "cancel",
+                               "item-not-found",
+                               "disco node unsupported") == 0
                    ? 1
                    : -1;
     }
@@ -349,14 +297,14 @@ static int validate_disco_query(mdg_out *out, const mdg_session *sender,
         if (!child->children) {
             return -1;
         }
-        return fail_with_error(out, sender, root, wire_from, "modify",
+        return fail_with_error(a, out, sender, root, wire_from, "modify",
                                "bad-request",
                                "disco query child element") == 0
                    ? 1
                    : -1;
     }
     if (!is_ws(child->text)) {
-        return fail_with_error(out, sender, root, wire_from, "modify",
+        return fail_with_error(a, out, sender, root, wire_from, "modify",
                                "bad-request", "disco query text") == 0
                    ? 1
                    : -1;
@@ -373,17 +321,18 @@ static int muc_enabled(const mdg_disco *d)
     return d && d->muc && d->muc->enabled && d->muc->muc_domain[0] != '\0';
 }
 
-static int add_common_features(sg_node *query, const mdg_disco *d)
+static int add_common_features(rq_arena *a, sg_node *query,
+                               const mdg_disco *d)
 {
-    if (add_feature(query, MDG_DISCO_INFO_NS) != 0 ||
-        add_feature(query, MDG_DISCO_ITEMS_NS) != 0 ||
-        add_feature(query, MDG_DISCO_MAM_NS) != 0 ||
-        add_feature(query, MDG_DISCO_MAM_EXTENDED_NS) != 0 ||
-        add_feature(query, MDG_DISCO_SID_NS) != 0) {
+    if (add_feature(a, query, MDG_DISCO_INFO_NS) != 0 ||
+        add_feature(a, query, MDG_DISCO_ITEMS_NS) != 0 ||
+        add_feature(a, query, MDG_DISCO_MAM_NS) != 0 ||
+        add_feature(a, query, MDG_DISCO_MAM_EXTENDED_NS) != 0 ||
+        add_feature(a, query, MDG_DISCO_SID_NS) != 0) {
         return -1;
     }
     if (muc_enabled(d) &&
-        add_feature(query, MDG_DISCO_MAM_GROUPCHAT_AVAILABLE_NS) != 0) {
+        add_feature(a, query, MDG_DISCO_MAM_GROUPCHAT_AVAILABLE_NS) != 0) {
         return -1;
     }
     return 0;
@@ -444,8 +393,8 @@ static int jid_cmp(const void *a, const void *b)
     return strcmp(sa, sb);
 }
 
-static int build_account_items(mdg_disco *d, const mdg_session *sender,
-                               sg_node *query)
+static int build_account_items(rq_arena *a, mdg_disco *d,
+                               const mdg_session *sender, sg_node *query)
 {
     disco_jids list;
     size_t i;
@@ -464,7 +413,7 @@ static int build_account_items(mdg_disco *d, const mdg_session *sender,
         qsort(list.items, list.count, sizeof list.items[0], jid_cmp);
     }
     for (i = 0; i < list.count; i++) {
-        if (add_item(query, list.items[i], NULL) != 0) {
+        if (add_item(a, query, list.items[i], NULL) != 0) {
             rc = -1;
             break;
         }
@@ -521,6 +470,7 @@ int mdg_disco_handle_server(mdg_disco *d, const mdg_session *sender,
     const char *wire_from;
     const char *query_ns = NULL;
     int is_info = 0;
+    rq_arena *arena;
     sg_node *iq = NULL;
     sg_node *query = NULL;
     int fits;
@@ -545,52 +495,64 @@ int mdg_disco_handle_server(mdg_disco *d, const mdg_session *sender,
     } else {
         return -1;
     }
+    arena = rq_arena_new(MDG_DISCO_ARENA_CAP);
+    if (!arena) {
+        return -1;
+    }
+    if (mdg_out_init_arena(out, arena) != 0) {
+        rq_arena_destroy(arena);
+        return -1;
+    }
     {
-        int vr = validate_disco_query(out, sender, root, wire_from, &is_info,
-                                      &query_ns);
+        int vr = validate_disco_query(arena, out, sender, root, wire_from,
+                                      &is_info, &query_ns);
 
         if (vr > 0) {
             return 0;
         }
         if (vr < 0) {
+            mdg_out_free(out);
             return -1;
         }
     }
 
-    iq = iq_new("result", error_id(root), wire_from, sender->full);
+    iq = iq_new(arena, "result", error_id(root), wire_from, sender->full);
     if (!iq) {
+        mdg_out_free(out);
         return -1;
     }
-    query = node_new(query_ns, "query");
+    query = node_new(arena, query_ns, "query");
     if (!query) {
         goto alloc_fail;
     }
     if (is_info) {
         if (target == MDG_DISCO_SERVER_DOMAIN) {
-            if (add_identity(query, "server", "im", d->local_domain) != 0) {
+            if (add_identity(arena, query, "server", "im",
+                             d->local_domain) != 0) {
                 goto alloc_fail;
             }
         } else {
-            if (add_identity(query, "account", "registered", NULL) != 0) {
+            if (add_identity(arena, query, "account", "registered",
+                             NULL) != 0) {
                 goto alloc_fail;
             }
         }
-        if (add_common_features(query, d) != 0) {
+        if (add_common_features(arena, query, d) != 0) {
             goto alloc_fail;
         }
     } else {
         if (target == MDG_DISCO_SERVER_DOMAIN) {
             if (muc_enabled(d) &&
-                add_item(query, d->muc->muc_domain, NULL) != 0) {
+                add_item(arena, query, d->muc->muc_domain, NULL) != 0) {
                 goto alloc_fail;
             }
         } else {
-            if (build_account_items(d, sender, query) != 0) {
+            if (build_account_items(arena, d, sender, query) != 0) {
                 goto alloc_fail;
             }
         }
     }
-    if (node_add_child(iq, query) != 0) {
+    if (node_add_child(arena, iq, query) != 0) {
         goto alloc_fail;
     }
     query = NULL;
@@ -602,13 +564,13 @@ int mdg_disco_handle_server(mdg_disco *d, const mdg_session *sender,
     if (fits == 0) {
         mdg_log(MDG_LOG_ERROR, MDG_DISCO_COMPONENT,
                 "disco result for %s exceeds budget", wire_from);
-        mdg_sg_free(iq);
-        return fail_with_error(out, sender, root, wire_from, "cancel",
+        rq_reset(arena);
+        return fail_with_error(arena, out, sender, root, wire_from, "cancel",
                                "resource-constraint",
                                "disco result too large");
     }
     if (mdg_out_add(out, sender->conn, iq) != 0) {
-        mdg_sg_free(iq);
+        mdg_out_free(out);
         return -1;
     }
     mdg_log(MDG_LOG_DEBUG, MDG_DISCO_COMPONENT, "serving disco %s for %s",
@@ -616,8 +578,9 @@ int mdg_disco_handle_server(mdg_disco *d, const mdg_session *sender,
     return 0;
 
 alloc_fail:
-    mdg_sg_free(query);
-    mdg_sg_free(iq);
+    mdg_sg_free_a(query);
+    mdg_sg_free_a(iq);
+    mdg_out_free(out);
     return -1;
 }
 
@@ -668,20 +631,20 @@ static int room_view_bare_cmp(const void *a, const void *b)
     return strcmp(va->bare, vb->bare);
 }
 
-static int add_service_info(sg_node *query)
+static int add_service_info(rq_arena *a, sg_node *query)
 {
-    if (add_identity(query, "conference", "text", NULL) != 0 ||
-        add_feature(query, MDG_DISCO_INFO_NS) != 0 ||
-        add_feature(query, MDG_DISCO_ITEMS_NS) != 0 ||
-        add_feature(query, MDG_DISCO_MUC_NS) != 0 ||
-        add_feature(query, MDG_DISCO_MAM_NS) != 0 ||
-        add_feature(query, MDG_DISCO_MAM_EXTENDED_NS) != 0) {
+    if (add_identity(a, query, "conference", "text", NULL) != 0 ||
+        add_feature(a, query, MDG_DISCO_INFO_NS) != 0 ||
+        add_feature(a, query, MDG_DISCO_ITEMS_NS) != 0 ||
+        add_feature(a, query, MDG_DISCO_MUC_NS) != 0 ||
+        add_feature(a, query, MDG_DISCO_MAM_NS) != 0 ||
+        add_feature(a, query, MDG_DISCO_MAM_EXTENDED_NS) != 0) {
         return -1;
     }
     return 0;
 }
 
-static int add_service_items(const mdg_muc *muc, sg_node *query)
+static int add_service_items(rq_arena *a, const mdg_muc *muc, sg_node *query)
 {
     room_view_list list;
     size_t i;
@@ -697,7 +660,8 @@ static int add_service_items(const mdg_muc *muc, sg_node *query)
               room_view_bare_cmp);
     }
     for (i = 0; i < list.count; i++) {
-        if (add_item(query, list.views[i].bare, list.views[i].roomname) != 0) {
+        if (add_item(a, query, list.views[i].bare, list.views[i].roomname) !=
+            0) {
             rc = -1;
             break;
         }
@@ -706,52 +670,51 @@ static int add_service_items(const mdg_muc *muc, sg_node *query)
     return rc;
 }
 
-static int add_room_info(const mdg_muc_room_view *v, sg_node *query)
+static int add_room_info(rq_arena *a, const mdg_muc_room_view *v,
+                         sg_node *query)
 {
     char occupants[32];
     sg_node *x;
 
-    if (add_identity(query, "conference", "text", v->roomname) != 0 ||
-        add_feature(query, MDG_DISCO_INFO_NS) != 0 ||
-        add_feature(query, MDG_DISCO_MUC_NS) != 0 ||
-        add_feature(query, MDG_DISCO_MAM_NS) != 0 ||
-        add_feature(query, MDG_DISCO_MAM_EXTENDED_NS) != 0 ||
-        add_feature(query, MDG_DISCO_SID_NS) != 0 ||
-        add_feature(query, "muc_public") != 0 ||
-        add_feature(query, v->membersonly ? "muc_membersonly" : "muc_open") !=
-            0 ||
-        add_feature(query,
+    if (add_identity(a, query, "conference", "text", v->roomname) != 0 ||
+        add_feature(a, query, MDG_DISCO_INFO_NS) != 0 ||
+        add_feature(a, query, MDG_DISCO_MUC_NS) != 0 ||
+        add_feature(a, query, MDG_DISCO_MAM_NS) != 0 ||
+        add_feature(a, query, MDG_DISCO_MAM_EXTENDED_NS) != 0 ||
+        add_feature(a, query, MDG_DISCO_SID_NS) != 0 ||
+        add_feature(a, query, "muc_public") != 0 ||
+        add_feature(a, query,
+                    v->membersonly ? "muc_membersonly" : "muc_open") != 0 ||
+        add_feature(a, query,
                     v->persistent ? "muc_persistent" : "muc_temporary") !=
             0 ||
-        add_feature(query,
+        add_feature(a, query,
                     v->moderated ? "muc_moderated" : "muc_unmoderated") != 0 ||
-        add_feature(query,
+        add_feature(a, query,
                     v->whois_anyone ? "muc_nonanonymous"
                                     : "muc_semianonymous") != 0 ||
-        add_feature(query, "muc_unsecured") != 0) {
+        add_feature(a, query, "muc_unsecured") != 0) {
         return -1;
     }
     snprintf(occupants, sizeof occupants, "%zu", v->occupant_count);
-    x = node_new(MDG_DISCO_DATA_NS, "x");
+    x = node_new(a, MDG_DISCO_DATA_NS, "x");
     if (!x) {
         return -1;
     }
-    if (node_add_attr(x, "type", "result") != 0 ||
-        add_form_field(x, "FORM_TYPE", "hidden",
+    if (node_add_attr(a, x, "type", "result") != 0 ||
+        add_form_field(a, x, "FORM_TYPE", "hidden",
                        MDG_DISCO_MUC_ROOMINFO_NS) != 0 ||
         (v->roomdesc &&
-         add_form_field(x, "muc#roominfo_description", "text-single",
+         add_form_field(a, x, "muc#roominfo_description", "text-single",
                         v->roomdesc) != 0) ||
         (v->subject &&
-         add_form_field(x, "muc#roominfo_subject", "text-single",
+         add_form_field(a, x, "muc#roominfo_subject", "text-single",
                         v->subject) != 0) ||
-        add_form_field(x, "muc#roominfo_occupants", "text-single",
+        add_form_field(a, x, "muc#roominfo_occupants", "text-single",
                        occupants) != 0) {
-        mdg_sg_free(x);
         return -1;
     }
-    if (node_add_child(query, x) != 0) {
-        mdg_sg_free(x);
+    if (node_add_child(a, query, x) != 0) {
         return -1;
     }
     return 0;
@@ -765,6 +728,7 @@ int mdg_disco_handle_muc(mdg_disco *d, const mdg_session *sender,
     const char *query_ns = NULL;
     int is_info = 0;
     mdg_muc_room_view view;
+    rq_arena *arena;
     sg_node *iq = NULL;
     sg_node *query = NULL;
     int fits;
@@ -778,53 +742,64 @@ int mdg_disco_handle_muc(mdg_disco *d, const mdg_session *sender,
         return -1;
     }
     wire_from = entity;
-    vr = validate_disco_query(out, sender, root, wire_from, &is_info,
+    arena = rq_arena_new(MDG_DISCO_ARENA_CAP);
+    if (!arena) {
+        return -1;
+    }
+    if (mdg_out_init_arena(out, arena) != 0) {
+        rq_arena_destroy(arena);
+        return -1;
+    }
+    vr = validate_disco_query(arena, out, sender, root, wire_from, &is_info,
                               &query_ns);
     if (vr > 0) {
         return 0;
     }
     if (vr < 0) {
+        mdg_out_free(out);
         return -1;
     }
     if (!muc_enabled(d)) {
-        return fail_with_error(out, sender, root, wire_from, "cancel",
+        return fail_with_error(arena, out, sender, root, wire_from, "cancel",
                                "service-unavailable", "disco muc disabled");
     }
     memset(&view, 0, sizeof view);
     if (is_room) {
         if (!mdg_muc_room_view_get(d->muc, entity, &view)) {
-            return fail_with_error(out, sender, root, wire_from, "cancel",
-                                   "item-not-found", "disco room not found");
+            return fail_with_error(arena, out, sender, root, wire_from,
+                                   "cancel", "item-not-found",
+                                   "disco room not found");
         }
         if (!is_info) {
-            return fail_with_error(out, sender, root, wire_from, "cancel",
-                                   "service-unavailable",
+            return fail_with_error(arena, out, sender, root, wire_from,
+                                   "cancel", "service-unavailable",
                                    "disco room items unsupported");
         }
     }
 
-    iq = iq_new("result", error_id(root), wire_from, sender->full);
+    iq = iq_new(arena, "result", error_id(root), wire_from, sender->full);
     if (!iq) {
+        mdg_out_free(out);
         return -1;
     }
-    query = node_new(query_ns, "query");
+    query = node_new(arena, query_ns, "query");
     if (!query) {
         goto alloc_fail;
     }
     if (is_room) {
-        if (add_room_info(&view, query) != 0) {
+        if (add_room_info(arena, &view, query) != 0) {
             goto alloc_fail;
         }
     } else if (is_info) {
-        if (add_service_info(query) != 0) {
+        if (add_service_info(arena, query) != 0) {
             goto alloc_fail;
         }
     } else {
-        if (add_service_items(d->muc, query) != 0) {
+        if (add_service_items(arena, d->muc, query) != 0) {
             goto alloc_fail;
         }
     }
-    if (node_add_child(iq, query) != 0) {
+    if (node_add_child(arena, iq, query) != 0) {
         goto alloc_fail;
     }
     query = NULL;
@@ -836,13 +811,13 @@ int mdg_disco_handle_muc(mdg_disco *d, const mdg_session *sender,
     if (fits == 0) {
         mdg_log(MDG_LOG_ERROR, MDG_DISCO_COMPONENT,
                 "disco result for %s exceeds budget", wire_from);
-        mdg_sg_free(iq);
-        return fail_with_error(out, sender, root, wire_from, "cancel",
+        rq_reset(arena);
+        return fail_with_error(arena, out, sender, root, wire_from, "cancel",
                                "resource-constraint",
                                "disco result too large");
     }
     if (mdg_out_add(out, sender->conn, iq) != 0) {
-        mdg_sg_free(iq);
+        mdg_out_free(out);
         return -1;
     }
     mdg_log(MDG_LOG_DEBUG, MDG_DISCO_COMPONENT, "serving disco %s for %s",
@@ -850,7 +825,8 @@ int mdg_disco_handle_muc(mdg_disco *d, const mdg_session *sender,
     return 0;
 
 alloc_fail:
-    mdg_sg_free(query);
-    mdg_sg_free(iq);
+    mdg_sg_free_a(query);
+    mdg_sg_free_a(iq);
+    mdg_out_free(out);
     return -1;
 }

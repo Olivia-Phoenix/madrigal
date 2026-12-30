@@ -1473,6 +1473,64 @@ static void test_disco_room_list_budget(void)
     mf_destroy(&f);
 }
 
+static void test_disco_arena_ownership_and_failure(void)
+{
+    fixture f;
+    mdg_out out;
+    int n;
+
+    fixture_init(&f);
+    if (!f.reg || !f.sender) {
+        fixture_destroy(&f);
+        return;
+    }
+    memset(&out, 0, sizeof out);
+    CHECK(handle_server_xml(&f.d, f.sender, MDG_DISCO_OWN_ACCOUNT,
+                            "<iq from='alice@example.test/r1' type='get'"
+                            " id='am1'><query xmlns='" MDG_DISCO_INFO_NS
+                            "'/></iq>",
+                            &out) == 0);
+    CHECK(out.count == 1);
+    CHECK(out.mode == MDG_OUT_ARENA);
+    CHECK(out.arena != NULL);
+    mdg_out_free(&out);
+    CHECK(out.mode == MDG_OUT_HEAP && out.arena == NULL);
+
+    /* Validation errors are also arena-backed. */
+    CHECK(handle_server_xml(&f.d, f.sender, MDG_DISCO_OWN_ACCOUNT,
+                            "<iq from='alice@example.test/r1' type='bogus'"
+                            " id='am2'><query xmlns='" MDG_DISCO_INFO_NS
+                            "'/></iq>",
+                            &out) == 0);
+    CHECK(out.count == 1);
+    CHECK(out.mode == MDG_OUT_ARENA && out.arena != NULL);
+    mdg_out_free(&out);
+
+    /* Forced arena allocation failures fail cleanly with no stale arena. */
+    for (n = 0; n < 24; n++) {
+        int rc;
+
+        mdg_sg_test_fail_arena_alloc_after(n);
+        memset(&out, 0, sizeof out);
+        rc = handle_server_xml(&f.d, f.sender, MDG_DISCO_OWN_ACCOUNT,
+                               "<iq from='alice@example.test/r1' type='get'"
+                               " id='am3'><query xmlns='" MDG_DISCO_INFO_NS
+                               "'/></iq>",
+                               &out);
+        mdg_sg_test_fail_arena_alloc_after(-1);
+        if (rc == 0) {
+            CHECK(out.count == 1);
+            CHECK(out.mode == MDG_OUT_ARENA && out.arena != NULL);
+        } else {
+            CHECK(rc == -1);
+            CHECK(out.count == 0 && out.mode == MDG_OUT_HEAP &&
+                  out.arena == NULL);
+        }
+        mdg_out_free(&out);
+    }
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_disco_is_query();
@@ -1487,6 +1545,7 @@ int main(void)
     test_disco_room_info_features();
     test_disco_room_errors_and_items();
     test_disco_room_list_budget();
+    test_disco_arena_ownership_and_failure();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
