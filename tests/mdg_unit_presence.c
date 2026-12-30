@@ -3684,6 +3684,71 @@ static void test_probe_bare_and_full(void)
     fixture_destroy(&f);
 }
 
+static void test_probe_directed_target_not_globally_available(void)
+{
+    fixture f;
+    mdg_out res;
+    sp_node *t = NULL;
+    int available = 0;
+    int priority = 0;
+    size_t i;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    seed_item(&f, "alice@example.test", "bob@example.test", XMP_ROSTER_TO, 0);
+    CHECK(presence_handle_xml(&f, f.alice_r1, "<presence/>", &res) == 0);
+    mdg_out_free(&res);
+
+    /* Bob never sends global available presence, only directed presence. */
+    CHECK(presence_handle_xml(
+              &f, f.bob_r1,
+              "<presence to='alice@example.test/r1'><status>hi</status>"
+              "</presence>",
+              &res) == 0);
+    CHECK(res.count == 1);
+    if (res.count == 1) {
+        CHECK(res.items[0].conn == &f.conn_alice_r1);
+        t = out_tree(&res.items[0]);
+        if (t) {
+            check_presence_attrs(t, NULL, "bob@example.test/r1",
+                                 "alice@example.test/r1", NULL);
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&res);
+    CHECK(mdg_presence_session_status(&f.presence, f.bob_r1, &available,
+                                      &priority) == 1);
+    CHECK(available == 0);
+
+    CHECK(presence_handle_xml(
+              &f, f.alice_r1,
+              "<presence type='probe' id='p1' to='bob@example.test/r1'/>",
+              &res) == 0);
+    CHECK(res.count == 1);
+    for (i = 0; i < res.count; i++) {
+        const char *type = NULL;
+
+        CHECK(res.items[i].conn == &f.conn_alice_r1);
+        t = out_tree(&res.items[i]);
+        if (t) {
+            type = mdg_sp_attr(t, "type");
+            CHECK(type == NULL || strcmp(type, "unsubscribed") != 0);
+            check_presence_attrs(t, "unavailable", "bob@example.test",
+                                 "alice@example.test", "p1");
+            CHECK(t->child_count == 0);
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&res);
+    check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                     XMP_ROSTER_TO, 0);
+
+    fixture_destroy(&f);
+}
+
 static void test_probe_self(void)
 {
     fixture f;
@@ -5824,6 +5889,7 @@ int main(void)
     test_directed_limits_and_targets();
     test_directed_large_set();
     test_probe_bare_and_full();
+    test_probe_directed_target_not_globally_available();
     test_probe_self();
     test_probe_errors();
     test_probe_second_resource_denied();

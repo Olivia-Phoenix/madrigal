@@ -1277,7 +1277,7 @@ static int full_directed_authorized(mdg_presence *p,
         return 0;
     }
     e = entry_lookup(p, s);
-    if (!e || !e->available) {
+    if (!e) {
         return 0;
     }
     return directed_contains(e, sender->bare) ||
