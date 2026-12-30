@@ -30,14 +30,20 @@ set(XMPP_SQLITE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xmpp-sqlite"
     CACHE PATH "Path to the xmpp-sqlite source tree")
 set(OP_HASHTABLE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../op_hashtable"
     CACHE PATH "Path to the op_hashtable source tree")
+set(XMPP_REGIONQ_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../regionq"
+    CACHE PATH "Path to the regionq source tree")
 set(XM_BUILD_TESTS OFF)
 set(XM_BUILD_FUZZERS OFF)
 set(XA_BUILD_TESTS OFF)
 set(XP_BUILD_TESTS OFF)
 set(XMP_BUILD_TESTS OFF)
+set(RQ_BUILD_TESTS OFF)
 add_subdirectory("${XMPP_CONNECTION_DIR}" "${CMAKE_BINARY_DIR}/XmppConnection")
 add_subdirectory("${XMPP_AUTH_DIR}" "${CMAKE_BINARY_DIR}/xmpp-auth")
 add_subdirectory("${XMPP_PERSISTENCE_DIR}" "${CMAKE_BINARY_DIR}/xmpp-persistence")
+if(NOT TARGET regionq)
+    add_subdirectory("${XMPP_REGIONQ_DIR}" "${CMAKE_BINARY_DIR}/regionq")
+endif()
 
 # Extensions off applies to Madrigal's own targets only: the sibling
 # XmppConnection build relies on GNU extensions (e.g. clock_gettime in
@@ -83,7 +89,7 @@ add_library(madrigal_core STATIC
     src/mdg_server.c)
 target_include_directories(madrigal_core PUBLIC src)
 target_link_libraries(madrigal_core PRIVATE xmppconnection xmpp_auth xmpp_platform
-    xmpp_i18n op_hashtable xmpp_persistence)
+    xmpp_i18n op_hashtable xmpp_persistence regionq)
 mdg_enable_warnings(madrigal_core)
 
 add_executable(madrigald src/main.c)
@@ -97,6 +103,11 @@ if(MDG_BUILD_TESTS)
     target_link_libraries(test_mdg_settings PRIVATE madrigal_core xmpp_platform xmpp_i18n)
     mdg_enable_warnings(test_mdg_settings)
     add_test(NAME mdg_settings COMMAND test_mdg_settings)
+
+    add_executable(test_mdg_regionq_link tests/test_mdg_regionq_link.c)
+    target_link_libraries(test_mdg_regionq_link PRIVATE madrigal_core regionq)
+    mdg_enable_warnings(test_mdg_regionq_link)
+    add_test(NAME mdg_regionq_link COMMAND test_mdg_regionq_link)
 
     add_executable(test_mdg_auth tests/mdg_unit_auth.c tests/mdg_test_support.c)
     target_link_libraries(test_mdg_auth PRIVATE madrigal_core xmpp_auth xmpp_i18n xmpp_platform xmppconnection)

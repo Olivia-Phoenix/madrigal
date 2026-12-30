@@ -4,27 +4,28 @@ When the user says "the madrigal codebase", that means all the Madrigal-related
 repos in this workspace — `madrigal` plus the sibling projects it builds on
 (`XmppConnection`, `StanzaParser`, `StanzaGenerator`, `xmpp-auth`, `xmpp-crypto`,
 `xmpp-i18n`, `xmpp-persistence`, `xmpp-platform`, `xmpp-sqlite`, `op_hashtable`,
-`xmpp-build`) — but **not** vendored third-party dependencies (the vendored
-SQLite amalgamation under `xmpp-sqlite`, or provisioned libraries such as
-mbedTLS/Expat).
+`regionq`, `xmpp-build`) - but **not** vendored third-party dependencies (the
+vendored SQLite amalgamation under `xmpp-sqlite`, or provisioned libraries such
+as mbedTLS/Expat).
 
 C11 + CMake XMPP chat server (binary `madrigald`, core static library
 `madrigal_core`, C prefix `mdg_`, MIT + NO CLAUDE (MITNC-1.0)); local-only repo, no remote;
 all commits reach `main` via fast-forward from a verified branch/worktree (see
 the system-level `AGENTS.md`). Built on `XmppConnection`, `xmpp-auth`, `xmpp-platform`
-(proactor), `xmpp-i18n`, `xmpp-persistence`, `op_hashtable` and transitively
-`xmpp-sqlite`/`xmpp-crypto`/Stanza libs; current slices are the c2s skeleton,
+(proactor), `xmpp-i18n`, `xmpp-persistence`, `op_hashtable`, `regionq` and
+transitively `xmpp-sqlite`/`xmpp-crypto`/Stanza libs; current slices are the c2s skeleton,
 the RFC 6121 roster store/IQ slice, local presence/subscription flows, local
 1:1 messaging with a durable offline archive, MAM (`urn:xmpp:mam:2`) queries
 with XEP-0441 preferences, core MUC (XEP-0045) and XEP-0030 service discovery
 for the server, own account, MUC service and active rooms.
 Sibling subprojects are added with
 `XM_BUILD_TESTS`/`XM_BUILD_FUZZERS`/`XA_BUILD_TESTS`/`XP_BUILD_TESTS`/
-`XMP_BUILD_TESTS` OFF via `XMPP_CONNECTION_DIR`, `XMPP_AUTH_DIR`,
-`XMPP_PLATFORM_DIR`, `XMPP_PERSISTENCE_DIR` (defaults `../XmppConnection`,
-`../xmpp-auth`, `../xmpp-platform`, `../xmpp-persistence`); `xmppconnection`,
-`xmpp_auth`, `xmpp_platform`, `xmpp_i18n`, `op_hashtable` and `xmpp_persistence`
-are linked PRIVATE.
+`XMP_BUILD_TESTS`/`RQ_BUILD_TESTS` OFF via `XMPP_CONNECTION_DIR`,
+`XMPP_AUTH_DIR`, `XMPP_PLATFORM_DIR`, `XMPP_PERSISTENCE_DIR`,
+`XMPP_REGIONQ_DIR` (defaults `../XmppConnection`, `../xmpp-auth`,
+`../xmpp-platform`, `../xmpp-persistence`, `../regionq`); `xmppconnection`,
+`xmpp_auth`, `xmpp_platform`, `xmpp_i18n`, `op_hashtable`, `xmpp_persistence`
+and `regionq` are linked PRIVATE.
 
 - **Layout:** `src/main.c` (CLI dispatch), `mdg_settings.[ch]` (key/value file
   parser, settings source vtable, typed `mdg_config`), `mdg_log.[ch]`,
@@ -106,11 +107,12 @@ are linked PRIVATE.
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
   `run-tests.ps1` (`madrigal` is the last runner item).
-- **Tests (21):** `mdg_settings`, `mdg_auth`, `mdg_cli_it`, `mdg_jid`,
-  `mdg_stanza`, `mdg_registry`, `mdg_roster`, `mdg_presence`, `mdg_message`,
-  `mdg_router`, `mdg_mam`, `mdg_disco`, `mdg_muc`, `mdg_server_it`,
-  `mdg_routing_it`, `mdg_roster_it`, `mdg_presence_it`, `mdg_message_it`,
-  `mdg_mam_it`, `mdg_muc_it`, `mdg_disco_it`.
+- **Tests (22):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
+  `mdg_cli_it`, `mdg_jid`, `mdg_stanza`, `mdg_registry`, `mdg_roster`,
+  `mdg_presence`, `mdg_message`, `mdg_router`, `mdg_mam`, `mdg_disco`,
+  `mdg_muc`, `mdg_server_it`, `mdg_routing_it`, `mdg_roster_it`,
+  `mdg_presence_it`, `mdg_message_it`, `mdg_mam_it`, `mdg_muc_it`,
+  `mdg_disco_it`.
   Integration tests spawn `madrigald` over loopback with temp auth +
   `madrigal_db` databases and the cert fixtures.
 - **Config (`key = value`, `--config PATH` required, no default paths):**
