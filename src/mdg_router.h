@@ -4,6 +4,8 @@
 #include "mdg_registry.h"
 #include "mdg_stanza.h"
 
+struct rq_arena;
+
 typedef enum {
     MDG_ROUTE_DROP = 0,
     MDG_ROUTE_FORWARD,
@@ -18,6 +20,8 @@ typedef struct {
     sg_node *stanza;    /* FORWARD/ERROR_TO_SENDER: owned tree;
                            DROP/SERVER: NULL */
     const char *reason; /* static debug string, never freed */
+    struct rq_arena *arena; /* owns stanza when non-NULL; freed by
+                               mdg_router_result_free */
 } mdg_route_result;
 
 typedef struct {

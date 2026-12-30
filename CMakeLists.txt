@@ -158,7 +158,7 @@ if(MDG_BUILD_TESTS)
     add_test(NAME mdg_message COMMAND test_mdg_message)
 
     add_executable(test_mdg_router tests/mdg_unit_router.c)
-    target_link_libraries(test_mdg_router PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable)
+    target_link_libraries(test_mdg_router PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable regionq)
     mdg_enable_warnings(test_mdg_router)
     add_test(NAME mdg_router COMMAND test_mdg_router)
 

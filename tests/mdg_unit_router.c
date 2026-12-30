@@ -2,11 +2,23 @@
 
 #include "mdg_registry.h"
 #include "mdg_stanza.h"
+#include "regionq.h"
 #include "stanza_generator.h"
 #include "stanza_parser.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/asan_interface.h>
+#define MDG_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#include <sanitizer/asan_interface.h>
+#define MDG_TEST_ASAN 1
+#endif
+#endif
 
 static int g_failures = 0;
 
@@ -1259,6 +1271,106 @@ static void test_invalid_args(void)
     fixture_destroy(&f);
 }
 
+static void test_arena_ownership_and_cap(void)
+{
+    fixture f;
+    mdg_route_result res;
+    rq_arena *arena;
+    sg_node *stanza;
+    char *huge;
+    sp_attr attrs[5];
+    sp_node root;
+
+    fixture_init(&f);
+    if (!f.reg) {
+        return;
+    }
+
+    /* Forwarded copies live in a result-owned arena. */
+    CHECK(route_xml(&f.router, f.alice,
+                    "<iq from='alice@example.test/ResA'"
+                    " to='bob@example.test/ResB' id='ar1' type='get'>"
+                    "<q xmlns='urn:x'/></iq>",
+                    &res) == 0);
+    CHECK(res.kind == MDG_ROUTE_FORWARD);
+    CHECK(res.arena != NULL);
+    CHECK(res.stanza != NULL);
+    if (res.arena) {
+        CHECK(rq_used(res.arena) > 0);
+        CHECK(rq_root(res.arena) == NULL);
+    }
+    arena = res.arena;
+    stanza = res.stanza;
+    (void)arena;
+    (void)stanza;
+    mdg_router_result_free(&res);
+    CHECK(res.arena == NULL && res.stanza == NULL);
+#ifdef MDG_TEST_ASAN
+    CHECK(__asan_address_is_poisoned(stanza) != 0);
+#endif
+
+    /* Error responses also use a result-owned arena. */
+    CHECK(route_xml(&f.router, f.alice,
+                    "<iq from='alice@example.test/ResA'"
+                    " to='bob@example.test/ResB' id='ar2' type='get'>"
+                    "<q xmlns='urn:x'/></iq>",
+                    &res) == 0);
+    mdg_router_result_free(&res);
+    CHECK(route_xml(&f.router, f.alice,
+                    "<iq from='alice@example.test/ResA'"
+                    " to='bob@example.test/ResB' id='ar3' type='bogus'/>",
+                    &res) == 0);
+    CHECK(res.kind == MDG_ROUTE_ERROR_TO_SENDER);
+    CHECK(res.arena != NULL);
+    CHECK(res.stanza != NULL);
+    mdg_router_result_free(&res);
+
+    /* Oversized input is rejected cleanly before building a tree. */
+    huge = (char *)malloc(2u * 1024u * 1024u);
+    CHECK(huge != NULL);
+    if (huge) {
+        memset(huge, 'x', 2u * 1024u * 1024u - 1u);
+        huge[2u * 1024u * 1024u - 1u] = '\0';
+        memset(attrs, 0, sizeof attrs);
+        attrs[0].name = "from";
+        attrs[0].local = "from";
+        attrs[0].ns = "";
+        attrs[0].value = "alice@example.test/ResA";
+        attrs[1].name = "to";
+        attrs[1].local = "to";
+        attrs[1].ns = "";
+        attrs[1].value = "bob@example.test/ResB";
+        attrs[2].name = "id";
+        attrs[2].local = "id";
+        attrs[2].ns = "";
+        attrs[2].value = "big1";
+        attrs[3].name = "type";
+        attrs[3].local = "type";
+        attrs[3].ns = "";
+        attrs[3].value = "get";
+        attrs[4].name = "x";
+        attrs[4].local = "x";
+        attrs[4].ns = "";
+        attrs[4].value = huge;
+        memset(&root, 0, sizeof root);
+        root.ns = "jabber:client";
+        root.local = "iq";
+        root.text = "";
+        root.attrs = attrs;
+        root.attr_count = 5;
+        memset(&res, 0, sizeof res);
+        CHECK(mdg_router_handle(&f.router, f.alice, &root, &res) == -1);
+        CHECK(res.kind == MDG_ROUTE_DROP);
+        CHECK(res.stanza == NULL);
+        CHECK(res.arena == NULL);
+        CHECK_STR(res.reason, "alloc_failed");
+        mdg_router_result_free(&res);
+        free(huge);
+    }
+
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_non_iq_dropped();
@@ -1276,6 +1388,7 @@ int main(void)
     test_non_local_domain();
     test_unknown_local_full();
     test_invalid_args();
+    test_arena_ownership_and_cap();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
