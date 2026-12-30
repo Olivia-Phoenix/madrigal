@@ -41,7 +41,13 @@ and `regionq` are linked PRIVATE.
   `mdg_out.[ch]` (ordered `{conn, sg_node}` output list shared by server
   handlers, geometric capacity growth; heap/arena/shared ownership modes with
   `mdg_out_init_arena`/`mdg_out_init_shared`, range-checked `mdg_out_add`, and
-  `mdg_out_free` destroying the arena or releasing the shared ref), `mdg_registry.[ch]` (session reserve/commit/
+  `mdg_out_free` destroying the arena or releasing the shared ref),
+  `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
+  `mdg_wm` envelopes for `CONN_OPEN`/`CONN_READY`/`STANZA`/`CONN_CLOSE`/`BIND_REQ`/
+  `BIND_RESP`/`DELIVERY`/`DRAIN_START`/`STOP` with opaque `uint64_t` connection
+  ids, worker index, strict size/offset/count validation, socket-take and
+  shared-delivery release helpers; `mdg_wm_test_fail_alloc_after` is
+  `MDG_TEST_HOOKS`-only), `mdg_registry.[ch]` (session reserve/commit/
   cancel/release/supersede over `op_hashtable`, plus a bare-JID index for
   `mdg_registry_visit_bare`),
   `mdg_roster.[ch]` (roster IQ handler, exported result/push/budget helpers,
@@ -116,16 +122,19 @@ and `regionq` are linked PRIVATE.
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
   `run-tests.ps1` (`madrigal` is the last runner item).
-- **Tests (22):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
-  `mdg_cli_it`, `mdg_jid`, `mdg_stanza`, `mdg_registry`, `mdg_roster`,
+- **Tests (23):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
+  `mdg_cli_it`, `mdg_jid`, `mdg_stanza`, `mdg_worker_msg`, `mdg_registry`,
+  `mdg_roster`,
   `mdg_presence`, `mdg_message`, `mdg_router`, `mdg_mam`, `mdg_disco`,
   `mdg_muc`, `mdg_server_it`, `mdg_routing_it`, `mdg_roster_it`,
   `mdg_presence_it`, `mdg_message_it`, `mdg_mam_it`, `mdg_muc_it`,
   `mdg_disco_it`.
   Unit tests include arena ownership/round-trip, `mdg_out` heap/arena/shared
-  mode separation, router arena cap/failure, and forced arena allocation
-  failures via the test-only `mdg_sg_test_fail_arena_alloc_after` hook
-  (`MDG_TEST_HOOKS` only; absent from production builds).
+  mode separation, router arena cap/failure, worker message round-trip/corrupt
+  bounds/arena failure/ASan poison checks, and forced arena allocation
+  failures via the test-only `mdg_sg_test_fail_arena_alloc_after` and
+  `mdg_wm_test_fail_alloc_after` hooks (`MDG_TEST_HOOKS` only; absent from
+  production builds).
   Integration tests spawn `madrigald` over loopback with temp auth +
   `madrigal_db` databases and the cert fixtures.
 - **Config (`key = value`, `--config PATH` required, no default paths):**
