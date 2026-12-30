@@ -3507,6 +3507,55 @@ static void test_kick_ban_and_atomicity(void)
     fixture_destroy(&f);
 }
 
+static void test_admin_last_owner_batch_rejected(void)
+{
+    fixture f;
+    mdg_out out;
+    const char *room = "room@conference.example.test";
+    static const field_pair persist[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+    };
+    const sg_node *q;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    CHECK(seed_room_raw(f.store, room, "alice@example.test",
+                        (int64_t)xp_wall_ms(), MDG_MUC_LOCK_TIMEOUT_MS, persist,
+                        1, 1) == 0);
+    store_set_aff(&f, room, "bob@example.test", XMP_AFF_OWNER,
+                  XMP_NICK_KEEP, NULL);
+    CHECK(mdg_muc_restore(&f.muc) == 0);
+    join_ok(&f, &f.alice_r1, room, "nA", &out);
+    drop_out(&out);
+
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='au1' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item jid='bob@example.test' affiliation='member'/>"
+                    "<item jid='alice@example.test' affiliation='member'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.alice_r1, "au1", "cancel", "conflict", room, 1);
+    drop_out(&out);
+
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='get' id='au2' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+                    "<item affiliation='owner'/></query></iq>",
+                    &out) == 0);
+    q = admin_result_query(&out, 0, &f.alice_r1, "au2", room);
+    CHECK(q && q->child_count == 2);
+    if (q) {
+        CHECK(query_find_item(q, "jid", "alice@example.test") != NULL);
+        CHECK(query_find_item(q, "jid", "bob@example.test") != NULL);
+    }
+    drop_out(&out);
+    fixture_destroy(&f);
+}
+
 static void test_voice_and_moderator_roles(void)
 {
     fixture f;
@@ -4632,6 +4681,7 @@ int main(void)
     test_groupchat_plain_and_stripping();
     test_subject_changes();
     test_affiliation_lists_and_changes();
+    test_admin_last_owner_batch_rejected();
     test_kick_ban_and_atomicity();
     test_voice_and_moderator_roles();
     test_room_mam_and_access();

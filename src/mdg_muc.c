@@ -4834,6 +4834,7 @@ static int handle_admin_set(mdg_muc *m, const mdg_session *sender,
         xmp_affiliation req_aff;
         int req_rank;
         size_t owners = 0;
+        size_t owners_after;
 
         if (store_aff_list(m, r->bare, &alist) != 0) {
             free(items);
@@ -4853,6 +4854,7 @@ static int handle_admin_set(mdg_muc *m, const mdg_session *sender,
             return admin_error(out, sender, root, r->bare, "auth",
                                "forbidden", "not admin");
         }
+        owners_after = owners;
         for (i = 0; i < count; i++) {
             xmp_affiliation cur = list_lookup(&alist, items[i].jid);
             size_t k;
@@ -4893,6 +4895,18 @@ static int handle_admin_set(mdg_muc *m, const mdg_session *sender,
                 return admin_error(out, sender, root, r->bare, "cancel",
                                    "conflict", "last owner");
             }
+            if (cur == XMP_AFF_OWNER && items[i].aff != XMP_AFF_OWNER) {
+                owners_after--;
+            } else if (cur != XMP_AFF_OWNER &&
+                       items[i].aff == XMP_AFF_OWNER) {
+                owners_after++;
+            }
+        }
+        if (owners_after < 1) {
+            xmp_affiliation_list_free(&alist);
+            free(items);
+            return admin_error(out, sender, root, r->bare, "cancel",
+                               "conflict", "last owner");
         }
         xmp_affiliation_list_free(&alist);
         rc = apply_aff_items(m, r, sender, root, items, count, actor, out);
