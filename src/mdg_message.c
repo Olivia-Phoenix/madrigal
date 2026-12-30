@@ -212,6 +212,13 @@ static int append_plain_delivery(const mdg_session *sender,
                 "allocation failure copying message for %s", target->full);
         return -1;
     }
+    if (mdg_sg_remove_children(copy, MDG_STANZA_ID_NS, "stanza-id") < 0) {
+        mdg_sg_free(copy);
+        mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,
+                "allocation failure stripping stanza-id for %s",
+                target->full);
+        return -1;
+    }
     if (mdg_out_add(out, target->conn, copy) != 0) {
         mdg_sg_free(copy);
         mdg_log(MDG_LOG_ERROR, MDG_MESSAGE_COMPONENT,

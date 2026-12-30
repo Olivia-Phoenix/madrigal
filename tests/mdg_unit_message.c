@@ -1745,6 +1745,38 @@ static void test_non_body_not_archived(void)
     fixture_destroy(&f);
 }
 
+static void test_plain_delivery_strips_client_stanza_id(void)
+{
+    fixture f;
+    mdg_out out;
+
+    fixture_init(&f);
+    if (!f.store || !f.auth || !f.reg) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.bob_r1, 0);
+    CHECK(message_handle_xml(&f, f.alice_r1,
+                             "<message to='bob@example.test' id='m1'>"
+                             "<stanza-id xmlns='urn:xmpp:sid:0' id='forged' "
+                             "by='alice@example.test'/></message>",
+                             &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1) {
+        sp_node *t = out_tree(&out.items[0]);
+
+        CHECK(out.items[0].conn == &f.conn_bob_r1);
+        CHECK(t != NULL);
+        if (t) {
+            CHECK_STR(mdg_sp_attr(t, "to"), "bob@example.test");
+            CHECK(stanza_id_count(t) == 0);
+        }
+        mdg_sp_free(t);
+    }
+    mdg_out_free(&out);
+    fixture_destroy(&f);
+}
+
 static void check_preserved_children(const sp_node *t, const char *uid,
                                      const char *by)
 {
@@ -3798,6 +3830,7 @@ int main(void)
     test_offline_normal_stored_pending();
     test_archive_self_message_single_row();
     test_non_body_not_archived();
+    test_plain_delivery_strips_client_stanza_id();
     test_archive_preserves_children_and_bodies();
     test_size_budget_and_client_stanza_id();
     test_offline_store_flag();
