@@ -1080,7 +1080,7 @@ static void test_queue_cap_close(void)
     mdg_test_remove_dir(g_dir);
 }
 
-/* ---- Scenario 7: oversized forwarded stanza is dropped, not fatal ----- */
+/* ---- Scenario 7: oversized inbound IQ is rejected, not fatal ---------- */
 
 static void check_forward_iq(const char *label, mdg_tc *tc, const char *id,
                              const char *from, const char *to,
@@ -1131,6 +1131,74 @@ static void check_forward_iq(const char *label, mdg_tc *tc, const char *id,
         !s->children[0].text || strcmp(s->children[0].text, payload) != 0) {
         fprintf(stderr, "FAIL %s: payload child missing or wrong\n", label);
         g_failures++;
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void check_oversize_iq_error(const char *label, mdg_tc *tc,
+                                    const char *id, const char *from,
+                                    const char *to)
+{
+    sp_node *s = NULL;
+    const char *got;
+    int r = mdg_tc_collect_stanza(tc, 3000, &s);
+
+    if (r != 1 || !s) {
+        fprintf(stderr, "FAIL %s: collect=%d (no stanza)\n", label, r);
+        g_failures++;
+        mdg_tc_stanza_free(s);
+        return;
+    }
+    if (!s->local || strcmp(s->local, "iq") != 0 || !s->ns ||
+        strcmp(s->ns, "jabber:client") != 0) {
+        fprintf(stderr, "FAIL %s: root {%s}%s, want {jabber:client}iq\n", label,
+                s->ns ? s->ns : "", s->local ? s->local : "(null)");
+        g_failures++;
+    }
+    got = sp_attr_local(s, "type");
+    if (!got || strcmp(got, "error") != 0) {
+        fprintf(stderr, "FAIL %s: type='%s', want 'error'\n", label,
+                got ? got : "(absent)");
+        g_failures++;
+    }
+    got = sp_attr_local(s, "id");
+    if (!got || strcmp(got, id) != 0) {
+        fprintf(stderr, "FAIL %s: id='%s', want '%s'\n", label,
+                got ? got : "(absent)", id);
+        g_failures++;
+    }
+    got = sp_attr_local(s, "from");
+    if (!got || strcmp(got, from) != 0) {
+        fprintf(stderr, "FAIL %s: from='%s', want '%s'\n", label,
+                got ? got : "(absent)", from);
+        g_failures++;
+    }
+    got = sp_attr_local(s, "to");
+    if (!got || strcmp(got, to) != 0) {
+        fprintf(stderr, "FAIL %s: to='%s', want '%s'\n", label,
+                got ? got : "(absent)", to);
+        g_failures++;
+    }
+    if (s->child_count != 1 || !s->children) {
+        fprintf(stderr, "FAIL %s: error iq has %lu children, want 1\n", label,
+                (unsigned long)s->child_count);
+        g_failures++;
+    } else {
+        const sp_node *err = &s->children[0];
+
+        got = sp_attr_local(err, "type");
+        if (!err->local || strcmp(err->local, "error") != 0 ||
+            !err->ns || strcmp(err->ns, "jabber:client") != 0 || !got ||
+            strcmp(got, "cancel") != 0 || err->child_count != 1 ||
+            !err->children) {
+            fprintf(stderr, "FAIL %s: malformed error element\n", label);
+            g_failures++;
+        } else if (!err->children[0].local ||
+                   strcmp(err->children[0].local,
+                          "resource-constraint") != 0) {
+            fprintf(stderr, "FAIL %s: missing resource-constraint\n", label);
+            g_failures++;
+        }
     }
     mdg_tc_stanza_free(s);
 }
@@ -1216,7 +1284,7 @@ static void test_oversize_stanza_drop(void)
                     g_failures++;
                 }
                 for (tries = 0; tries < 5000 && payload; tries++) {
-                    if (log_contains_needle("dropping stanza")) {
+                    if (log_contains_needle("iq too large")) {
                         logged = 1;
                         break;
                     }
@@ -1234,13 +1302,14 @@ static void test_oversize_stanza_drop(void)
                 CHECK(!mdg_tc_had_error(target));
                 CHECK(!mdg_tc_had_error(sender));
 
-                /* Neither side received the oversized stanza. */
+                /* Target gets no forwarded copy; sender gets a minimal
+                 * resource-constraint error with no oversized echo. */
                 CHECK(mdg_tc_collect_stanza(target, 250, &s) == 0);
                 mdg_tc_stanza_free(s);
                 s = NULL;
-                CHECK(mdg_tc_collect_stanza(sender, 250, &s) == 0);
-                mdg_tc_stanza_free(s);
-                s = NULL;
+                check_oversize_iq_error("oversize reply", sender, "big-1",
+                                        "admin@example.test/t",
+                                        "admin@example.test/s");
 
                 /* Both connections are healthy: a small exchange works. */
                 if (send_forward_iq(sender, "small-1", "admin@example.test/t",
