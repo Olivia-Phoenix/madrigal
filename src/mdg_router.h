@@ -15,8 +15,9 @@ typedef enum {
 
 typedef struct {
     mdg_route_kind kind;
-    void *target_conn;  /* FORWARD: target session's conn; ERROR_TO_SENDER:
-                           sender's conn; DROP/SERVER: NULL */
+    mdg_conn_token target_conn; /* opaque conn token: FORWARD target session's
+                                 * conn; ERROR_TO_SENDER sender's conn;
+                                 * DROP/SERVER: NULL. Never dereferenced here. */
     sg_node *stanza;    /* FORWARD/ERROR_TO_SENDER: owned tree;
                            DROP/SERVER: NULL */
     const char *reason; /* static debug string, never freed */

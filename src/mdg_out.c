@@ -85,7 +85,7 @@ static int out_owns(const mdg_out *out, const sg_node *stanza)
     return p >= out->own_lo && p < out->own_hi;
 }
 
-int mdg_out_add(mdg_out *out, void *conn, sg_node *stanza)
+int mdg_out_add(mdg_out *out, mdg_conn_token conn, sg_node *stanza)
 {
     mdg_out_item *grown;
     size_t ncap;

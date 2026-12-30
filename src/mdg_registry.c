@@ -204,7 +204,7 @@ static int copy_field(char *dst, size_t cap, const char *src)
 
 static mdg_session *session_new(const char *localpart, const char *domain,
                                 const char *bare, const char *resource,
-                                const char *full, void *conn)
+                                const char *full, mdg_conn_token conn)
 {
     mdg_session *s = calloc(1, sizeof *s);
 
@@ -226,7 +226,7 @@ static mdg_session *session_new(const char *localpart, const char *domain,
 
 mdg_bind_status mdg_registry_bind(mdg_registry *r,
     const char *prepared_localpart, const char *canonical_domain,
-    const char *requested_resource, void *conn,
+    const char *requested_resource, mdg_conn_token conn,
     mdg_random_fn rnd, void *rnd_ctx,
     mdg_session **out_session, mdg_session **superseded)
 {

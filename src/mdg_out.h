@@ -1,6 +1,7 @@
 #ifndef MDG_OUT_H
 #define MDG_OUT_H
 
+#include "mdg_conn.h"
 #include "stanza_generator.h"
 
 #include <stddef.h>
@@ -9,11 +10,12 @@
 struct rq_arena;
 struct rq_shared;
 
-/* One server handler output: the target connection (opaque to this module)
- * and a stanza tree owned by the list (heap mode) or by the arena/shared
- * backing the list (arena/shared modes). */
+/* One server handler output: the opaque target connection token (never
+ * dereferenced by the state/handler layer; the transport delivery sink owns
+ * the token -> connection mapping) and a stanza tree owned by the list (heap
+ * mode) or by the arena/shared backing the list (arena/shared modes). */
 typedef struct {
-    void *conn;
+    mdg_conn_token conn;
     sg_node *stanza;
 } mdg_out_item;
 
@@ -54,7 +56,7 @@ int mdg_out_init_shared(mdg_out *out, struct rq_shared *shared);
  * the list is freed). In heap mode stanzas are freed by mdg_out_free; in
  * arena/shared mode mdg_out_free destroys/releases the backing store instead.
  */
-int mdg_out_add(mdg_out *out, void *conn, sg_node *stanza);
+int mdg_out_add(mdg_out *out, mdg_conn_token conn, sg_node *stanza);
 
 /* Frees a heap-mode list and every stanza (with mdg_sg_free); in arena mode
  * destroys the arena; in shared mode releases the shared reference. Resets

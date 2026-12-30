@@ -42,7 +42,12 @@ and `regionq` are linked PRIVATE.
   handlers, geometric capacity growth; heap/arena/shared ownership modes with
   `mdg_out_init_arena`/`mdg_out_init_shared`, range-checked `mdg_out_add`, and
   `mdg_out_free` destroying the arena or releasing the shared ref),
-  `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
+  `mdg_conn.h` (opaque `mdg_conn_token` alias used in `mdg_session.conn`,
+  `mdg_out_item.conn` and `mdg_route_result.target_conn`; state/handler code
+  never dereferences it), `mdg_delivery.[ch]` (transport delivery boundary:
+  direct `mdg_delivery_sink` maps registered opaque tokens to transport handles
+  via `op_hashtable`, delivers `mdg_out` items in order, and skips stale/unknown
+  tokens), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
   `mdg_wm` envelopes for `CONN_OPEN`/`CONN_READY`/`STANZA`/`CONN_CLOSE`/`BIND_REQ`/
   `BIND_RESP`/`DELIVERY`/`DRAIN_START`/`STOP` with opaque `uint64_t` connection
   ids, worker index, strict size/offset/count validation, socket-take and
@@ -91,7 +96,7 @@ and `regionq` are linked PRIVATE.
   preference-gated two-account archiving in one write transaction, offline
   store including hidden denied rows and bounded offline delivery step), `mdg_router.[ch]` (pure IQ routing/error rules,
   `MDG_ROUTE_SERVER`; forwarded/error stanzas build in a per-result arena
-  capped at 1 MiB and freed by `mdg_router_result_free`), `mdg_server.[ch]` (listeners, connections, transport
+  capped at 1 MiB and freed by `mdg_router_result_free`), `mdg_server.[ch]` (listeners, transport-owned `mdg_conn` connections registered under generated opaque tokens in the direct `mdg_delivery_sink`; state/session handlers still run inline on the single thread, with all `mdg_out`/router result delivery going through the sink; transport
   glue, message/presence/roster dispatch, session-end presence, bounded
   offline drain, drain/shutdown, XmppConnection staging that grows from 4 KiB
   to 64 KiB on demand; receive buffer grows from 4 KiB to 16 KiB on demand and
@@ -122,16 +127,17 @@ and `regionq` are linked PRIVATE.
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
   `run-tests.ps1` (`madrigal` is the last runner item).
-- **Tests (23):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
-  `mdg_cli_it`, `mdg_jid`, `mdg_stanza`, `mdg_worker_msg`, `mdg_registry`,
-  `mdg_roster`,
+- **Tests (24):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
+  `mdg_cli_it`, `mdg_jid`, `mdg_stanza`, `mdg_worker_msg`, `mdg_delivery`,
+  `mdg_registry`, `mdg_roster`,
   `mdg_presence`, `mdg_message`, `mdg_router`, `mdg_mam`, `mdg_disco`,
   `mdg_muc`, `mdg_server_it`, `mdg_routing_it`, `mdg_roster_it`,
   `mdg_presence_it`, `mdg_message_it`, `mdg_mam_it`, `mdg_muc_it`,
   `mdg_disco_it`.
   Unit tests include arena ownership/round-trip, `mdg_out` heap/arena/shared
   mode separation, router arena cap/failure, worker message round-trip/corrupt
-  bounds/arena failure/ASan poison checks, and forced arena allocation
+  bounds/arena failure/ASan poison checks, direct delivery-sink token mapping
+  and opaque fake-token state/router delivery, and forced arena allocation
   failures via the test-only `mdg_sg_test_fail_arena_alloc_after` and
   `mdg_wm_test_fail_alloc_after` hooks (`MDG_TEST_HOOKS` only; absent from
   production builds).

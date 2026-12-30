@@ -1,6 +1,7 @@
 #ifndef MDG_REGISTRY_H
 #define MDG_REGISTRY_H
 
+#include "mdg_conn.h"
 #include "mdg_settings.h"
 
 #include <stddef.h>
@@ -8,7 +9,9 @@
 struct mdg_bare_bucket;
 
 typedef struct mdg_session {
-    void *conn; /* opaque owner */
+    /* Opaque connection token owned by the transport sink mapping; state
+     * code may copy/compare it but must never dereference it. */
+    mdg_conn_token conn;
     char localpart[MDG_LOCALPART_MAX];
     char domain[MDG_DOMAIN_MAX];
     char resource[MDG_RESOURCE_MAX];
@@ -53,7 +56,7 @@ void mdg_registry_destroy(mdg_registry *r);
  * MDG_BIND_RESOURCE_CONSTRAINT. */
 mdg_bind_status mdg_registry_bind(mdg_registry *r,
     const char *prepared_localpart, const char *canonical_domain,
-    const char *requested_resource, void *conn,
+    const char *requested_resource, mdg_conn_token conn,
     mdg_random_fn rnd, void *rnd_ctx,
     mdg_session **out_session, mdg_session **superseded);
 

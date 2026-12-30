@@ -744,7 +744,7 @@ static void occ_remove_at(mdg_muc_room *r, size_t idx)
     r->occ_count--;
 }
 
-static int out_add_presence(mdg_out *out, void *conn,
+static int out_add_presence(mdg_out *out, mdg_conn_token conn,
                             const muc_presence_spec *sp)
 {
     sg_node *node = build_presence(sp);
@@ -4328,7 +4328,7 @@ static int handle_admin_get(mdg_muc *m, const mdg_session *sender,
     }
 }
 
-static int admin_send_presence(mdg_out *out, void *conn,
+static int admin_send_presence(mdg_out *out, mdg_conn_token conn,
                                const char *room_bare, const char *nick,
                                const char *to_full, int unavailable,
                                xmp_affiliation aff, xmp_role role,

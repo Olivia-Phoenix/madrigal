@@ -11,6 +11,7 @@
 #include "mdg_server.h"
 
 #include "mdg_auth.h"
+#include "mdg_delivery.h"
 #include "mdg_disco.h"
 #include "mdg_jid.h"
 #include "mdg_log.h"
@@ -29,6 +30,7 @@
 
 #include <errno.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,7 +79,11 @@ struct mdg_conn {
     mdg_server *srv;
     xp_stream *stream;
     xm_conn *xm;
+    /* Transport-side cache of the state-owned session (direct single-thread
+     * mode only). The reverse link is the opaque c->token in session->conn;
+     * state/handler code never dereferences that token. */
     mdg_session *session;
+    mdg_conn_token token;
     unsigned char *in_buf;
     size_t in_cap;
     size_t in_off;
@@ -116,6 +122,8 @@ struct mdg_server {
     mdg_muc muc;
     mdg_presence presence;
     mdg_message messages;
+    mdg_delivery_sink sink;
+    uint64_t next_conn_token;
     xm_tls *tls;
     xm_rng *rng;
     xp_io *loop;
@@ -218,6 +226,12 @@ static void mdg_server_on_completion(void *user,
 static void mdg_conn_drive(mdg_conn *c, unsigned ready);
 static void mdg_conn_free(mdg_conn *c);
 static void mdg_conn_deliver(mdg_conn *target, const sg_node *stanza);
+static void mdg_server_sink_deliver(void *ctx, void *handle,
+                                    const sg_node *stanza);
+static void mdg_server_deliver_token(mdg_server *srv, mdg_conn_token token,
+                                     const sg_node *stanza);
+static void mdg_server_deliver_out(mdg_server *srv, const mdg_out *out);
+static mdg_conn *mdg_server_find_conn(mdg_server *srv, mdg_conn_token token);
 
 /* ---- connection timers and buffers ------------------------------------ */
 
@@ -570,17 +584,13 @@ static void mdg_conn_release_session(mdg_conn *c)
     if (c->session) {
         mdg_out out;
         mdg_out mout;
-        size_t i;
 
         memset(&mout, 0, sizeof mout);
         if (mdg_muc_session_leave_all(&c->srv->muc, c->session, &mout) != 0) {
             mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                     "muc leave handling failed");
         } else {
-            for (i = 0; i < mout.count; i++) {
-                mdg_conn_deliver((mdg_conn *)mout.items[i].conn,
-                                 mout.items[i].stanza);
-            }
+            mdg_server_deliver_out(c->srv, &mout);
         }
         mdg_out_free(&mout);
         memset(&out, 0, sizeof out);
@@ -589,10 +599,7 @@ static void mdg_conn_release_session(mdg_conn *c)
             mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                     "presence handling failed");
         } else {
-            for (i = 0; i < out.count; i++) {
-                mdg_conn_deliver((mdg_conn *)out.items[i].conn,
-                                 out.items[i].stanza);
-            }
+            mdg_server_deliver_out(c->srv, &out);
         }
         mdg_out_free(&out);
         mdg_registry_release(c->srv->registry, c->session);
@@ -644,7 +651,6 @@ static void mdg_conn_drain_offline(mdg_conn *c)
            xm_out_pending(c->xm) + c->out_len < MDG_SRV_OFFLINE_LOW_WATER) {
         int avail = 0, prio = 0, has_more = 0, rc;
         mdg_out out;
-        size_t i, count;
         xm_state state = xm_conn_state(c->xm);
 
         if (state == XM_STATE_CLOSING || state == XM_STATE_FAILED ||
@@ -670,11 +676,7 @@ static void mdg_conn_drain_offline(mdg_conn *c)
             c->offline_drain = 0;
             break;
         }
-        count = out.count;
-        for (i = 0; i < count; i++) {
-            mdg_conn_deliver((mdg_conn *)out.items[i].conn,
-                             out.items[i].stanza);
-        }
+        mdg_server_deliver_out(srv, &out);
         mdg_out_free(&out);
         if (!has_more) {
             c->offline_drain = 0;
@@ -793,6 +795,10 @@ static void mdg_conn_free(mdg_conn *c)
         c->xm = NULL;
     }
     mdg_conn_release_session(c);
+    if (c->token) {
+        (void)mdg_delivery_sink_unregister(&srv->sink, c->token);
+        c->token = MDG_CONN_TOKEN_NONE;
+    }
     free(c->in_buf);
     mdg_conn_out_clear(c);
     free(c->xm_out);
@@ -950,7 +956,7 @@ static xm_bind_result mdg_conn_bind(void *ctx, const char *authcid,
         return XM_BIND_RESOURCE_CONSTRAINT;
     }
     st = mdg_registry_bind(srv->registry, authcid, srv->cfg.domain,
-                           requested_resource, c, mdg_conn_random, srv,
+                           requested_resource, c->token, mdg_conn_random, srv,
                            &session, &superseded);
     if (st == MDG_BIND_NOT_ALLOWED) {
         mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
@@ -981,7 +987,7 @@ static xm_bind_result mdg_conn_bind(void *ctx, const char *authcid,
     }
     c->session = session;
     if (superseded != NULL) {
-        mdg_conn *old = (mdg_conn *)superseded->conn;
+        mdg_conn *old = mdg_server_find_conn(srv, superseded->conn);
 
         mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "superseding session %s",
                 superseded->full);
@@ -1036,6 +1042,45 @@ static void mdg_conn_deliver(mdg_conn *target, const sg_node *stanza)
      * disconnect a recipient with one large stanza. */
     mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
             "cannot send stanza (%d); dropping stanza", (int)st);
+}
+
+/* ---- delivery sink (transport side) ------------------------------------ */
+
+/* Direct single-thread backend: resolve the opaque token to the transport
+ * connection object. Only this transport-side callback casts a registered
+ * sink handle back to mdg_conn *. */
+static void mdg_server_sink_deliver(void *ctx, void *handle,
+                                    const sg_node *stanza)
+{
+    (void)ctx;
+    mdg_conn_deliver((mdg_conn *)handle, stanza);
+}
+
+static void mdg_server_deliver_token(mdg_server *srv, mdg_conn_token token,
+                                     const sg_node *stanza)
+{
+    if (mdg_delivery_sink_deliver(&srv->sink, token, stanza) != 0) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "dropping stanza for unknown connection token");
+    }
+}
+
+static void mdg_server_deliver_out(mdg_server *srv, const mdg_out *out)
+{
+    if (mdg_delivery_sink_deliver_out(&srv->sink, out) != 0) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "dropping stanza for unknown connection token");
+    }
+}
+
+static mdg_conn *mdg_server_find_conn(mdg_server *srv, mdg_conn_token token)
+{
+    void *handle = NULL;
+
+    if (mdg_delivery_sink_lookup(&srv->sink, token, &handle) != 0) {
+        return NULL;
+    }
+    return (mdg_conn *)handle;
 }
 
 /* Returns 1 when the IQ was dropped or rejected (oversize or unmeasurable),
@@ -1116,7 +1161,6 @@ static void mdg_conn_event(void *user, const xm_event *ev)
              strcmp(ev->root->local, "iq") == 0) &&
             mdg_muc_is_target(&srv->muc, ev->root)) {
             mdg_out mout;
-            size_t i;
             int rc;
 
             memset(&mout, 0, sizeof mout);
@@ -1134,10 +1178,7 @@ static void mdg_conn_event(void *user, const xm_event *ev)
                 mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                         "muc handling failed");
             } else {
-                for (i = 0; i < mout.count; i++) {
-                    mdg_conn_deliver((mdg_conn *)mout.items[i].conn,
-                                     mout.items[i].stanza);
-                }
+                mdg_server_deliver_out(srv, &mout);
                 mdg_out_free(&mout);
             }
             break;
@@ -1153,7 +1194,6 @@ static void mdg_conn_event(void *user, const xm_event *ev)
             strcmp(ev->root->ns, "jabber:client") == 0 && ev->root->local &&
             strcmp(ev->root->local, "presence") == 0) {
             mdg_out out;
-            size_t i;
             int was_avail = 0, was_prio = 0;
 
             memset(&out, 0, sizeof out);
@@ -1167,10 +1207,7 @@ static void mdg_conn_event(void *user, const xm_event *ev)
             } else {
                 int now_avail = 0, now_prio = 0;
 
-                for (i = 0; i < out.count; i++) {
-                    mdg_conn_deliver((mdg_conn *)out.items[i].conn,
-                                     out.items[i].stanza);
-                }
+                mdg_server_deliver_out(srv, &out);
                 if (mdg_presence_session_status(&srv->presence, c->session,
                                                 &now_avail, &now_prio)) {
                     if (!was_avail && now_avail && now_prio >= 0) {
@@ -1186,11 +1223,7 @@ static void mdg_conn_event(void *user, const xm_event *ev)
                             mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                                     "muc leave handling failed");
                         } else {
-                            for (i = 0; i < mout.count; i++) {
-                                mdg_conn_deliver(
-                                    (mdg_conn *)mout.items[i].conn,
-                                    mout.items[i].stanza);
-                            }
+                            mdg_server_deliver_out(srv, &mout);
                         }
                         mdg_out_free(&mout);
                     }
@@ -1203,7 +1236,6 @@ static void mdg_conn_event(void *user, const xm_event *ev)
             strcmp(ev->root->ns, "jabber:client") == 0 && ev->root->local &&
             strcmp(ev->root->local, "message") == 0) {
             mdg_out out;
-            size_t i;
 
             memset(&out, 0, sizeof out);
             if (mdg_message_handle(&srv->messages, c->session, ev->root,
@@ -1211,10 +1243,7 @@ static void mdg_conn_event(void *user, const xm_event *ev)
                 mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                         "message handling failed");
             } else {
-                for (i = 0; i < out.count; i++) {
-                    mdg_conn_deliver((mdg_conn *)out.items[i].conn,
-                                     out.items[i].stanza);
-                }
+                mdg_server_deliver_out(srv, &out);
             }
             mdg_out_free(&out);
             break;
@@ -1228,15 +1257,14 @@ static void mdg_conn_event(void *user, const xm_event *ev)
         }
         if (res.kind == MDG_ROUTE_FORWARD) {
             mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "forwarding stanza");
-            mdg_conn_deliver((mdg_conn *)res.target_conn, res.stanza);
+            mdg_server_deliver_token(srv, res.target_conn, res.stanza);
         } else if (res.kind == MDG_ROUTE_ERROR_TO_SENDER) {
             mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
                     "sending error to sender: %s",
                     res.reason ? res.reason : "");
-            mdg_conn_deliver((mdg_conn *)res.target_conn, res.stanza);
+            mdg_server_deliver_token(srv, res.target_conn, res.stanza);
         } else if (res.kind == MDG_ROUTE_SERVER) {
             mdg_out rr;
-            size_t i;
             int rc = 0;
             mdg_disco disco;
 
@@ -1295,10 +1323,7 @@ static void mdg_conn_event(void *user, const xm_event *ev)
                 }
             }
             if (rc == 0) {
-                for (i = 0; i < rr.count; i++) {
-                    mdg_conn_deliver((mdg_conn *)rr.items[i].conn,
-                                     rr.items[i].stanza);
-                }
+                mdg_server_deliver_out(srv, &rr);
                 mdg_out_free(&rr);
             }
         } else {
@@ -1490,6 +1515,21 @@ static mdg_conn *mdg_conn_create(mdg_server *srv, xp_stream *stream)
         free(c);
         return NULL;
     }
+    {
+        uint64_t id;
+
+        do {
+            id = ++srv->next_conn_token;
+        } while (id == 0);
+        c->token = (mdg_conn_token)(uintptr_t)id;
+    }
+    if (mdg_delivery_sink_register(&srv->sink, c->token, c) != 0) {
+        xm_destroy(c->xm);
+        c->xm = NULL;
+        free(c->xm_out);
+        free(c);
+        return NULL;
+    }
     c->next = srv->conns;
     srv->conns = c;
     return c;
@@ -1537,14 +1577,10 @@ static void mdg_server_start_shutdown(mdg_server *srv)
     }
     {
         mdg_out out;
-        size_t i;
 
         memset(&out, 0, sizeof out);
         mdg_muc_shutdown(&srv->muc, &out);
-        for (i = 0; i < out.count; i++) {
-            mdg_conn_deliver((mdg_conn *)out.items[i].conn,
-                             out.items[i].stanza);
-        }
+        mdg_server_deliver_out(srv, &out);
         mdg_out_free(&out);
     }
     for (c = srv->conns; c; c = c->next) {
@@ -1619,15 +1655,11 @@ static void mdg_server_on_timer(mdg_server *srv, const xp_io_completion *cpl)
         srv->muc_timer = NULL;
         if (!srv->stopping) {
             mdg_out out;
-            size_t i;
             int64_t now = (int64_t)xp_wall_ms();
 
             memset(&out, 0, sizeof out);
             if (mdg_muc_sweep(&srv->muc, now, &out) == 0) {
-                for (i = 0; i < out.count; i++) {
-                    mdg_conn_deliver((mdg_conn *)out.items[i].conn,
-                                     out.items[i].stanza);
-                }
+                mdg_server_deliver_out(srv, &out);
             } else {
                 mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT, "muc sweep failed");
             }
@@ -1742,6 +1774,10 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
     if (!srv) {
         mdg_srv_set_err(err, err_cap, "out of memory");
         return NULL;
+    }
+    if (mdg_delivery_sink_init(&srv->sink, mdg_server_sink_deliver, srv) != 0) {
+        mdg_srv_set_err(err, err_cap, "out of memory");
+        goto fail;
     }
     srv->cfg = *cfg;
     srv->db = db;
@@ -1931,6 +1967,7 @@ void mdg_server_destroy(mdg_server *srv)
     while (srv->conns != NULL) {
         mdg_conn_free(srv->conns);
     }
+    mdg_delivery_sink_destroy(&srv->sink);
     mdg_muc_destroy(&srv->muc);
     mdg_presence_destroy(&srv->presence);
     if (srv->registry) {
