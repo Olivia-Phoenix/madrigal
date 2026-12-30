@@ -3979,6 +3979,20 @@ static void test_room_mam_and_access(void)
     expect_iq_err(&out, &f.alice_r1, "rqf", "modify", "bad-request", room, 1);
     drop_out(&out);
 
+    /* with form field also rejected for room queries. */
+    CHECK(handle_iq(&f, &f.bob_r1,
+                    "<iq type='set' id='rw1' "
+                    "to='room@conference.example.test'>"
+                    "<query xmlns='urn:xmpp:mam:2'>"
+                    "<x xmlns='jabber:x:data' type='submit'>"
+                    "<field var='FORM_TYPE' type='hidden'>"
+                    "<value>urn:xmpp:mam:2</value></field>"
+                    "<field var='with'><value>alice@example.test</value>"
+                    "</field></x></query></iq>",
+                    &out) == 0);
+    expect_iq_err(&out, &f.bob_r1, "rw1", "modify", "bad-request", room, 1);
+    drop_out(&out);
+
     /* Non-MAM child to a room bare still service-unavailable. */
     CHECK(handle_iq(&f, &f.alice_r1,
                     "<iq type='get' id='nm1' "

@@ -766,7 +766,8 @@ static int mam_parse_form(const sp_node *x, mam_query_spec *s, bool room_mode)
         }
         bit = form_field_bit(var);
         if (bit == 0 || (seen & (unsigned)bit) ||
-            (bit == FF_INCLUDE_GROUPCHAT && room_mode)) {
+            (bit == FF_INCLUDE_GROUPCHAT && room_mode) ||
+            (bit == FF_WITH && room_mode)) {
             return -1;
         }
         seen |= (unsigned)bit;
