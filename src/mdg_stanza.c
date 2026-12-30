@@ -1,5 +1,7 @@
 #include "mdg_stanza.h"
 
+#include "regionq.h"
+
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +28,124 @@ static char *dup_str(const char *s)
         memcpy(d, s, n);
     }
     return d;
+}
+
+#ifdef MDG_TEST_HOOKS
+static int g_test_fail_arena_alloc_after = -1;
+
+void mdg_sg_test_fail_arena_alloc_after(int count)
+{
+    g_test_fail_arena_alloc_after = count;
+}
+#endif
+
+static void *arena_alloc(rq_arena *arena, size_t size, size_t align)
+{
+#ifdef MDG_TEST_HOOKS
+    if (g_test_fail_arena_alloc_after >= 0) {
+        if (g_test_fail_arena_alloc_after == 0) {
+            g_test_fail_arena_alloc_after = -1;
+            return NULL;
+        }
+        g_test_fail_arena_alloc_after--;
+    }
+#endif
+    return rq_alloc(arena, size, align);
+}
+
+/* Arrays allocated in an arena carry an 8-byte capacity header so the generic
+ * node helpers can grow geometrically by abandoning the old array. */
+static void *arena_array_alloc(rq_arena *arena, size_t count, size_t elem)
+{
+    size_t bytes;
+    size_t *hdr;
+    void *p;
+
+    if (elem != 0 && count > SIZE_MAX / elem) {
+        return NULL;
+    }
+    bytes = count * elem;
+    if (bytes > SIZE_MAX - sizeof(size_t)) {
+        return NULL;
+    }
+    hdr = arena_alloc(arena, bytes + sizeof(size_t), 8);
+    if (!hdr) {
+        return NULL;
+    }
+    hdr[0] = count;
+    p = (void *)(hdr + 1);
+    if (bytes != 0) {
+        memset(p, 0, bytes);
+    }
+    return p;
+}
+
+static size_t arena_array_cap(const void *p)
+{
+    return ((const size_t *)p)[-1];
+}
+
+/* Allocation context: arena == NULL selects the original heap behavior. */
+typedef struct {
+    rq_arena *arena;
+} sg_ctx;
+
+static char *ctx_dup(const sg_ctx *c, const char *s)
+{
+    size_t n;
+    char *d;
+
+    if (!s) {
+        return NULL;
+    }
+    n = strlen(s) + 1;
+    if (c->arena) {
+        d = arena_alloc(c->arena, n, 8);
+        if (d) {
+            memcpy(d, s, n);
+        }
+        return d;
+    }
+    d = malloc(n);
+    if (d) {
+        memcpy(d, s, n);
+    }
+    return d;
+}
+
+static void *ctx_alloc_zero(const sg_ctx *c, size_t bytes)
+{
+    void *p;
+
+    if (c->arena) {
+        p = arena_alloc(c->arena, bytes, 8);
+        if (p) {
+            memset(p, 0, bytes);
+        }
+        return p;
+    }
+    return calloc(1, bytes);
+}
+
+static void *ctx_alloc_array(const sg_ctx *c, size_t count, size_t elem)
+{
+    if (c->arena) {
+        return arena_array_alloc(c->arena, count, elem);
+    }
+    if (count == 0) {
+        return NULL;
+    }
+    if (elem != 0 && count > SIZE_MAX / elem) {
+        return NULL;
+    }
+    return calloc(count, elem);
+}
+
+static void ctx_free(const sg_ctx *c, void *p)
+{
+    if (!c->arena) {
+        free(p);
+    }
 }
 
 static void free_node_fields(sg_node *node)
@@ -59,6 +179,11 @@ void mdg_sg_free(sg_node *node)
     }
     free_node_fields(node);
     free(node);
+}
+
+void mdg_sg_free_a(sg_node *node)
+{
+    (void)node;
 }
 
 static void free_sp_node_fields(sp_node *node)
@@ -228,8 +353,10 @@ const sp_node *mdg_sp_child(const sp_node *node, const char *ns,
 }
 
 /* Fills an already-zeroed sg_node from src. On failure the caller frees dst
- * (and any partially filled fields/children) with mdg_sg_free. */
-static mdg_sg_status fill_node(const sp_node *src, sg_node *dst)
+ * when in heap mode (mdg_sg_free); arena partials are reclaimed with the
+ * arena. */
+static mdg_sg_status fill_node_ctx(const sg_ctx *c, const sp_node *src,
+                                   sg_node *dst)
 {
     size_t i;
 
@@ -238,13 +365,13 @@ static mdg_sg_status fill_node(const sp_node *src, sg_node *dst)
         return MDG_SG_ERR_INVALID;
     }
 
-    dst->ns = dup_str(src->ns ? src->ns : "");
-    dst->local = dup_str(src->local);
+    dst->ns = ctx_dup(c, src->ns ? src->ns : "");
+    dst->local = ctx_dup(c, src->local);
     if (!dst->ns || !dst->local) {
         return MDG_SG_ERR_NOMEM;
     }
     if (src->text && src->text[0] != '\0') {
-        dst->text = dup_str(src->text);
+        dst->text = ctx_dup(c, src->text);
         if (!dst->text) {
             return MDG_SG_ERR_NOMEM;
         }
@@ -255,7 +382,7 @@ static mdg_sg_status fill_node(const sp_node *src, sg_node *dst)
         if (src->attr_count > SIZE_MAX / sizeof *attrs) {
             return MDG_SG_ERR_NOMEM;
         }
-        attrs = calloc(src->attr_count, sizeof *attrs);
+        attrs = ctx_alloc_array(c, src->attr_count, sizeof *attrs);
         if (!attrs) {
             return MDG_SG_ERR_NOMEM;
         }
@@ -266,9 +393,9 @@ static mdg_sg_status fill_node(const sp_node *src, sg_node *dst)
             if (!sa->local || !sa->value) {
                 return MDG_SG_ERR_INVALID;
             }
-            attrs[i].ns = dup_str(sa->ns ? sa->ns : "");
-            attrs[i].local = dup_str(sa->local);
-            attrs[i].value = dup_str(sa->value);
+            attrs[i].ns = ctx_dup(c, sa->ns ? sa->ns : "");
+            attrs[i].local = ctx_dup(c, sa->local);
+            attrs[i].value = ctx_dup(c, sa->value);
             if (!attrs[i].ns || !attrs[i].local || !attrs[i].value) {
                 return MDG_SG_ERR_NOMEM;
             }
@@ -280,14 +407,14 @@ static mdg_sg_status fill_node(const sp_node *src, sg_node *dst)
         if (src->child_count > SIZE_MAX / sizeof *kids) {
             return MDG_SG_ERR_NOMEM;
         }
-        kids = calloc(src->child_count, sizeof *kids);
+        kids = ctx_alloc_array(c, src->child_count, sizeof *kids);
         if (!kids) {
             return MDG_SG_ERR_NOMEM;
         }
         dst->children = kids;
         dst->child_count = src->child_count;
         for (i = 0; i < src->child_count; i++) {
-            mdg_sg_status st = fill_node(&src->children[i], &kids[i]);
+            mdg_sg_status st = fill_node_ctx(c, &src->children[i], &kids[i]);
             if (st != MDG_SG_OK) {
                 return st;
             }
@@ -299,8 +426,10 @@ static mdg_sg_status fill_node(const sp_node *src, sg_node *dst)
 /* Sets or appends the unqualified attribute local. When value is NULL: if
  * remove_if_null is set, removes any existing attribute with that local name;
  * otherwise leaves the tree unchanged. */
-static mdg_sg_status set_or_remove_attr(sg_node *root, const char *local,
-                                        const char *value, int remove_if_null)
+static mdg_sg_status set_or_remove_attr_ctx(const sg_ctx *c, sg_node *root,
+                                            const char *local,
+                                            const char *value,
+                                            int remove_if_null)
 {
     size_t i;
 
@@ -315,9 +444,9 @@ static mdg_sg_status set_or_remove_attr(sg_node *root, const char *local,
                 if (!remove_if_null) {
                     return MDG_SG_OK;
                 }
-                free((void *)a->ns);
-                free((void *)a->local);
-                free((void *)a->value);
+                ctx_free(c, (void *)a->ns);
+                ctx_free(c, (void *)a->local);
+                ctx_free(c, (void *)a->value);
                 if (i + 1 < root->attr_count) {
                     memmove(&attrs[i], &attrs[i + 1],
                             (root->attr_count - i - 1) * sizeof *attrs);
@@ -327,11 +456,11 @@ static mdg_sg_status set_or_remove_attr(sg_node *root, const char *local,
                 return MDG_SG_OK;
             }
             {
-                char *copy = dup_str(value);
+                char *copy = ctx_dup(c, value);
                 if (!copy) {
                     return MDG_SG_ERR_NOMEM;
                 }
-                free((void *)a->value);
+                ctx_free(c, (void *)a->value);
                 a->value = copy;
             }
             return MDG_SG_OK;
@@ -349,26 +478,28 @@ static mdg_sg_status set_or_remove_attr(sg_node *root, const char *local,
         if (new_count > SIZE_MAX / sizeof *attrs) {
             return MDG_SG_ERR_NOMEM;
         }
-        attrs = calloc(new_count, sizeof *attrs);
+        attrs = ctx_alloc_array(c, new_count, sizeof *attrs);
         if (!attrs) {
             return MDG_SG_ERR_NOMEM;
         }
         for (i = 0; i < root->attr_count; i++) {
             attrs[i] = root->attrs[i];
         }
-        attrs[root->attr_count].ns = dup_str("");
-        attrs[root->attr_count].local = dup_str(local);
-        attrs[root->attr_count].value = dup_str(value);
+        attrs[root->attr_count].ns = ctx_dup(c, "");
+        attrs[root->attr_count].local = ctx_dup(c, local);
+        attrs[root->attr_count].value = ctx_dup(c, value);
         if (!attrs[root->attr_count].ns ||
             !attrs[root->attr_count].local ||
             !attrs[root->attr_count].value) {
-            free((void *)attrs[root->attr_count].ns);
-            free((void *)attrs[root->attr_count].local);
-            free((void *)attrs[root->attr_count].value);
-            free(attrs);
+            if (!c->arena) {
+                free((void *)attrs[root->attr_count].ns);
+                free((void *)attrs[root->attr_count].local);
+                free((void *)attrs[root->attr_count].value);
+                free(attrs);
+            }
             return MDG_SG_ERR_NOMEM;
         }
-        free((void *)root->attrs);
+        ctx_free(c, (void *)root->attrs);
         root->attrs = attrs;
         root->attr_count = new_count;
     }
@@ -376,7 +507,8 @@ static mdg_sg_status set_or_remove_attr(sg_node *root, const char *local,
 }
 
 /* Allocates a root and fills it from src. Caller sets *out = NULL first. */
-static mdg_sg_status copy_root(const sp_node *src, sg_node **out)
+static mdg_sg_status copy_root_ctx(const sg_ctx *c, const sp_node *src,
+                                   sg_node **out)
 {
     sg_node *root;
     mdg_sg_status st;
@@ -384,13 +516,15 @@ static mdg_sg_status copy_root(const sp_node *src, sg_node **out)
     if (!src) {
         return MDG_SG_ERR_INVALID;
     }
-    root = calloc(1, sizeof *root);
+    root = ctx_alloc_zero(c, sizeof *root);
     if (!root) {
         return MDG_SG_ERR_NOMEM;
     }
-    st = fill_node(src, root);
+    st = fill_node_ctx(c, src, root);
     if (st != MDG_SG_OK) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return st;
     }
     *out = root;
@@ -400,6 +534,7 @@ static mdg_sg_status copy_root(const sp_node *src, sg_node **out)
 mdg_sg_status mdg_sg_from_sp(const sp_node *src, const char *override_from,
                              sg_node **out)
 {
+    sg_ctx c = { NULL };
     sg_node *root;
     mdg_sg_status st;
 
@@ -407,14 +542,43 @@ mdg_sg_status mdg_sg_from_sp(const sp_node *src, const char *override_from,
         return MDG_SG_ERR_INVALID;
     }
     *out = NULL;
-    st = copy_root(src, &root);
+    st = copy_root_ctx(&c, src, &root);
     if (st != MDG_SG_OK) {
         return st;
     }
     if (override_from) {
-        st = set_or_remove_attr(root, "from", override_from, 0);
+        st = set_or_remove_attr_ctx(&c, root, "from", override_from, 0);
         if (st != MDG_SG_OK) {
             mdg_sg_free(root);
+            return st;
+        }
+    }
+    *out = root;
+    return MDG_SG_OK;
+}
+
+mdg_sg_status mdg_sg_from_sp_a(const sp_node *src, const char *override_from,
+                               rq_arena *arena, sg_node **out)
+{
+    sg_ctx c;
+    sg_node *root;
+    mdg_sg_status st;
+
+    if (!out) {
+        return MDG_SG_ERR_INVALID;
+    }
+    *out = NULL;
+    if (!arena) {
+        return MDG_SG_ERR_INVALID;
+    }
+    c.arena = arena;
+    st = copy_root_ctx(&c, src, &root);
+    if (st != MDG_SG_OK) {
+        return st;
+    }
+    if (override_from) {
+        st = set_or_remove_attr_ctx(&c, root, "from", override_from, 0);
+        if (st != MDG_SG_OK) {
             return st;
         }
     }
@@ -425,6 +589,7 @@ mdg_sg_status mdg_sg_from_sp(const sp_node *src, const char *override_from,
 mdg_sg_status mdg_sg_copy_with(const sp_node *src, const char *from,
                                const char *to, sg_node **out)
 {
+    sg_ctx c = { NULL };
     sg_node *root;
     mdg_sg_status st;
 
@@ -432,20 +597,54 @@ mdg_sg_status mdg_sg_copy_with(const sp_node *src, const char *from,
         return MDG_SG_ERR_INVALID;
     }
     *out = NULL;
-    st = copy_root(src, &root);
+    st = copy_root_ctx(&c, src, &root);
     if (st != MDG_SG_OK) {
         return st;
     }
     if (from) {
-        st = set_or_remove_attr(root, "from", from, 0);
+        st = set_or_remove_attr_ctx(&c, root, "from", from, 0);
         if (st != MDG_SG_OK) {
             mdg_sg_free(root);
             return st;
         }
     }
-    st = set_or_remove_attr(root, "to", to, 1);
+    st = set_or_remove_attr_ctx(&c, root, "to", to, 1);
     if (st != MDG_SG_OK) {
         mdg_sg_free(root);
+        return st;
+    }
+    *out = root;
+    return MDG_SG_OK;
+}
+
+mdg_sg_status mdg_sg_copy_with_a(const sp_node *src, const char *from,
+                                 const char *to, rq_arena *arena,
+                                 sg_node **out)
+{
+    sg_ctx c;
+    sg_node *root;
+    mdg_sg_status st;
+
+    if (!out) {
+        return MDG_SG_ERR_INVALID;
+    }
+    *out = NULL;
+    if (!arena) {
+        return MDG_SG_ERR_INVALID;
+    }
+    c.arena = arena;
+    st = copy_root_ctx(&c, src, &root);
+    if (st != MDG_SG_OK) {
+        return st;
+    }
+    if (from) {
+        st = set_or_remove_attr_ctx(&c, root, "from", from, 0);
+        if (st != MDG_SG_OK) {
+            return st;
+        }
+    }
+    st = set_or_remove_attr_ctx(&c, root, "to", to, 1);
+    if (st != MDG_SG_OK) {
         return st;
     }
     *out = root;
@@ -462,8 +661,9 @@ static int is_error_child(const sp_node *child)
     return ns[0] == '\0' || strcmp(ns, MDG_SG_CLIENT_NS) == 0;
 }
 
-static mdg_sg_status add_attr(sg_node *root, size_t *index,
-                              const char *local, const char *value)
+static mdg_sg_status add_attr_ctx(const sg_ctx *c, sg_node *root,
+                                  size_t *index, const char *local,
+                                  const char *value)
 {
     sg_attr *a;
 
@@ -471,9 +671,9 @@ static mdg_sg_status add_attr(sg_node *root, size_t *index,
         return MDG_SG_OK;
     }
     a = (sg_attr *)&root->attrs[*index];
-    a->ns = dup_str("");
-    a->local = dup_str(local);
-    a->value = dup_str(value);
+    a->ns = ctx_dup(c, "");
+    a->local = ctx_dup(c, local);
+    a->value = ctx_dup(c, value);
     if (!a->ns || !a->local || !a->value) {
         return MDG_SG_ERR_NOMEM;
     }
@@ -481,9 +681,10 @@ static mdg_sg_status add_attr(sg_node *root, size_t *index,
     return MDG_SG_OK;
 }
 
-mdg_sg_status mdg_sg_iq_error(const char *id, const char *from, const char *to,
-                              const char *err_type, const char *condition,
-                              const sp_node *original_child, sg_node **out)
+static mdg_sg_status iq_error_ctx(const sg_ctx *c, const char *id,
+                                  const char *from, const char *to,
+                                  const char *err_type, const char *condition,
+                                  const sp_node *original_child, sg_node **out)
 {
     sg_node *root;
     sg_node *kids;
@@ -510,14 +711,16 @@ mdg_sg_status mdg_sg_iq_error(const char *id, const char *from, const char *to,
         return MDG_SG_ERR_INVALID;
     }
 
-    root = calloc(1, sizeof *root);
+    root = ctx_alloc_zero(c, sizeof *root);
     if (!root) {
         return MDG_SG_ERR_NOMEM;
     }
-    root->ns = dup_str(MDG_SG_CLIENT_NS);
-    root->local = dup_str("iq");
+    root->ns = ctx_dup(c, MDG_SG_CLIENT_NS);
+    root->local = ctx_dup(c, "iq");
     if (!root->ns || !root->local) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return MDG_SG_ERR_NOMEM;
     }
 
@@ -530,26 +733,30 @@ mdg_sg_status mdg_sg_iq_error(const char *id, const char *from, const char *to,
     if (to) {
         attr_count++;
     }
-    attrs = calloc(attr_count, sizeof *attrs);
+    attrs = ctx_alloc_array(c, attr_count, sizeof *attrs);
     if (!attrs) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return MDG_SG_ERR_NOMEM;
     }
     root->attrs = attrs;
     root->attr_count = attr_count;
 
-    st = add_attr(root, &idx, "type", "error");
+    st = add_attr_ctx(c, root, &idx, "type", "error");
     if (st == MDG_SG_OK) {
-        st = add_attr(root, &idx, "id", id);
+        st = add_attr_ctx(c, root, &idx, "id", id);
     }
     if (st == MDG_SG_OK) {
-        st = add_attr(root, &idx, "from", from);
+        st = add_attr_ctx(c, root, &idx, "from", from);
     }
     if (st == MDG_SG_OK) {
-        st = add_attr(root, &idx, "to", to);
+        st = add_attr_ctx(c, root, &idx, "to", to);
     }
     if (st != MDG_SG_OK) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return st;
     }
 
@@ -561,12 +768,16 @@ mdg_sg_status mdg_sg_iq_error(const char *id, const char *from, const char *to,
         }
     }
     if (child_count > SIZE_MAX / sizeof *kids) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return MDG_SG_ERR_NOMEM;
     }
-    kids = calloc(child_count, sizeof *kids);
+    kids = ctx_alloc_array(c, child_count, sizeof *kids);
     if (!kids) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return MDG_SG_ERR_NOMEM;
     }
     root->children = kids;
@@ -578,9 +789,11 @@ mdg_sg_status mdg_sg_iq_error(const char *id, const char *from, const char *to,
             if (is_error_child(child)) {
                 continue;
             }
-            st = fill_node(child, &kids[kid]);
+            st = fill_node_ctx(c, child, &kids[kid]);
             if (st != MDG_SG_OK) {
-                mdg_sg_free(root);
+                if (!c->arena) {
+                    mdg_sg_free(root);
+                }
                 return st;
             }
             kid++;
@@ -588,37 +801,47 @@ mdg_sg_status mdg_sg_iq_error(const char *id, const char *from, const char *to,
     }
 
     err_node = &kids[kid];
-    err_node->ns = dup_str(MDG_SG_CLIENT_NS);
-    err_node->local = dup_str("error");
+    err_node->ns = ctx_dup(c, MDG_SG_CLIENT_NS);
+    err_node->local = ctx_dup(c, "error");
     if (!err_node->ns || !err_node->local) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return MDG_SG_ERR_NOMEM;
     }
-    err_attrs = calloc(1, sizeof(sg_attr));
+    err_attrs = ctx_alloc_array(c, 1, sizeof(sg_attr));
     if (!err_attrs) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return MDG_SG_ERR_NOMEM;
     }
     err_node->attrs = err_attrs;
     err_node->attr_count = 1;
-    err_attrs[0].ns = dup_str("");
-    err_attrs[0].local = dup_str("type");
-    err_attrs[0].value = dup_str(err_type);
+    err_attrs[0].ns = ctx_dup(c, "");
+    err_attrs[0].local = ctx_dup(c, "type");
+    err_attrs[0].value = ctx_dup(c, err_type);
     if (!err_attrs[0].ns || !err_attrs[0].local || !err_attrs[0].value) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return MDG_SG_ERR_NOMEM;
     }
-    err_node->children = calloc(1, sizeof(sg_node));
+    err_node->children = ctx_alloc_array(c, 1, sizeof(sg_node));
     if (!err_node->children) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return MDG_SG_ERR_NOMEM;
     }
     err_node->child_count = 1;
     cond_node = (sg_node *)&err_node->children[0];
-    cond_node->ns = dup_str(MDG_SG_STANZAS_NS);
-    cond_node->local = dup_str(condition);
+    cond_node->ns = ctx_dup(c, MDG_SG_STANZAS_NS);
+    cond_node->local = ctx_dup(c, condition);
     if (!cond_node->ns || !cond_node->local) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return MDG_SG_ERR_NOMEM;
     }
 
@@ -626,11 +849,42 @@ mdg_sg_status mdg_sg_iq_error(const char *id, const char *from, const char *to,
     return MDG_SG_OK;
 }
 
+mdg_sg_status mdg_sg_iq_error(const char *id, const char *from, const char *to,
+                              const char *err_type, const char *condition,
+                              const sp_node *original_child, sg_node **out)
+{
+    sg_ctx c = { NULL };
+
+    return iq_error_ctx(&c, id, from, to, err_type, condition, original_child,
+                        out);
+}
+
+mdg_sg_status mdg_sg_iq_error_a(const char *id, const char *from,
+                                const char *to, const char *err_type,
+                                const char *condition,
+                                const sp_node *original_child,
+                                rq_arena *arena, sg_node **out)
+{
+    sg_ctx c;
+
+    if (!out) {
+        return MDG_SG_ERR_INVALID;
+    }
+    *out = NULL;
+    if (!arena) {
+        return MDG_SG_ERR_INVALID;
+    }
+    c.arena = arena;
+    return iq_error_ctx(&c, id, from, to, err_type, condition, original_child,
+                        out);
+}
+
 /* Allocates a <local xmlns='jabber:client'> root with the given optional
  * attributes (type, id, from, to) and no children/attrs beyond those. */
-static mdg_sg_status client_root(const char *local, const char *type,
-                                 const char *id, const char *from,
-                                 const char *to, sg_node **out)
+static mdg_sg_status client_root_ctx(const sg_ctx *c, const char *local,
+                                     const char *type, const char *id,
+                                     const char *from, const char *to,
+                                     sg_node **out)
 {
     sg_node *root;
     sg_attr *attrs;
@@ -640,14 +894,16 @@ static mdg_sg_status client_root(const char *local, const char *type,
 
     attr_count = (type ? 1u : 0u) + (id ? 1u : 0u) + (from ? 1u : 0u) +
                  (to ? 1u : 0u);
-    root = calloc(1, sizeof *root);
+    root = ctx_alloc_zero(c, sizeof *root);
     if (!root) {
         return MDG_SG_ERR_NOMEM;
     }
-    root->ns = dup_str(MDG_SG_CLIENT_NS);
-    root->local = dup_str(local);
+    root->ns = ctx_dup(c, MDG_SG_CLIENT_NS);
+    root->local = ctx_dup(c, local);
     if (!root->ns || !root->local) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return MDG_SG_ERR_NOMEM;
     }
     if (attr_count == 0) {
@@ -655,28 +911,34 @@ static mdg_sg_status client_root(const char *local, const char *type,
         return MDG_SG_OK;
     }
     if (attr_count > SIZE_MAX / sizeof *attrs) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return MDG_SG_ERR_NOMEM;
     }
-    attrs = calloc(attr_count, sizeof *attrs);
+    attrs = ctx_alloc_array(c, attr_count, sizeof *attrs);
     if (!attrs) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return MDG_SG_ERR_NOMEM;
     }
     root->attrs = attrs;
     root->attr_count = attr_count;
-    st = add_attr(root, &idx, "type", type);
+    st = add_attr_ctx(c, root, &idx, "type", type);
     if (st == MDG_SG_OK) {
-        st = add_attr(root, &idx, "id", id);
+        st = add_attr_ctx(c, root, &idx, "id", id);
     }
     if (st == MDG_SG_OK) {
-        st = add_attr(root, &idx, "from", from);
+        st = add_attr_ctx(c, root, &idx, "from", from);
     }
     if (st == MDG_SG_OK) {
-        st = add_attr(root, &idx, "to", to);
+        st = add_attr_ctx(c, root, &idx, "to", to);
     }
     if (st != MDG_SG_OK) {
-        mdg_sg_free(root);
+        if (!c->arena) {
+            mdg_sg_free(root);
+        }
         return st;
     }
     *out = root;
@@ -687,53 +949,56 @@ mdg_sg_status mdg_sg_presence_new(const char *type, const char *id,
                                   const char *from, const char *to,
                                   sg_node **out)
 {
+    sg_ctx c = { NULL };
+
     if (!out) {
         return MDG_SG_ERR_INVALID;
     }
     *out = NULL;
-    return client_root("presence", type, id, from, to, out);
+    return client_root_ctx(&c, "presence", type, id, from, to, out);
 }
 
 /* Attaches <error type='err_type'><condition xmlns=.../></error> as the only
  * child of root. On failure the caller frees root. */
-static mdg_sg_status append_error_child(sg_node *root, const char *err_type,
-                                        const char *condition)
+static mdg_sg_status append_error_child_ctx(const sg_ctx *c, sg_node *root,
+                                            const char *err_type,
+                                            const char *condition)
 {
     sg_node *err_node;
     sg_node *cond_node;
     sg_attr *err_attrs;
 
-    root->children = calloc(1, sizeof(sg_node));
+    root->children = ctx_alloc_array(c, 1, sizeof(sg_node));
     if (!root->children) {
         return MDG_SG_ERR_NOMEM;
     }
     root->child_count = 1;
     err_node = (sg_node *)&root->children[0];
-    err_node->ns = dup_str(MDG_SG_CLIENT_NS);
-    err_node->local = dup_str("error");
+    err_node->ns = ctx_dup(c, MDG_SG_CLIENT_NS);
+    err_node->local = ctx_dup(c, "error");
     if (!err_node->ns || !err_node->local) {
         return MDG_SG_ERR_NOMEM;
     }
-    err_attrs = calloc(1, sizeof(sg_attr));
+    err_attrs = ctx_alloc_array(c, 1, sizeof(sg_attr));
     if (!err_attrs) {
         return MDG_SG_ERR_NOMEM;
     }
     err_node->attrs = err_attrs;
     err_node->attr_count = 1;
-    err_attrs[0].ns = dup_str("");
-    err_attrs[0].local = dup_str("type");
-    err_attrs[0].value = dup_str(err_type);
+    err_attrs[0].ns = ctx_dup(c, "");
+    err_attrs[0].local = ctx_dup(c, "type");
+    err_attrs[0].value = ctx_dup(c, err_type);
     if (!err_attrs[0].ns || !err_attrs[0].local || !err_attrs[0].value) {
         return MDG_SG_ERR_NOMEM;
     }
-    err_node->children = calloc(1, sizeof(sg_node));
+    err_node->children = ctx_alloc_array(c, 1, sizeof(sg_node));
     if (!err_node->children) {
         return MDG_SG_ERR_NOMEM;
     }
     err_node->child_count = 1;
     cond_node = (sg_node *)&err_node->children[0];
-    cond_node->ns = dup_str(MDG_SG_STANZAS_NS);
-    cond_node->local = dup_str(condition);
+    cond_node->ns = ctx_dup(c, MDG_SG_STANZAS_NS);
+    cond_node->local = ctx_dup(c, condition);
     if (!cond_node->ns || !cond_node->local) {
         return MDG_SG_ERR_NOMEM;
     }
@@ -744,6 +1009,7 @@ mdg_sg_status mdg_sg_presence_error(const char *id, const char *from,
                                     const char *to, const char *err_type,
                                     const char *condition, sg_node **out)
 {
+    sg_ctx c = { NULL };
     sg_node *root;
     mdg_sg_status st;
 
@@ -755,11 +1021,11 @@ mdg_sg_status mdg_sg_presence_error(const char *id, const char *from,
         condition[0] == '\0') {
         return MDG_SG_ERR_INVALID;
     }
-    st = client_root("presence", "error", id, from, to, &root);
+    st = client_root_ctx(&c, "presence", "error", id, from, to, &root);
     if (st != MDG_SG_OK) {
         return st;
     }
-    st = append_error_child(root, err_type, condition);
+    st = append_error_child_ctx(&c, root, err_type, condition);
     if (st != MDG_SG_OK) {
         mdg_sg_free(root);
         return st;
@@ -773,6 +1039,7 @@ mdg_sg_status mdg_sg_message_error(const char *id, const char *from,
                                    const char *to, const char *err_type,
                                    const char *condition, sg_node **out)
 {
+    sg_ctx c = { NULL };
     sg_node *root;
     mdg_sg_status st;
 
@@ -784,11 +1051,11 @@ mdg_sg_status mdg_sg_message_error(const char *id, const char *from,
         condition[0] == '\0') {
         return MDG_SG_ERR_INVALID;
     }
-    st = client_root("message", "error", id, from, to, &root);
+    st = client_root_ctx(&c, "message", "error", id, from, to, &root);
     if (st != MDG_SG_OK) {
         return st;
     }
-    st = append_error_child(root, err_type, condition);
+    st = append_error_child_ctx(&c, root, err_type, condition);
     if (st != MDG_SG_OK) {
         mdg_sg_free(root);
         return st;
@@ -796,6 +1063,150 @@ mdg_sg_status mdg_sg_message_error(const char *id, const char *from,
 
     *out = root;
     return MDG_SG_OK;
+}
+
+/* ---- generic arena node helpers ----------------------------------------- */
+
+char *mdg_sg_arena_strdup(rq_arena *arena, const char *s)
+{
+    size_t n;
+    char *d;
+
+    if (!arena || !s) {
+        return NULL;
+    }
+    n = strlen(s) + 1;
+    d = arena_alloc(arena, n, 8);
+    if (d) {
+        memcpy(d, s, n);
+    }
+    return d;
+}
+
+sg_attr *mdg_sg_arena_alloc_attrs(rq_arena *arena, size_t count)
+{
+    if (!arena) {
+        return NULL;
+    }
+    return arena_array_alloc(arena, count, sizeof(sg_attr));
+}
+
+sg_node *mdg_sg_arena_alloc_nodes(rq_arena *arena, size_t count)
+{
+    if (!arena) {
+        return NULL;
+    }
+    return arena_array_alloc(arena, count, sizeof(sg_node));
+}
+
+sg_node *mdg_sg_arena_node_new(rq_arena *arena, const char *ns,
+                               const char *local)
+{
+    sg_node *n;
+
+    if (!arena || !local) {
+        return NULL;
+    }
+    n = arena_alloc(arena, sizeof *n, 8);
+    if (!n) {
+        return NULL;
+    }
+    memset(n, 0, sizeof *n);
+    n->ns = mdg_sg_arena_strdup(arena, ns ? ns : "");
+    n->local = mdg_sg_arena_strdup(arena, local);
+    if (!n->ns || !n->local) {
+        return NULL;
+    }
+    return n;
+}
+
+int mdg_sg_arena_node_set_text(rq_arena *arena, sg_node *node,
+                               const char *text)
+{
+    char *copy;
+
+    if (!arena || !node) {
+        return -1;
+    }
+    if (!text) {
+        node->text = NULL;
+        return 0;
+    }
+    copy = mdg_sg_arena_strdup(arena, text);
+    if (!copy) {
+        return -1;
+    }
+    node->text = copy;
+    return 0;
+}
+
+int mdg_sg_arena_node_add_attr(rq_arena *arena, sg_node *node,
+                               const char *local, const char *value)
+{
+    sg_attr *a;
+    size_t cap;
+
+    if (!arena || !node || !local || !value) {
+        return -1;
+    }
+    cap = node->attrs ? arena_array_cap(node->attrs) : 0;
+    if (node->attr_count == cap) {
+        size_t ncap = cap ? cap * 2 : 2;
+        sg_attr *grown;
+
+        if (ncap < cap || ncap > SIZE_MAX / sizeof *grown) {
+            return -1;
+        }
+        grown = arena_array_alloc(arena, ncap, sizeof *grown);
+        if (!grown) {
+            return -1;
+        }
+        if (node->attr_count > 0) {
+            memcpy(grown, node->attrs,
+                   node->attr_count * sizeof *grown);
+        }
+        node->attrs = grown;
+    }
+    a = (sg_attr *)&node->attrs[node->attr_count];
+    a->ns = mdg_sg_arena_strdup(arena, "");
+    a->local = mdg_sg_arena_strdup(arena, local);
+    a->value = mdg_sg_arena_strdup(arena, value);
+    if (!a->ns || !a->local || !a->value) {
+        return -1;
+    }
+    node->attr_count++;
+    return 0;
+}
+
+int mdg_sg_arena_node_add_child(rq_arena *arena, sg_node *parent,
+                                sg_node *child)
+{
+    size_t cap;
+
+    if (!arena || !parent || !child) {
+        return -1;
+    }
+    cap = parent->children ? arena_array_cap(parent->children) : 0;
+    if (parent->child_count == cap) {
+        size_t ncap = cap ? cap * 2 : 2;
+        sg_node *grown;
+
+        if (ncap < cap || ncap > SIZE_MAX / sizeof *grown) {
+            return -1;
+        }
+        grown = arena_array_alloc(arena, ncap, sizeof *grown);
+        if (!grown) {
+            return -1;
+        }
+        if (parent->child_count > 0) {
+            memcpy(grown, parent->children,
+                   parent->child_count * sizeof *grown);
+        }
+        parent->children = grown;
+    }
+    ((sg_node *)parent->children)[parent->child_count] = *child;
+    parent->child_count++;
+    return 0;
 }
 
 mdg_sg_status mdg_sg_serialize(const sg_node *node, char **bytes, size_t *len)

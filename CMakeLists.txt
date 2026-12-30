@@ -126,7 +126,7 @@ if(MDG_BUILD_TESTS)
     add_test(NAME mdg_jid COMMAND test_mdg_jid)
 
     add_executable(test_mdg_stanza tests/mdg_unit_stanza.c)
-    target_link_libraries(test_mdg_stanza PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable)
+    target_link_libraries(test_mdg_stanza PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable regionq)
     mdg_enable_warnings(test_mdg_stanza)
     add_test(NAME mdg_stanza COMMAND test_mdg_stanza)
 

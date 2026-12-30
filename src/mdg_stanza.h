@@ -6,6 +6,8 @@
 
 #include <stddef.h>
 
+struct rq_arena;
+
 typedef enum { MDG_SG_OK = 0, MDG_SG_ERR_INVALID, MDG_SG_ERR_NOMEM } mdg_sg_status;
 
 /* Attribute value for local name in the empty namespace, or NULL when the
@@ -109,5 +111,44 @@ void mdg_sg_free(sg_node *node);
 mdg_sg_status mdg_sg_iq_error(const char *id, const char *from, const char *to,
                               const char *err_type, const char *condition,
                               const sp_node *original_child, sg_node **out);
+
+/* ---- arena-backed builders (internal) -----------------------------------
+ * Every node, attribute array, child array and string is allocated from
+ * arena with rq_alloc. On allocation failure *out is NULL and
+ * MDG_SG_ERR_NOMEM is returned; partial allocations stay in the arena and are
+ * reclaimed when the arena is reset or destroyed. Never pass an arena tree to
+ * mdg_sg_free; mdg_sg_free_a is a no-op for symmetry. */
+
+mdg_sg_status mdg_sg_from_sp_a(const sp_node *src, const char *override_from,
+                               struct rq_arena *arena, sg_node **out);
+mdg_sg_status mdg_sg_copy_with_a(const sp_node *src, const char *from,
+                                 const char *to, struct rq_arena *arena,
+                                 sg_node **out);
+mdg_sg_status mdg_sg_iq_error_a(const char *id, const char *from,
+                                const char *to, const char *err_type,
+                                const char *condition,
+                                const sp_node *original_child,
+                                struct rq_arena *arena, sg_node **out);
+void mdg_sg_free_a(sg_node *node);
+
+/* Generic arena node helpers used by the bounded handlers. Attribute and
+ * child arrays grow geometrically inside the arena (the old array is
+ * abandoned in the arena, never freed). */
+char *mdg_sg_arena_strdup(struct rq_arena *arena, const char *s);
+sg_node *mdg_sg_arena_node_new(struct rq_arena *arena, const char *ns,
+                               const char *local);
+int mdg_sg_arena_node_set_text(struct rq_arena *arena, sg_node *node,
+                               const char *text);
+int mdg_sg_arena_node_add_attr(struct rq_arena *arena, sg_node *node,
+                               const char *local, const char *value);
+int mdg_sg_arena_node_add_child(struct rq_arena *arena, sg_node *parent,
+                                sg_node *child);
+sg_attr *mdg_sg_arena_alloc_attrs(struct rq_arena *arena, size_t count);
+sg_node *mdg_sg_arena_alloc_nodes(struct rq_arena *arena, size_t count);
+
+/* Test-only arena allocation-failure injection: fails after `count` further
+ * arena builder allocations (0 fails the next one); negative disables.
+ * Defined by madrigal_core only when built with MDG_TEST_HOOKS. */
+void mdg_sg_test_fail_arena_alloc_after(int count);
 
 #endif

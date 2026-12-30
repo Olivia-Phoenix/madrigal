@@ -1,11 +1,22 @@
 #include "mdg_out.h"
 #include "mdg_stanza.h"
+#include "regionq.h"
 #include "stanza_generator.h"
 #include "stanza_parser.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/asan_interface.h>
+#define MDG_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#include <sanitizer/asan_interface.h>
+#define MDG_TEST_ASAN 1
+#endif
+#endif
 
 static int g_failures = 0;
 
@@ -1465,6 +1476,224 @@ static void test_append_stanza_id_and_delay(void)
     }
 }
 
+/* ---- arena-backed builders and mdg_out ownership modes ----------------- */
+
+static void test_arena_from_sp(void)
+{
+    sp_node *clone = NULL;
+    rq_arena *arena;
+    sg_node *tree = NULL;
+    sg_node *heap = NULL;
+    char arena_out[4096];
+    char heap_out[4096];
+    size_t arena_len = 0;
+    size_t heap_len = 0;
+
+    CHECK(capture_clone(IQ_FIXTURE, &clone) == 0);
+    if (!clone) {
+        return;
+    }
+    arena = rq_arena_new(16384);
+    CHECK(arena != NULL);
+    if (arena) {
+        CHECK(mdg_sg_from_sp_a(clone, "new@example.test/new", arena, &tree) ==
+              MDG_SG_OK);
+        CHECK(tree != NULL);
+        if (tree) {
+            CHECK(mdg_sg_from_sp(clone, "new@example.test/new", &heap) ==
+                  MDG_SG_OK);
+            CHECK(heap != NULL);
+            if (heap) {
+                CHECK(node_equal(tree, heap));
+                CHECK(generate_tree(tree, arena_out, sizeof arena_out,
+                                    &arena_len) == 0);
+                CHECK(generate_tree(heap, heap_out, sizeof heap_out,
+                                    &heap_len) == 0);
+                CHECK(arena_len == heap_len);
+                CHECK_STR(arena_out, heap_out);
+                CHECK(strstr(arena_out, "from=\"new@example.test/new\"") !=
+                      NULL);
+                mdg_sg_free(heap);
+            }
+            mdg_sg_free_a(tree);
+        }
+        /* Reset poisons every byte used by the tree (ASan diagnoses stale
+         * pointers without dereferencing them here). */
+        rq_reset(arena);
+#ifdef MDG_TEST_ASAN
+        if (tree) {
+            CHECK(__asan_address_is_poisoned(tree) != 0);
+        }
+#endif
+        mdg_sg_from_sp_a(clone, NULL, arena, &tree);
+        if (tree) {
+            CHECK(generate_tree(tree, arena_out, sizeof arena_out,
+                                &arena_len) == 0);
+        }
+        rq_arena_destroy(arena);
+#ifdef MDG_TEST_ASAN
+        if (tree) {
+            CHECK(__asan_address_is_poisoned(tree) != 0);
+        }
+#endif
+    }
+    mdg_sp_free(clone);
+}
+
+static void test_arena_copy_and_error(void)
+{
+    sp_node *src = NULL;
+    rq_arena *arena;
+    sg_node *arena_tree = NULL;
+    sg_node *heap_tree = NULL;
+    char a_buf[4096];
+    char h_buf[4096];
+    size_t a_len = 0;
+    size_t h_len = 0;
+
+    CHECK(capture_clone("<presence id='p' from='old@x/y' to='a@b/c'>"
+                        "<status>bye</status></presence>",
+                        &src) == 0);
+    if (!src) {
+        return;
+    }
+    arena = rq_arena_new(8192);
+    CHECK(arena != NULL);
+    if (arena) {
+        CHECK(mdg_sg_copy_with_a(src, "f@x/r", "t@b", arena, &arena_tree) ==
+              MDG_SG_OK);
+        CHECK(mdg_sg_copy_with(src, "f@x/r", "t@b", &heap_tree) ==
+              MDG_SG_OK);
+        CHECK(arena_tree && heap_tree);
+        if (arena_tree && heap_tree) {
+            CHECK(node_equal(arena_tree, heap_tree));
+            CHECK(generate_tree(arena_tree, a_buf, sizeof a_buf, &a_len) == 0);
+            CHECK(generate_tree(heap_tree, h_buf, sizeof h_buf, &h_len) == 0);
+            CHECK_STR(a_buf, h_buf);
+            CHECK(strstr(a_buf, "from=\"f@x/r\"") != NULL);
+            CHECK(strstr(a_buf, "to=\"t@b\"") != NULL);
+        }
+        mdg_sg_free(heap_tree);
+        heap_tree = NULL;
+
+        /* NULL to removes the attribute in arena mode too. */
+        CHECK(mdg_sg_copy_with_a(src, NULL, NULL, arena, &arena_tree) ==
+              MDG_SG_OK);
+        CHECK(mdg_sg_copy_with(src, NULL, NULL, &heap_tree) == MDG_SG_OK);
+        CHECK(arena_tree && heap_tree);
+        if (arena_tree && heap_tree) {
+            CHECK(node_equal(arena_tree, heap_tree));
+            CHECK(generate_tree(arena_tree, a_buf, sizeof a_buf, &a_len) == 0);
+            CHECK(strstr(a_buf, "to=") == NULL);
+        }
+        mdg_sg_free(heap_tree);
+        heap_tree = NULL;
+        rq_reset(arena);
+
+        /* IQ error builder matches the heap builder node for node. */
+        {
+            static const char *const orig =
+                "<iq from='alice@example.test/a'"
+                " to='bob@example.test/b' id='p1' type='get'>"
+                "<query xmlns='urn:example:q'><x>1</x></query>"
+                "<ping xmlns='urn:xmpp:ping'/></iq>";
+            sp_node *orig_sp = NULL;
+
+            CHECK(capture_clone(orig, &orig_sp) == 0);
+            if (orig_sp) {
+                CHECK(mdg_sg_iq_error_a("p1", "example.test",
+                                        "alice@example.test/a", "cancel",
+                                        "service-unavailable", orig_sp,
+                                        arena, &arena_tree) == MDG_SG_OK);
+                CHECK(mdg_sg_iq_error("p1", "example.test",
+                                      "alice@example.test/a", "cancel",
+                                      "service-unavailable", orig_sp,
+                                      &heap_tree) == MDG_SG_OK);
+                CHECK(arena_tree && heap_tree);
+                if (arena_tree && heap_tree) {
+                    CHECK(node_equal(arena_tree, heap_tree));
+                    CHECK(generate_tree(arena_tree, a_buf, sizeof a_buf,
+                                        &a_len) == 0);
+                    CHECK(generate_tree(heap_tree, h_buf, sizeof h_buf,
+                                        &h_len) == 0);
+                    CHECK_STR(a_buf, h_buf);
+                }
+                mdg_sg_free(heap_tree);
+                heap_tree = NULL;
+                mdg_sp_free(orig_sp);
+            }
+        }
+        rq_arena_destroy(arena);
+    }
+    mdg_sp_free(src);
+}
+
+static void test_arena_alloc_failure_and_helpers(void)
+{
+    sp_node *clone = NULL;
+    rq_arena *tiny;
+    rq_arena *arena;
+    sg_node *tree = NULL;
+    sg_node *node;
+    sg_node *child;
+    char buf[1024];
+    size_t len = 0;
+
+    CHECK(capture_clone(IQ_FIXTURE, &clone) == 0);
+    if (!clone) {
+        return;
+    }
+    tiny = rq_arena_new(32);
+    CHECK(tiny != NULL);
+    if (tiny) {
+        CHECK(mdg_sg_from_sp_a(clone, NULL, tiny, &tree) ==
+              MDG_SG_ERR_NOMEM);
+        CHECK(tree == NULL);
+        CHECK(mdg_sg_iq_error_a("i", "f", "t", "modify", "bad-request",
+                                clone, tiny, &tree) == MDG_SG_ERR_NOMEM);
+        CHECK(tree == NULL);
+        rq_arena_destroy(tiny);
+    }
+    CHECK(mdg_sg_from_sp_a(clone, NULL, NULL, &tree) ==
+          MDG_SG_ERR_INVALID);
+    CHECK(tree == NULL);
+
+    arena = rq_arena_new(16384);
+    CHECK(arena != NULL);
+    if (arena) {
+        mdg_sg_test_fail_arena_alloc_after(0);
+        CHECK(mdg_sg_from_sp_a(clone, NULL, arena, &tree) ==
+              MDG_SG_ERR_NOMEM);
+        CHECK(tree == NULL);
+        mdg_sg_test_fail_arena_alloc_after(-1);
+        rq_reset(arena);
+        CHECK(mdg_sg_from_sp_a(clone, NULL, arena, &tree) == MDG_SG_OK);
+        CHECK(tree != NULL);
+
+        rq_reset(arena);
+        tree = NULL;
+        node = mdg_sg_arena_node_new(arena, "jabber:client", "message");
+        CHECK(node != NULL);
+        if (node) {
+            CHECK(mdg_sg_arena_node_set_text(arena, node, "hi") == 0);
+            CHECK(mdg_sg_arena_node_add_attr(arena, node, "id", "h1") == 0);
+            CHECK(mdg_sg_arena_node_add_attr(arena, node, "from",
+                                             "a@b/r") == 0);
+            child = mdg_sg_arena_node_new(arena, "jabber:client", "body");
+            CHECK(child != NULL);
+            if (child) {
+                CHECK(mdg_sg_arena_node_set_text(arena, child, "text") == 0);
+                CHECK(mdg_sg_arena_node_add_child(arena, node, child) == 0);
+            }
+            CHECK(generate_tree(node, buf, sizeof buf, &len) == 0);
+            CHECK_STR(buf, "<message xmlns=\"jabber:client\" id=\"h1\""
+                           " from=\"a@b/r\">hi<body>text</body></message>");
+        }
+        rq_arena_destroy(arena);
+    }
+    mdg_sp_free(clone);
+}
+
 int main(void)
 {
     test_sp_helpers_run();
@@ -1481,6 +1710,9 @@ int main(void)
     test_remove_children();
     test_append_stanza_id_and_delay();
     test_out_list();
+    test_arena_from_sp();
+    test_arena_copy_and_error();
+    test_arena_alloc_failure_and_helpers();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
