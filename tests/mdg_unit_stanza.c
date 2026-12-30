@@ -1694,6 +1694,143 @@ static void test_arena_alloc_failure_and_helpers(void)
     mdg_sp_free(clone);
 }
 
+static void test_out_ownership_modes(void)
+{
+    mdg_out out;
+    rq_arena *arena;
+    rq_arena *other_arena;
+    rq_shared *shared;
+    sp_node *clone = NULL;
+    sg_node *tree = NULL;
+    sg_node *tree2 = NULL;
+    sg_node *outside = NULL;
+    sg_node *heap = NULL;
+    int conn = 0;
+
+    CHECK(capture_clone("<message from='a@b/r' to='c@d'><body>x</body>"
+                        "</message>",
+                        &clone) == 0);
+    arena = rq_arena_new(8192);
+    other_arena = rq_arena_new(1024);
+    CHECK(arena != NULL && other_arena != NULL && clone != NULL);
+    if (!arena || !other_arena || !clone) {
+        mdg_sp_free(clone);
+        rq_arena_destroy(arena);
+        rq_arena_destroy(other_arena);
+        return;
+    }
+
+    memset(&out, 0, sizeof out);
+    CHECK(out.mode == MDG_OUT_HEAP);
+    CHECK(mdg_out_init_arena(&out, arena) == 0);
+    CHECK(out.mode == MDG_OUT_ARENA && out.arena == arena);
+    CHECK(mdg_sg_from_sp_a(clone, NULL, arena, &tree) == MDG_SG_OK);
+    CHECK(mdg_sg_from_sp_a(clone, NULL, arena, &tree2) == MDG_SG_OK);
+    CHECK(mdg_sg_from_sp_a(clone, NULL, other_arena, &outside) == MDG_SG_OK);
+    CHECK(mdg_sg_from_sp(clone, NULL, &heap) == MDG_SG_OK);
+    CHECK(tree && tree2 && outside && heap);
+
+    /* Heap or other-arena stanzas are rejected by an arena-mode list. */
+    CHECK(mdg_out_add(&out, &conn, heap) == -1);
+    CHECK(mdg_out_add(&out, &conn, outside) == -1);
+    CHECK(mdg_out_add(&out, &conn, NULL) == -1);
+    CHECK(out.count == 0);
+    CHECK(mdg_out_add(&out, &conn, tree) == 0);
+    CHECK(mdg_out_add(&out, &conn, tree2) == 0);
+    CHECK(out.count == 2);
+    /* Mode cannot be switched while non-empty. */
+    {
+        rq_arena *tmp = rq_arena_new(256);
+        if (tmp) {
+            rq_set_root(tmp, tmp);
+            {
+                rq_shared *other = rq_shared_new(tmp);
+                if (other) {
+                    CHECK(mdg_out_init_shared(&out, other) == -1);
+                    CHECK(out.mode == MDG_OUT_ARENA && out.count == 2);
+                    rq_shared_release(other);
+                }
+            }
+        }
+    }
+    mdg_out_free(&out);
+    CHECK(out.mode == MDG_OUT_HEAP && out.items == NULL && out.count == 0 &&
+          out.arena == NULL && out.shared == NULL);
+#ifdef MDG_TEST_ASAN
+    CHECK(__asan_address_is_poisoned(tree) != 0);
+#endif
+    mdg_sg_free(heap);
+    arena = NULL;
+
+    /* init_arena requires a fresh arena and an empty heap-mode list. */
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_out_init_arena(&out, NULL) == -1);
+    CHECK(mdg_out_init_shared(&out, NULL) == -1);
+    {
+        rq_arena *fresh = rq_arena_new(1024);
+        if (fresh) {
+            CHECK(rq_alloc(fresh, 8, 8) != NULL);
+            CHECK(mdg_out_init_arena(&out, fresh) == -1);
+            rq_arena_destroy(fresh);
+        }
+    }
+    {
+        sg_node *one = NULL;
+        memset(&out, 0, sizeof out);
+        CHECK(mdg_sg_presence_new(NULL, "h1", "a@b/r", "a@b", &one) ==
+              MDG_SG_OK);
+        {
+            rq_arena *fresh = rq_arena_new(1024);
+            if (fresh) {
+                CHECK(mdg_out_add(&out, &conn, one) == 0);
+                CHECK(mdg_out_init_arena(&out, fresh) == -1);
+                CHECK(out.mode == MDG_OUT_HEAP && out.count == 1);
+                rq_arena_destroy(fresh);
+            }
+        }
+        mdg_out_free(&out);
+    }
+
+    /* Shared mode retains on init, releases on free. */
+    arena = rq_arena_new(8192);
+    CHECK(arena != NULL);
+    if (arena) {
+        CHECK(mdg_sg_from_sp_a(clone, NULL, arena, &tree) == MDG_SG_OK);
+        rq_set_root(arena, tree);
+        shared = rq_shared_new(arena);
+    } else {
+        shared = NULL;
+    }
+    CHECK(shared != NULL);
+    if (shared) {
+        memset(&out, 0, sizeof out);
+        CHECK(rq_shared_refs(shared) == 1);
+        CHECK(mdg_out_init_shared(&out, shared) == 0);
+        CHECK(out.mode == MDG_OUT_SHARED && out.shared == shared);
+        CHECK(rq_shared_refs(shared) == 2);
+        CHECK(mdg_out_add(&out, &conn, tree) == 0);
+        CHECK(mdg_out_add(&out, &conn, outside) == -1);
+        CHECK(mdg_out_add(&out, &conn, heap) == -1);
+        CHECK(out.count == 1);
+        mdg_out_free(&out);
+        CHECK(rq_shared_refs(shared) == 1);
+        CHECK(out.mode == MDG_OUT_HEAP && out.items == NULL);
+        mdg_out_free(&out);
+        rq_shared_release(shared);
+#ifdef MDG_TEST_ASAN
+        CHECK(__asan_address_is_poisoned(tree) != 0);
+#endif
+    }
+    mdg_sp_free(clone);
+    rq_arena_destroy(other_arena);
+
+    /* Invalid mode is rejected. */
+    memset(&out, 0, sizeof out);
+    out.mode = (mdg_out_mode)99;
+    CHECK(mdg_out_add(&out, &conn, NULL) == -1);
+    memset(&out, 0, sizeof out);
+}
+
 int main(void)
 {
     test_sp_helpers_run();
@@ -1713,6 +1850,7 @@ int main(void)
     test_arena_from_sp();
     test_arena_copy_and_error();
     test_arena_alloc_failure_and_helpers();
+    test_out_ownership_modes();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
