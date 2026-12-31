@@ -1,5 +1,7 @@
 #include "mdg_async.h"
 
+#include "mdg_async_ops.h"
+#include "mdg_async_wire.h"
 #include "mdg_roster.h"
 #include "mdg_stanza.h"
 #include "mdg_test_support.h"
@@ -785,6 +787,538 @@ static void test_timeout_and_destroy_cleanup(void)
     fixture_destroy(&f);
 }
 
+/* ---- generic op framework / wire primitive tests ----------------------- */
+
+typedef struct {
+    int cont_calls;
+    int free_calls;
+    int timeout_calls;
+    int last_reply_allowed;
+    int last_expired;
+    int last_detached;
+    mdg_async_kind last_kind;
+    mdg_conn_id last_conn;
+    uint64_t last_serial;
+    char last_bare[MDG_JID_MAX];
+    char last_full[MDG_JID_MAX];
+    xmp_status last_status;
+    int last_error_code;
+    size_t last_len;
+    unsigned char last_bytes[8];
+    int last_root_has_id;
+} test_op_ctx;
+
+static int test_desc_continue(mdg_async *a, const mdg_async_pending_view *p,
+                              xmp_status status, const xmp_error *err,
+                              const void *payload, size_t len, int reply_allowed)
+{
+    test_op_ctx *o = (test_op_ctx *)p->op_ctx;
+
+    (void)a;
+    if (!o)
+        return -1;
+    o->cont_calls++;
+    o->last_reply_allowed = reply_allowed;
+    o->last_expired = p->expired;
+    o->last_detached = p->detached;
+    o->last_kind = p->kind;
+    o->last_conn = p->conn;
+    o->last_serial = p->session_serial;
+    snprintf(o->last_bare, sizeof o->last_bare, "%s", p->bare ? p->bare : "");
+    snprintf(o->last_full, sizeof o->last_full, "%s", p->full ? p->full : "");
+    o->last_status = status;
+    o->last_error_code = err ? (int)err->code : 0;
+    o->last_len = len;
+    memset(o->last_bytes, 0, sizeof o->last_bytes);
+    if (payload && len > 0) {
+        size_t n = len < sizeof o->last_bytes ? len : sizeof o->last_bytes;
+
+        memcpy(o->last_bytes, payload, n);
+    }
+    o->last_root_has_id =
+        p->root && mdg_sp_attr(p->root, "id") &&
+        strcmp(mdg_sp_attr(p->root, "id"), "g1") == 0;
+    return 0;
+}
+
+static void test_desc_timeout(mdg_async *a, const mdg_async_pending_view *p)
+{
+    test_op_ctx *o = (test_op_ctx *)p->op_ctx;
+
+    (void)a;
+    if (!o)
+        return;
+    o->timeout_calls++;
+    o->last_expired = p->expired;
+    o->last_detached = p->detached;
+}
+
+static void test_free_op_ctx(void *vp)
+{
+    test_op_ctx *o = (test_op_ctx *)vp;
+
+    if (o)
+        o->free_calls++;
+}
+
+static const mdg_async_op_desc g_test_write_desc = {
+    .kind = MDG_ASYNC_KIND_MAM_PREFS_SET,
+    .service_op = XMP_ASYNC_OP_WRITE,
+    .request_cap = 64,
+    .response_cap = 64,
+    .timeout_enabled = 1,
+    .exec = NULL,
+    .continue_completion = test_desc_continue,
+    .on_timeout = test_desc_timeout
+};
+
+static const mdg_async_op_desc g_test_write_notimeout_desc = {
+    .kind = MDG_ASYNC_KIND_MESSAGE_OFFLINE_TAKE,
+    .service_op = XMP_ASYNC_OP_WRITE,
+    .request_cap = 64,
+    .response_cap = 64,
+    .timeout_enabled = 0,
+    .exec = NULL,
+    .continue_completion = test_desc_continue,
+    .on_timeout = test_desc_timeout
+};
+
+static void make_key(mdg_async_key *k, uint8_t kind, const char *value)
+{
+    size_t len = strlen(value);
+
+    memset(k, 0, sizeof *k);
+    k->kind = kind;
+    k->len = (uint16_t)len;
+    memcpy(k->value, value, len + 1u);
+}
+
+static void test_wire_bounds(void)
+{
+    unsigned char buf[128];
+    unsigned char small[8];
+    unsigned char tmp[32];
+    mdg_aw_writer w;
+    mdg_aw_reader r;
+    uint32_t u32 = 0;
+    uint64_t u64 = 0;
+    char s[32];
+    unsigned char bytes[8];
+    size_t blen = 99;
+    size_t used;
+
+    mdg_aw_writer_init(&w, buf, sizeof buf);
+    CHECK(mdg_aw_put_u32(&w, 0x11223344u) == 0);
+    CHECK(mdg_aw_put_u64(&w, 0x0102030405060708ull) == 0);
+    CHECK(mdg_aw_put_str(&w, "hello") == 0);
+    CHECK(mdg_aw_put_bytes(&w, "\0\1\2", 3) == 0);
+    CHECK(mdg_aw_put_str(&w, "") == 0);
+    CHECK(mdg_aw_put_bytes(&w, NULL, 0) == 0);
+    CHECK(!mdg_aw_writer_overflow(&w));
+    used = mdg_aw_writer_len(&w);
+    CHECK(used > 0 && used <= sizeof buf);
+
+    mdg_aw_reader_init(&r, buf, used);
+    CHECK(mdg_aw_get_u32(&r, &u32) == 0 && u32 == 0x11223344u);
+    CHECK(mdg_aw_get_u64(&r, &u64) == 0 &&
+          u64 == 0x0102030405060708ull);
+    CHECK(mdg_aw_get_str(&r, s, sizeof s) == 0 &&
+          strcmp(s, "hello") == 0);
+    blen = 99;
+    CHECK(mdg_aw_get_bytes(&r, bytes, sizeof bytes, &blen) == 0 &&
+          blen == 3 && bytes[0] == 0 && bytes[1] == 1 && bytes[2] == 2);
+    CHECK(mdg_aw_get_str(&r, s, sizeof s) == 0 && s[0] == '\0');
+    blen = 99;
+    CHECK(mdg_aw_get_bytes(&r, bytes, sizeof bytes, &blen) == 0 &&
+          blen == 0);
+    CHECK(mdg_aw_reader_done(&r));
+    CHECK(!mdg_aw_reader_error(&r));
+
+    /* Trailing bytes are not a completed record. */
+    mdg_aw_reader_init(&r, buf, used);
+    CHECK(mdg_aw_get_u32(&r, &u32) == 0);
+    CHECK(!mdg_aw_reader_done(&r));
+
+    /* Truncation at every prefix fails without reading past len. */
+    for (size_t cut = 0; cut < used; cut++) {
+        int failed = 0;
+
+        mdg_aw_reader_init(&r, buf, cut);
+        if (cut < 4 || mdg_aw_get_u32(&r, &u32) != 0) {
+            failed = 1;
+        } else if (cut < 12 || mdg_aw_get_u64(&r, &u64) != 0) {
+            failed = 1;
+        } else if (mdg_aw_get_str(&r, s, sizeof s) != 0) {
+            failed = 1;
+        } else if (mdg_aw_get_bytes(&r, bytes, sizeof bytes, &blen) != 0) {
+            failed = 1;
+        } else if (mdg_aw_get_str(&r, s, sizeof s) != 0) {
+            failed = 1;
+        } else if (mdg_aw_get_bytes(&r, bytes, sizeof bytes, &blen) != 0) {
+            failed = 1;
+        } else if (!mdg_aw_reader_done(&r)) {
+            failed = 1;
+        }
+        CHECK(failed);
+    }
+
+    /* Writer overflow leaves no partial bytes and sets error. */
+    mdg_aw_writer_init(&w, small, 4);
+    CHECK(mdg_aw_put_u32(&w, 7) == 0);
+    CHECK(mdg_aw_writer_len(&w) == 4);
+    CHECK(mdg_aw_put_u32(&w, 8) != 0);
+    CHECK(mdg_aw_writer_overflow(&w));
+    CHECK(mdg_aw_writer_len(&w) == 4);
+    CHECK(mdg_aw_put_str(&w, "x") != 0);
+    CHECK(mdg_aw_writer_len(&w) == 4);
+    mdg_aw_reader_init(&r, small, 4);
+    CHECK(mdg_aw_get_u32(&r, &u32) == 0 && u32 == 7);
+    CHECK(mdg_aw_get_u32(&r, &u32) != 0);
+    CHECK(mdg_aw_reader_error(&r));
+
+    mdg_aw_writer_init(&w, small, 8);
+    CHECK(mdg_aw_put_u32(&w, 1) == 0);
+    CHECK(mdg_aw_put_str(&w, "abcdefgh") != 0);
+    CHECK(mdg_aw_writer_overflow(&w));
+    CHECK(mdg_aw_writer_len(&w) == 4);
+    mdg_aw_reader_init(&r, small, mdg_aw_writer_len(&w));
+    CHECK(mdg_aw_get_u32(&r, &u32) == 0);
+    CHECK(mdg_aw_get_str(&r, s, sizeof s) != 0);
+
+    mdg_aw_writer_init(&w, small, 4);
+    CHECK(mdg_aw_put_u64(&w, 1) != 0);
+    CHECK(mdg_aw_writer_overflow(&w) && mdg_aw_writer_len(&w) == 0);
+
+    /* Bounded readers reject short caps, oversize and embedded NUL. */
+    mdg_aw_writer_init(&w, buf, sizeof buf);
+    CHECK(mdg_aw_put_str(&w, "hello") == 0);
+    mdg_aw_reader_init(&r, buf, mdg_aw_writer_len(&w));
+    CHECK(mdg_aw_get_str(&r, s, 5) != 0);
+    mdg_aw_reader_init(&r, buf, mdg_aw_writer_len(&w));
+    CHECK(mdg_aw_get_str(&r, s, 6) == 0 && strcmp(s, "hello") == 0);
+
+    memset(tmp, 0, sizeof tmp);
+    tmp[0] = 3;
+    tmp[1] = 0;
+    tmp[2] = 0;
+    tmp[3] = 0;
+    tmp[4] = 'a';
+    tmp[5] = '\0';
+    tmp[6] = 'b';
+    mdg_aw_reader_init(&r, tmp, 7);
+    CHECK(mdg_aw_get_str(&r, s, sizeof s) != 0);
+
+    memset(tmp, 0, sizeof tmp);
+    tmp[0] = 10;
+    tmp[1] = 0;
+    tmp[2] = 0;
+    tmp[3] = 0;
+    tmp[4] = 'a';
+    tmp[5] = 'b';
+    mdg_aw_reader_init(&r, tmp, 6);
+    CHECK(mdg_aw_get_bytes(&r, bytes, sizeof bytes, &blen) != 0);
+
+    mdg_aw_writer_init(&w, buf, sizeof buf);
+    CHECK(mdg_aw_put_bytes(&w, "abcdefgh", 8) == 0);
+    mdg_aw_reader_init(&r, buf, mdg_aw_writer_len(&w));
+    CHECK(mdg_aw_get_bytes(&r, bytes, 4, &blen) != 0);
+    mdg_aw_reader_init(&r, buf, mdg_aw_writer_len(&w));
+    CHECK(mdg_aw_get_bytes(&r, bytes, sizeof bytes, &blen) == 0 &&
+          blen == 8);
+}
+
+static void test_generic_pending_roundtrip(void)
+{
+    fixture f;
+    test_op_ctx ctx;
+    sp_node *root;
+    sp_node *d1;
+    mdg_async_key keys[2];
+    unsigned char payload[4] = { 0x78, 0x56, 0x34, 0x12 };
+    uint64_t token;
+    mdg_async_key probe;
+
+    fixture_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    memset(&ctx, 0, sizeof ctx);
+    root = parse_xml(ROSTER_GET_XML);
+    d1 = parse_xml("<iq type='get' id='def1'><query xmlns='x'/></iq>");
+    CHECK(root && d1);
+    make_key(&keys[0], MDG_ASYNC_KEY_ACCOUNT, "alice@example.test");
+    make_key(&keys[1], MDG_ASYNC_KEY_ACCOUNT, "bob@example.test");
+
+    token = mdg_async_test_add_pending(
+        f.async, &g_test_write_desc, (mdg_conn_id)0x51, 99,
+        "alice@example.test", "alice@example.test/r1", root, keys, 2,
+        &ctx, test_free_op_ctx);
+    CHECK(token != 0);
+    CHECK(mdg_async_pending_count(f.async) == 1);
+    CHECK(mdg_async_writes_pending(f.async) == 1);
+    make_key(&probe, MDG_ASYNC_KEY_ACCOUNT, "alice@example.test");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 1);
+    make_key(&probe, MDG_ASYNC_KEY_ACCOUNT, "bob@example.test");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 1);
+    make_key(&probe, MDG_ASYNC_KEY_ACCOUNT, "carol@example.test");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 0);
+    {
+        mdg_async_key both[2];
+
+        make_key(&both[0], MDG_ASYNC_KEY_ACCOUNT, "carol@example.test");
+        make_key(&both[1], MDG_ASYNC_KEY_ROOM, "room@conference.test");
+        CHECK(mdg_async_keys_blocked(f.async, both, 2) == 0);
+        make_key(&both[1], MDG_ASYNC_KEY_ACCOUNT, "bob@example.test");
+        CHECK(mdg_async_keys_blocked(f.async, both, 2) == 1);
+        make_key(&both[0], MDG_ASYNC_KEY_GLOBAL, "");
+        CHECK(mdg_async_keys_blocked(f.async, both, 1) == 1);
+    }
+    CHECK(mdg_async_conn_busy(f.async, (mdg_conn_id)0x51) == 1);
+    CHECK(mdg_async_defer_stanza(f.async, (mdg_conn_id)0x51, d1) == 0);
+    CHECK(mdg_async_deferred_count(f.async, (mdg_conn_id)0x51) == 1);
+
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, payload,
+                            sizeof payload);
+    CHECK(ctx.cont_calls == 1);
+    CHECK(ctx.free_calls == 1);
+    CHECK(ctx.last_reply_allowed == 1);
+    CHECK(ctx.last_expired == 0 && ctx.last_detached == 0);
+    CHECK(ctx.last_kind == MDG_ASYNC_KIND_MAM_PREFS_SET);
+    CHECK(ctx.last_conn == (mdg_conn_id)0x51);
+    CHECK(ctx.last_serial == 99);
+    CHECK_STR(ctx.last_bare, "alice@example.test");
+    CHECK_STR(ctx.last_full, "alice@example.test/r1");
+    CHECK(ctx.last_status == XMP_OK);
+    CHECK(ctx.last_len == sizeof payload);
+    CHECK(memcmp(ctx.last_bytes, payload, sizeof payload) == 0);
+    CHECK(ctx.last_root_has_id == 1);
+    CHECK(mdg_async_pending_count(f.async) == 0);
+    CHECK(mdg_async_writes_pending(f.async) == 0);
+    make_key(&probe, MDG_ASYNC_KEY_ACCOUNT, "alice@example.test");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 0);
+    CHECK(mdg_async_deferred_count(f.async, (mdg_conn_id)0x51) == 0);
+    CHECK(f.replay_count == 1);
+    CHECK_STR(f.replay_ids[0], "def1");
+
+    /* Duplicate completion token is ignored without another callback/free. */
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, payload,
+                            sizeof payload);
+    CHECK(ctx.cont_calls == 1);
+    CHECK(ctx.free_calls == 1);
+    CHECK(f.replay_count == 1);
+    mdg_async_test_complete(f.async, (uint64_t)0xfeedu, XMP_OK, NULL, NULL,
+                            0);
+    CHECK(ctx.cont_calls == 1);
+    CHECK(ctx.free_calls == 1);
+
+    /* Unimplemented/read kinds are rejected by submit_write; caller keeps
+     * op_ctx ownership and no pending entry is created. */
+    {
+        test_op_ctx fail_ctx;
+        unsigned char small[2] = { 1, 2 };
+
+        memset(&fail_ctx, 0, sizeof fail_ctx);
+        CHECK(mdg_async_submit_write(
+                  f.async, MDG_ASYNC_KIND_MAM_PREFS_SET, (mdg_conn_id)0x52,
+                  7, "alice@example.test", "alice@example.test/r1", root,
+                  keys, 1, &fail_ctx, test_free_op_ctx, small,
+                  sizeof small) == MDG_ASYNC_SUBMIT_ERROR);
+        CHECK(fail_ctx.free_calls == 0);
+        CHECK(mdg_async_pending_count(f.async) == 0);
+        CHECK(mdg_async_submit_write(
+                  f.async, MDG_ASYNC_KIND_ROSTER_GET, (mdg_conn_id)0x53, 8,
+                  "alice@example.test", "alice@example.test/r1", root, keys,
+                  1, &fail_ctx, test_free_op_ctx, small, sizeof small) ==
+              MDG_ASYNC_SUBMIT_ERROR);
+        CHECK(fail_ctx.free_calls == 0);
+        CHECK(mdg_async_pending_count(f.async) == 0);
+    }
+
+    mdg_sp_free(root);
+    mdg_sp_free(d1);
+    fixture_destroy(&f);
+}
+
+static void test_write_timeout_keeps_entry(void)
+{
+    fixture f;
+    test_op_ctx ctx;
+    sp_node *root;
+    sp_node *d1;
+    mdg_async_key keys[1];
+    unsigned char payload[4] = { 1, 2, 3, 4 };
+    uint64_t token;
+    mdg_async_key probe;
+
+    fixture_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    memset(&ctx, 0, sizeof ctx);
+    root = parse_xml(ROSTER_GET_XML);
+    d1 = parse_xml("<iq type='set' id='w1'><query xmlns='x'/></iq>");
+    CHECK(root && d1);
+    make_key(&keys[0], MDG_ASYNC_KEY_ACCOUNT, "alice@example.test");
+    mdg_async_test_set_timeout_ms(f.async, 5000);
+    token = mdg_async_test_add_pending(
+        f.async, &g_test_write_desc, (mdg_conn_id)0x61, 17,
+        "alice@example.test", "alice@example.test/r1", root, keys, 1,
+        &ctx, test_free_op_ctx);
+    CHECK(token != 0);
+    CHECK(mdg_async_defer_stanza(f.async, (mdg_conn_id)0x61, d1) == 0);
+    make_key(&probe, MDG_ASYNC_KEY_ACCOUNT, "alice@example.test");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 1);
+    CHECK(mdg_async_next_timeout_ms(f.async) > 0);
+
+    mdg_async_test_expire_pending(f.async);
+    mdg_async_poll(f.async);
+    CHECK(ctx.timeout_calls == 1);
+    CHECK(ctx.last_expired == 1 && ctx.last_detached == 0);
+    CHECK(ctx.cont_calls == 0);
+    CHECK(ctx.free_calls == 0);
+    CHECK(mdg_async_pending_count(f.async) == 1);
+    CHECK(mdg_async_writes_pending(f.async) == 1);
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 1);
+    CHECK(mdg_async_deferred_count(f.async, (mdg_conn_id)0x61) == 1);
+    CHECK(mdg_async_next_timeout_ms(f.async) == 0);
+    CHECK(f.replay_count == 0);
+    /* A second poll must not fire on_timeout again. */
+    mdg_async_poll(f.async);
+    CHECK(ctx.timeout_calls == 1);
+
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, payload,
+                            sizeof payload);
+    CHECK(ctx.cont_calls == 1);
+    CHECK(ctx.last_reply_allowed == 0);
+    CHECK(ctx.last_expired == 1 && ctx.last_detached == 0);
+    CHECK(ctx.free_calls == 1);
+    CHECK(mdg_async_pending_count(f.async) == 0);
+    CHECK(mdg_async_writes_pending(f.async) == 0);
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 0);
+    CHECK(mdg_async_deferred_count(f.async, (mdg_conn_id)0x61) == 0);
+    CHECK(f.replay_count == 1);
+    CHECK_STR(f.replay_ids[0], "w1");
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, payload,
+                            sizeof payload);
+    CHECK(ctx.cont_calls == 1 && ctx.free_calls == 1);
+    mdg_sp_free(root);
+    mdg_sp_free(d1);
+    fixture_destroy(&f);
+
+    /* timeout_enabled == 0 keeps the entry without on_timeout until late
+     * completion, which still gets reply_allowed == 1. */
+    fixture_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    memset(&ctx, 0, sizeof ctx);
+    root = parse_xml(ROSTER_GET_XML);
+    CHECK(root != NULL);
+    token = mdg_async_test_add_pending(
+        f.async, &g_test_write_notimeout_desc, (mdg_conn_id)0x62, 18,
+        "alice@example.test", "alice@example.test/r1", root, keys, 1,
+        &ctx, test_free_op_ctx);
+    CHECK(token != 0);
+    mdg_async_test_expire_pending(f.async);
+    mdg_async_poll(f.async);
+    CHECK(ctx.timeout_calls == 0);
+    CHECK(mdg_async_pending_count(f.async) == 1);
+    CHECK(mdg_async_next_timeout_ms(f.async) == 0);
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, payload,
+                            sizeof payload);
+    CHECK(ctx.cont_calls == 1);
+    CHECK(ctx.last_reply_allowed == 1);
+    CHECK(ctx.free_calls == 1);
+    CHECK(mdg_async_pending_count(f.async) == 0);
+    mdg_sp_free(root);
+    fixture_destroy(&f);
+}
+
+static void test_write_detach_and_duplicate(void)
+{
+    fixture f;
+    test_op_ctx ctx;
+    sp_node *root;
+    sp_node *d1;
+    mdg_async_key keys[2];
+    unsigned char payload[4] = { 9, 8, 7, 6 };
+    uint64_t token;
+    mdg_async_key probe;
+
+    fixture_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    memset(&ctx, 0, sizeof ctx);
+    root = parse_xml(ROSTER_GET_XML);
+    d1 = parse_xml("<iq type='set' id='drop1'><query xmlns='x'/></iq>");
+    CHECK(root && d1);
+    make_key(&keys[0], MDG_ASYNC_KEY_ACCOUNT, "alice@example.test");
+    make_key(&keys[1], MDG_ASYNC_KEY_ROOM, "room@conference.test");
+    token = mdg_async_test_add_pending(
+        f.async, &g_test_write_desc, (mdg_conn_id)0x71, 23,
+        "alice@example.test", "alice@example.test/r1", root, keys, 2,
+        &ctx, test_free_op_ctx);
+    CHECK(token != 0);
+    CHECK(mdg_async_defer_stanza(f.async, (mdg_conn_id)0x71, d1) == 0);
+    CHECK(mdg_async_deferred_count(f.async, (mdg_conn_id)0x71) == 1);
+
+    mdg_async_conn_dropped(f.async, (mdg_conn_id)0x71);
+    CHECK(mdg_async_pending_count(f.async) == 1);
+    CHECK(mdg_async_writes_pending(f.async) == 1);
+    CHECK(mdg_async_deferred_count(f.async, (mdg_conn_id)0x71) == 0);
+    CHECK(mdg_async_conn_busy(f.async, (mdg_conn_id)0x71) == 1);
+    CHECK(ctx.free_calls == 0);
+    make_key(&probe, MDG_ASYNC_KEY_ROOM, "room@conference.test");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 1);
+
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, payload,
+                            sizeof payload);
+    CHECK(ctx.cont_calls == 1);
+    CHECK(ctx.last_reply_allowed == 0);
+    CHECK(ctx.last_detached == 1 && ctx.last_expired == 0);
+    CHECK(ctx.free_calls == 1);
+    CHECK(mdg_async_pending_count(f.async) == 0);
+    CHECK(mdg_async_writes_pending(f.async) == 0);
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 0);
+    CHECK(f.replay_count == 0);
+
+    /* Duplicate and unknown tokens do nothing. */
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, payload,
+                            sizeof payload);
+    mdg_async_test_complete(f.async, (uint64_t)0x9999u, XMP_OK, NULL, NULL,
+                            0);
+    CHECK(ctx.cont_calls == 1);
+    CHECK(ctx.free_calls == 1);
+    CHECK(f.replay_count == 0);
+    mdg_sp_free(root);
+    mdg_sp_free(d1);
+    fixture_destroy(&f);
+
+    /* Destroy frees pending write op_ctx exactly once. */
+    fixture_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    memset(&ctx, 0, sizeof ctx);
+    root = parse_xml(ROSTER_GET_XML);
+    CHECK(root != NULL);
+    token = mdg_async_test_add_pending(
+        f.async, &g_test_write_desc, (mdg_conn_id)0x72, 24,
+        "alice@example.test", "alice@example.test/r1", root, keys, 2,
+        &ctx, test_free_op_ctx);
+    CHECK(token != 0);
+    mdg_sp_free(root);
+    fixture_destroy(&f);
+    CHECK(ctx.free_calls == 1);
+    CHECK(ctx.cont_calls == 0 && ctx.timeout_calls == 0);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -797,6 +1331,10 @@ int main(void)
     test_pending_completion_mapping();
     test_deferred_replay_and_drop();
     test_timeout_and_destroy_cleanup();
+    test_wire_bounds();
+    test_generic_pending_roundtrip();
+    test_write_timeout_keeps_entry();
+    test_write_detach_and_duplicate();
     xp_io_global_cleanup();
     if (g_failures) {
         fprintf(stderr, "mdg_unit_async: %d failure(s)\n", g_failures);

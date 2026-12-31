@@ -92,6 +92,8 @@ add_library(madrigal_core STATIC
     src/mdg_worker.c
     src/mdg_state_owner.c
     src/mdg_async.c
+    src/mdg_async_wire.c
+    src/mdg_roster_async.c
     src/mdg_acceptor.c
     src/mdg_server.c)
 target_include_directories(madrigal_core PUBLIC src)

@@ -1,8 +1,10 @@
 #ifndef MDG_ASYNC_H
 #define MDG_ASYNC_H
 
+#include "mdg_async_ops.h"
 #include "mdg_conn.h"
 #include "mdg_out.h"
+#include "mdg_roster_async.h"
 #include "mdg_worker_msg.h"
 #include "xmpp_persistence.h"
 
@@ -13,44 +15,46 @@ struct xp_io;
 typedef struct xp_io xp_io;
 
 /*
- * Internal async DB service glue for madrigal's state-owner mode (Phase 4.2).
+ * Internal async DB service glue for madrigal's state-owner mode.
  *
  * Owned and used only by the state-owner thread except for the persistence
- * service's own reader thread, which runs mdg_async_exec() and calls the
- * completion wake callback (xp_io_wake on the state-owner loop). One service
- * consumer is registered per server; all submissions are XMP_ASYNC_OP_READ.
+ * service executor thread(s), which run the descriptor exec callback and call
+ * the completion wake callback (xp_io_wake on the state-owner loop). One
+ * service consumer is registered per server in worker/mailbox mode.
  *
- * Transitional invariant (until Phase 4.3 migrates writes): the async service
- * writer thread is idle and never receives a write request, so it never calls
- * xmp_write_begin/commit/rollback or touches the writer connection. Existing
- * synchronous writes still run on the state-owner thread through the
- * persistence handle (serialized by the persistence impl mutex). Never submit
- * an async WRITE while synchronous writes may use the same handle; with the
- * service writer thread idle there is no concurrent writer-connection access.
+ * Task 4.3 Task 1: generic op-descriptor/pending framework. Requests carry a
+ * generic envelope followed by a handler payload bounded by the descriptor's
+ * request_cap; responses are bounded by response_cap. Pending entries store the
+ * descriptor, opaque conn id + session serial + bare/full snapshot, cloned root
+ * stanza, optional ordering keys, op_ctx/free callback, lifecycle flags
+ * (expired/detached) and deadline. No mdg_session/state pointer crosses the
+ * async gap.
  *
- * Pending-operation table: keyed by unique monotonic completion token on the
- * state-owner side; entries snapshot opaque conn id, session serial, bare/full
- * JIDs and a heap deep copy of the original inbound root (for error payload
- * echo). No mdg_session pointer is retained across the async gap; completion
- * validation resolves the opaque conn id and compares the live session serial
- * and full JID before touching any state.
+ * Lifecycle: read ops (e.g. roster get) drop on timeout/close as in Phase 4.2.
+ * Write ops keep their pending entry, keys and op_ctx from submission through
+ * completion-continuation: timeout marks expired and calls on_timeout once
+ * (unless timeout_enabled == 0), close/supersede marks detached and drops
+ * deferred stanzas, and the later completion still runs continue_completion
+ * with reply_allowed == 0 before removing the entry/freeing op_ctx/releasing
+ * keys. Unknown/duplicate/late completion tokens are ignored.
  *
- * Per-connection ordering rule: while a connection has a pending async read
- * or deferred stanzas, later inbound stanzas for that connection are deep
- * copied into a bounded per-connection FIFO and not dispatched until the
- * pending operation completes (or times out). Completion output is queued
- * before the deferred stanzas replay, so responses on one connection are
- * emitted in exact request arrival order; other connections are never
- * blocked.
+ * Transitional invariant: production worker mode still submits only roster
+ * get reads (the service writer thread is idle and never receives a write
+ * request). Synchronous writes remain on the state-owner thread under the
+ * persistence impl mutex. Never submit an async WRITE concurrently with
+ * synchronous writes on the same handle; Phase 4.3 handler tasks migrate writes
+ * under the write-ordering gate.
+ *
+ * Per-connection ordering rule: while a connection has a pending async op or
+ * deferred stanzas, later inbound stanzas for that connection are deep copied
+ * into a bounded per-connection FIFO and not dispatched until the pending
+ * operation completes (or a read times out). Completion output is queued
+ * before deferred replay; other connections are never blocked.
  */
 
 #define MDG_ASYNC_PENDING_TIMEOUT_MS 10000u
-#define MDG_ASYNC_ROSTER_RESPONSE_CAP (128u * 1024u)
-#define MDG_ASYNC_ROSTER_FLAG_OVER_BUDGET 0x1u
 #define MDG_ASYNC_DEFER_MAX_STANZAS 64u
 #define MDG_ASYNC_DEFER_MAX_BYTES (512u * 1024u)
-
-typedef struct mdg_async mdg_async;
 
 typedef struct mdg_async_callbacks {
     void *ctx;
@@ -67,33 +71,22 @@ typedef struct mdg_async_callbacks {
     void (*deliver_out)(void *ctx, const mdg_out *out);
 } mdg_async_callbacks;
 
-typedef struct {
-    uint32_t kind;
-    uint32_t item_count;
-    uint32_t flags;
-    uint32_t reserved;
-} mdg_async_roster_resp_hdr;
-
-typedef struct {
-    xmp_roster_items items;
-    char **group_pool;
-    int over_budget;
-} mdg_async_roster_decoded;
-
 /* Creates the async service + consumer and the state-owner pending/deferred
  * tables. state_loop must stay alive until after mdg_async_destroy(). */
 mdg_async *mdg_async_create(xp_io *state_loop, xmp_persistence *store,
                             const mdg_async_callbacks *callbacks);
 
-/* Shuts down/destroys the service (joins reader threads, releases completion
- * arenas and pending/deferred clones). Never emits cancellation responses. */
+/* Shuts down/destroys the service (joins executor threads, releases completion
+ * arenas), frees all pending entries/op contexts and deferred clones without
+ * emitting replies. */
 void mdg_async_destroy(mdg_async *a);
 
 /* State-owner loop: drains completions, runs continuations/replay and expires
  * timed-out pending operations. */
 void mdg_async_poll(mdg_async *a);
 
-/* Milliseconds until the next pending deadline (0 when none). */
+/* Milliseconds until the next pending deadline (0 when none; expired write
+ * entries and timeout_enabled == 0 entries are ignored). */
 unsigned mdg_async_next_timeout_ms(const mdg_async *a);
 
 /* Nonzero when conn has a pending async op or deferred stanzas. */
@@ -113,38 +106,36 @@ int mdg_async_submit_roster_get(mdg_async *a, mdg_conn_id conn,
 int mdg_async_defer_stanza(mdg_async *a, mdg_conn_id conn,
                            const struct sp_node *root);
 
-/* Drops pending entries and deferred stanzas for conn (session close,
- * supersede/rebind). A late completion for a dropped token is ignored. */
+/* Session close/supersede/rebind: reads are dropped; writes are marked
+ * detached and kept until completion; deferred stanzas for conn are dropped.
+ * Late completions for dropped read tokens are ignored. */
 void mdg_async_conn_dropped(mdg_async *a, mdg_conn_id conn);
+
+/* Completion-continuation delivery hook (state-owner thread). */
+void mdg_async_deliver_out(mdg_async *a, const mdg_out *out);
 
 size_t mdg_async_pending_count(const mdg_async *a);
 size_t mdg_async_deferred_count(const mdg_async *a, mdg_conn_id conn);
 
-/* Roster-get response codec (internal, also unit-tested). Payload carries
- * length-prefixed NUL-terminated item/group strings bounded by the caller's
- * response capacity; over-budget rosters encode as a header-only marker
- * (flag MDG_ASYNC_ROSTER_FLAG_OVER_BUDGET). */
-size_t mdg_async_roster_payload_size(const xmp_roster_items *items,
-                                     int *over_budget);
-int mdg_async_roster_pack(void *buf, size_t cap, const xmp_roster_items *items,
-                          size_t *out_len);
-int mdg_async_roster_unpack(const void *payload, size_t len,
-                            mdg_async_roster_decoded *out);
-void mdg_async_roster_decoded_free(mdg_async_roster_decoded *dec);
-
 /* Test-only hooks (defined only when madrigal_core is built with
- * MDG_TEST_HOOKS). Add a pending roster get without submitting to the
- * service, feed a synthetic completion, expire pending deadlines, override
- * timeout. */
+ * MDG_TEST_HOOKS). Add a pending roster get/generic op without submitting to
+ * the service, feed a synthetic completion, expire pending deadlines, override
+ * timeout, or use the file gate hook. */
 uint64_t mdg_async_test_add_roster_pending(mdg_async *a, mdg_conn_id conn,
                                            uint64_t session_serial,
                                            const char *sender_bare,
                                            const char *sender_full,
                                            const struct sp_node *root);
+uint64_t mdg_async_test_add_pending(
+    mdg_async *a, const mdg_async_op_desc *desc, mdg_conn_id conn,
+    uint64_t session_serial, const char *sender_bare, const char *sender_full,
+    const struct sp_node *root, const mdg_async_key *keys, size_t key_count,
+    void *op_ctx, void (*free_op_ctx)(void *));
 void mdg_async_test_complete(mdg_async *a, uint64_t token, xmp_status status,
                              const xmp_error *err, const void *payload,
                              size_t len);
 void mdg_async_test_expire_pending(mdg_async *a);
 void mdg_async_test_set_timeout_ms(mdg_async *a, unsigned timeout_ms);
+int mdg_async_test_gate(void);
 
 #endif

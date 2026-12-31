@@ -74,19 +74,38 @@ and `regionq` are linked PRIVATE.
   worker ring, connection-ownership table routing opaque conn-id tokens to
   workers/users; MUC locked-room sweep runs on the state-owner tick with
   outputs through frozen delivery batches and worker-local socket timers stay
-  on workers), `mdg_async.[ch]` (Phase 4.2 state-owner async DB service glue:
-  borrowed persistence handle + one xmp_async service/consumer in worker/mailbox
-  mode only, reader_threads=1, completion wake = xp_io_wake on the state-owner
-  loop; pending-operation table keyed by unique completion token holding opaque
-  conn id + session serial + bare/full snapshot + cloned root for error echo
-  (never a raw mdg_session pointer); validation resolves conn id and compares
-  live session serial/full JID, dropping stale/closed/superseded completions;
-  bounded per-connection deferred-stanza FIFO (64 stanzas / 512 KiB) preserves
-  exact per-connection response order while other connections stay responsive;
-  roster-get request/response arena codec with 128 KiB response cap and
-  over-budget marker; pending timeout 10 s produces wait/internal-server-error
-  and late completions are dropped cleanly; shutdown/destroy drops pending and
-  deferred state without emitting responses), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
+  on workers), `mdg_async.[ch]`, `mdg_async_ops.h`, `mdg_async_wire.[ch]`,
+  `mdg_roster_async.[ch]` (Phase 4.2/4.3 Task 1 state-owner async DB service
+  glue: borrowed persistence handle + one xmp_async service/consumer in
+  worker/mailbox mode only, reader_threads=1, completion wake = xp_io_wake on
+  the state-owner loop; generic op-descriptor framework `mdg_async_ops.h`
+  defines `mdg_async_kind`, ordering keys `mdg_async_key` (`GLOBAL`/`ACCOUNT`/
+  `ROOM`, max 4; account/room key exact match, global or zero-key write blocks
+  all), `mdg_async_pending_view` (token, kind, conn, session serial, bare/full,
+  op_ctx, expired/detached flags, cloned root) and `mdg_async_op_desc` (service
+  op, request/response caps, timeout_enabled, exec, continue_completion with
+  `reply_allowed`, on_timeout); requests carry a validated generic envelope
+  (kind/reserved/payload_len) + bounded payload; `mdg_async_submit_write`
+  returns OK/BUSY/ERROR and takes op_ctx/free_op_ctx ownership only on OK;
+  pending table keyed by unique completion token holds opaque conn id +
+  session serial + bare/full snapshot + cloned root + keys/flags/deadline
+  (never a raw mdg_session pointer); completion validates live session
+  serial/full JID; reads drop on timeout/close as in 4.2; writes keep the
+  pending entry/keys/op_ctx through completion (timeout marks expired and
+  calls on_timeout once, `timeout_enabled == 0` skips timeout entirely,
+  conn_dropped marks detached and drops deferred stanzas; late completion runs
+  continue_completion with reply_allowed=0 then frees op_ctx and releases
+  keys); `mdg_async_writes_pending` and `mdg_async_keys_blocked` feed the Task
+  2 write gate; unknown/duplicate completion tokens are ignored;
+  `mdg_async_wire.[ch]` provides bounded little-endian u32/u64 and
+  length-prefixed string/bytes pack/unpack with overflow/truncation rejection
+  and no partial put; `mdg_roster_async.[ch]` owns the roster-get descriptor
+  and moved bounded response codec (same exported `mdg_async_roster_*`
+  wrappers, 128 KiB cap, over-budget marker); bounded per-connection
+  deferred-stanza FIFO (64 stanzas / 512 KiB) preserves exact per-connection
+  response order; shutdown/destroy drops pending/deferred state and frees
+  op_ctx without emitting replies. Production worker mode still submits only
+  roster get reads; writer thread remains idle until handler tasks), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
   `mdg_wm` envelopes for `CONN_OPEN`/`CONN_READY`/`STANZA`/`CONN_CLOSE`/`BIND_REQ`/
   `BIND_RESP`/`DELIVERY`/`DRAIN_START`/`STOP` with opaque `uint64_t` connection
   ids, worker index, strict size/offset/count validation, socket-take and
@@ -184,8 +203,10 @@ and `regionq` are linked PRIVATE.
   with test-only `MDG_TEST_MUC_SWEEP_MS`/`MDG_TEST_MUC_LOCK_MS` overrides),
   `mdg_workers_stress_it` (workers=3 multi-client concurrent login/presence/
   routed messages/MUC stress with log/no-error and delivery checks), and
-  `mdg_async` / `mdg_async_it` (Phase 4.2 async DB service: codec round-trip/
-  corrupt payload bounds, pending/duplicate/unknown completion tokens, error/
+  `mdg_async` / `mdg_async_it` (Phase 4.2/4.3 Task 1 async DB service: wire
+  primitive bounds, codec round-trip/corrupt payload bounds, generic pending
+  roundtrip with keys/op_ctx/root, write timeout keeps entry/keys until late
+  completion with reply suppression, detach/duplicate/unknown tokens, error/
   cancellation/over-budget/decode error mapping, stale-session drop, deferred
   replay order, timeout and destroy cleanup; mailbox integration with
   `MDG_TEST_HOOKS`-only gate/timeout env hooks `MDG_TEST_ASYNC_GATE` file

@@ -1,7 +1,6 @@
 #include "mdg_async.h"
 
 #include "mdg_log.h"
-#include "mdg_roster.h"
 #include "mdg_settings.h"
 #include "mdg_stanza.h"
 #include "mdg_thread.h"
@@ -16,33 +15,28 @@
 #include <string.h>
 
 #define MDG_ASYNC_COMPONENT "mdg_async"
-#define MDG_ASYNC_ROSTER_COMPONENT "mdg_roster"
 
-#define MDG_ASYNC_REQ_ROSTER_GET 1u
-#define MDG_ASYNC_RESP_ROSTER_GET 1u
-
-typedef struct {
-    uint32_t kind;
-    uint32_t reserved;
-    char owner[MDG_JID_MAX];
-} mdg_async_roster_req;
-
-typedef struct {
-    uint32_t jid_len;
-    uint32_t name_len;
-    uint32_t group_count;
-    uint32_t subscription;
-    uint32_t ask;
-    uint32_t reserved;
-} mdg_async_roster_rec;
+typedef struct mdg_async_req_hdr {
+    uint32_t kind;        /* mdg_async_kind */
+    uint32_t reserved;    /* must be 0 */
+    uint32_t payload_len; /* op payload bytes following this header */
+    uint32_t reserved2;   /* must be 0 */
+} mdg_async_req_hdr;
 
 typedef struct mdg_async_pending {
     uint64_t token;
+    const mdg_async_op_desc *desc;
     mdg_conn_id conn;
     uint64_t session_serial;
     char bare[MDG_JID_MAX];
     char full[MDG_JID_MAX];
     sp_node *root;
+    void *op_ctx;
+    void (*free_op_ctx)(void *);
+    mdg_async_key keys[MDG_ASYNC_MAX_KEYS];
+    size_t key_count;
+    int expired;
+    int detached;
     uint64_t deadline_ms;
     struct mdg_async_pending *next;
 } mdg_async_pending;
@@ -83,468 +77,186 @@ static void set_err(xmp_error *err, xmp_status code)
     }
 }
 
-static size_t round_up8(size_t n, int *ok)
+static unsigned pending_timeout_clamp(unsigned timeout_ms)
 {
-    if (n > SIZE_MAX - 7u) {
-        *ok = 0;
-        return 0;
-    }
-    return (n + 7u) & ~(size_t)7u;
-}
-
-static int add_size(size_t *total, size_t add)
-{
-    if (*total > SIZE_MAX - add)
-        return -1;
-    *total += add;
-    return 0;
-}
-
-static const char *error_id_of(const sp_node *root)
-{
-    const char *id = mdg_sp_attr(root, "id");
-
-    return (id && id[0] != '\0') ? id : NULL;
-}
-
-/* ---- roster-get payload codec ----------------------------------------- */
-
-size_t mdg_async_roster_payload_size(const xmp_roster_items *items,
-                                     int *over_budget)
-{
-    size_t total = sizeof(mdg_async_roster_resp_hdr);
-    size_t i;
-    size_t j;
-    int ok = 1;
-
-    if (over_budget)
-        *over_budget = 0;
-    if (!items)
-        return 0;
-    if (items->count > (size_t)UINT32_MAX)
-        return 0;
-    if (items->count > 0 && !items->items)
-        return 0;
-    for (i = 0; i < items->count; i++) {
-        const xmp_roster_item *item = &items->items[i];
-        size_t len;
-        size_t padded;
-        int has_name;
-
-        if (!item->jid)
-            return 0;
-        len = strlen(item->jid);
-        if (len > (size_t)UINT32_MAX)
-            return 0;
-        if (add_size(&total, sizeof(mdg_async_roster_rec)) != 0)
-            return 0;
-        padded = round_up8(len + 1u, &ok);
-        if (!ok || add_size(&total, padded) != 0)
-            return 0;
-        has_name = item->name && item->name[0] != '\0';
-        if (has_name) {
-            len = strlen(item->name);
-            if (len > (size_t)UINT32_MAX)
-                return 0;
-            padded = round_up8(len + 1u, &ok);
-            if (!ok || add_size(&total, padded) != 0)
-                return 0;
-        }
-        if (item->group_count > (size_t)UINT32_MAX)
-            return 0;
-        if (item->group_count > 0 && !item->groups)
-            return 0;
-        for (j = 0; j < item->group_count; j++) {
-            if (!item->groups[j])
-                return 0;
-            len = strlen(item->groups[j]);
-            if (len > (size_t)UINT32_MAX)
-                return 0;
-            padded = round_up8(len + 1u, &ok);
-            if (!ok || add_size(&total, padded) != 0)
-                return 0;
-        }
-    }
-    return total;
-}
-
-static size_t pack_string(unsigned char *buf, size_t off, const char *s,
-                          size_t len)
-{
-    size_t bytes = len + 1u;
-    size_t padded = (bytes + 7u) & ~(size_t)7u;
-
-    memcpy(buf + off, s, bytes);
-    if (padded > bytes)
-        memset(buf + off + bytes, 0, padded - bytes);
-    return off + padded;
-}
-
-int mdg_async_roster_pack(void *buf, size_t cap, const xmp_roster_items *items,
-                          size_t *out_len)
-{
-    size_t need;
-    size_t off;
-    size_t i;
-    size_t j;
-    unsigned char *p = (unsigned char *)buf;
-    mdg_async_roster_resp_hdr hdr;
-    int over = 0;
-
-    if (out_len)
-        *out_len = 0;
-    if (!buf || !out_len)
-        return -1;
-    need = mdg_async_roster_payload_size(items, &over);
-    if (need == 0 || over || cap < need)
-        return -1;
-    memset(&hdr, 0, sizeof hdr);
-    hdr.kind = MDG_ASYNC_RESP_ROSTER_GET;
-    hdr.item_count = (uint32_t)items->count;
-    hdr.flags = 0;
-    memcpy(p, &hdr, sizeof hdr);
-    off = sizeof hdr;
-    for (i = 0; i < items->count; i++) {
-        const xmp_roster_item *item = &items->items[i];
-        mdg_async_roster_rec rec;
-        size_t len;
-
-        memset(&rec, 0, sizeof rec);
-        len = strlen(item->jid);
-        rec.jid_len = (uint32_t)len;
-        rec.name_len = (item->name && item->name[0] != '\0')
-                           ? (uint32_t)strlen(item->name)
-                           : 0u;
-        rec.group_count = (uint32_t)item->group_count;
-        rec.subscription = (uint32_t)item->subscription;
-        rec.ask = item->ask_subscribe ? 1u : 0u;
-        rec.reserved = 0;
-        memcpy(p + off, &rec, sizeof rec);
-        off += sizeof rec;
-        off = pack_string(p, off, item->jid, len);
-        if (rec.name_len > 0)
-            off = pack_string(p, off, item->name, rec.name_len);
-        for (j = 0; j < item->group_count; j++) {
-            len = strlen(item->groups[j]);
-            off = pack_string(p, off, item->groups[j], len);
-        }
-    }
-    *out_len = off;
-    return 0;
-}
-
-static int unpack_string(const unsigned char *p, size_t len, size_t *off,
-                         uint32_t slen, const char **out)
-{
-    size_t remaining;
-    size_t bytes = (size_t)slen + 1u;
-    size_t padded;
-    int ok = 1;
-
-    if (*off > len)
-        return -1;
-    remaining = len - *off;
-    if ((size_t)slen >= remaining)
-        return -1;
-    padded = round_up8(bytes, &ok);
-    if (!ok || padded > remaining)
-        return -1;
-    if (p[*off + slen] != '\0')
-        return -1;
-    if (out)
-        *out = (const char *)(p + *off);
-    *off += padded;
-    return 0;
-}
-
-static int unpack_cstr(const unsigned char *p, size_t len, size_t *off,
-                       const char **out)
-{
-    size_t remaining;
-    size_t slen;
-    size_t padded;
-    int ok = 1;
-
-    if (*off > len)
-        return -1;
-    remaining = len - *off;
-    const unsigned char *nul = memchr(p + *off, '\0', remaining);
-
-    if (!nul)
-        return -1;
-    slen = (size_t)(nul - (p + *off));
-    padded = round_up8(slen + 1u, &ok);
-    if (!ok || padded > remaining)
-        return -1;
-    if (out)
-        *out = (const char *)(p + *off);
-    *off += padded;
-    return 0;
-}
-
-static int unpack_record(const unsigned char *p, size_t len, size_t *off,
-                         mdg_async_roster_rec *rec)
-{
-    if (*off > len || len - *off < sizeof(*rec))
-        return -1;
-    memcpy(rec, p + *off, sizeof(*rec));
-    *off += sizeof(*rec);
-    return 0;
-}
-
-int mdg_async_roster_unpack(const void *payload, size_t len,
-                            mdg_async_roster_decoded *out)
-{
-    const unsigned char *p = (const unsigned char *)payload;
-    mdg_async_roster_resp_hdr hdr;
-    size_t off;
-    size_t i;
-    size_t j;
-    size_t total_groups = 0;
-    xmp_roster_item *items_arr = NULL;
-    char **group_pool = NULL;
-    size_t pool_idx = 0;
-
-    if (!out)
-        return -1;
-    memset(out, 0, sizeof *out);
-    if (!payload || len < sizeof hdr)
-        return -1;
-    memcpy(&hdr, p, sizeof hdr);
-    if (hdr.kind != MDG_ASYNC_RESP_ROSTER_GET || hdr.reserved != 0 ||
-        (hdr.flags & ~MDG_ASYNC_ROSTER_FLAG_OVER_BUDGET) != 0)
-        return -1;
-    if ((hdr.flags & MDG_ASYNC_ROSTER_FLAG_OVER_BUDGET) != 0) {
-        if (hdr.item_count != 0)
-            return -1;
-        out->over_budget = 1;
-        return 0;
-    }
-    if (hdr.item_count > (len - sizeof hdr) / sizeof(mdg_async_roster_rec))
-        return -1;
-
-    /* Pass 1: validate structure, lengths and total group count. */
-    off = sizeof hdr;
-    for (i = 0; i < hdr.item_count; i++) {
-        mdg_async_roster_rec rec;
-        const char *s = NULL;
-
-        if (unpack_record(p, len, &off, &rec) != 0)
-            return -1;
-        if (rec.reserved != 0 ||
-            rec.subscription > (uint32_t)XMP_ROSTER_BOTH || rec.ask > 1u)
-            return -1;
-        if (unpack_string(p, len, &off, rec.jid_len, &s) != 0)
-            return -1;
-        if (rec.name_len > 0 &&
-            unpack_string(p, len, &off, rec.name_len, &s) != 0)
-            return -1;
-        for (j = 0; j < (size_t)rec.group_count; j++) {
-            if (unpack_cstr(p, len, &off, &s) != 0)
-                return -1;
-            if (total_groups == SIZE_MAX)
-                return -1;
-            total_groups++;
-        }
-    }
-
-    /* Pass 2: decode into caller-view arrays pointing into the payload. */
-    if (hdr.item_count > 0) {
-        items_arr = (xmp_roster_item *)calloc(hdr.item_count,
-                                              sizeof *items_arr);
-        if (!items_arr)
-            return -1;
-    }
-    if (total_groups > 0) {
-        group_pool = (char **)calloc(total_groups, sizeof *group_pool);
-        if (!group_pool) {
-            free(items_arr);
-            return -1;
-        }
-    }
-    off = sizeof hdr;
-    for (i = 0; i < hdr.item_count; i++) {
-        mdg_async_roster_rec rec;
-        const char *s = NULL;
-        size_t g;
-
-        /* Already validated in pass 1; still bounds-checked by helpers. */
-        if (unpack_record(p, len, &off, &rec) != 0 ||
-            unpack_string(p, len, &off, rec.jid_len, &s) != 0) {
-            goto fail;
-        }
-        items_arr[i].jid = (char *)s;
-        items_arr[i].name = NULL;
-        if (rec.name_len > 0) {
-            if (unpack_string(p, len, &off, rec.name_len, &s) != 0)
-                goto fail;
-            items_arr[i].name = (char *)s;
-        }
-        items_arr[i].group_count = (size_t)rec.group_count;
-        items_arr[i].groups =
-            rec.group_count > 0 ? &group_pool[pool_idx] : NULL;
-        for (g = 0; g < (size_t)rec.group_count; g++) {
-            if (unpack_cstr(p, len, &off, &s) != 0)
-                goto fail;
-            group_pool[pool_idx++] = (char *)s;
-        }
-        items_arr[i].subscription = (xmp_roster_subscription)rec.subscription;
-        items_arr[i].ask_subscribe = rec.ask != 0;
-    }
-    out->items.items = items_arr;
-    out->items.count = (size_t)hdr.item_count;
-    out->group_pool = group_pool;
-    out->over_budget = 0;
-    return 0;
-
-fail:
-    free(items_arr);
-    free(group_pool);
-    return -1;
-}
-
-void mdg_async_roster_decoded_free(mdg_async_roster_decoded *dec)
-{
-    if (!dec)
-        return;
-    free(dec->items.items);
-    free(dec->group_pool);
-    memset(dec, 0, sizeof *dec);
-}
-
-/* ---- test-only gate hook (MDG_TEST_HOOKS) ------------------------------ */
-
-#ifdef MDG_TEST_HOOKS
-static int mdg_async_test_gate(void)
-{
-    const char *gate = getenv("MDG_TEST_ASYNC_GATE");
-    char path[1024];
-    FILE *f;
-    uint64_t start;
-
-    if (!gate || !gate[0])
-        return 0;
-    if (snprintf(path, sizeof path, "%s.reached", gate) >=
-        (int)sizeof path)
-        return 0;
-    f = fopen(path, "wb");
-    if (f)
-        (void)fclose(f);
-    start = xp_wall_ms();
-    for (;;) {
-        if (snprintf(path, sizeof path, "%s.release", gate) >=
-            (int)sizeof path)
-            break;
-        f = fopen(path, "rb");
-        if (f) {
-            (void)fclose(f);
-            break;
-        }
-        if (xp_wall_ms() - start > 5000u)
-            break;
-        mdg_thread_sleep_ms(1);
-    }
-    if (snprintf(path, sizeof path, "%s.fail", gate) >= (int)sizeof path)
-        return 0;
-    f = fopen(path, "rb");
-    if (f) {
-        (void)fclose(f);
+    if (timeout_ms == 0)
         return 1;
+    return timeout_ms;
+}
+
+static int pending_is_write(const mdg_async_pending *p)
+{
+    return p && p->desc && p->desc->service_op == XMP_ASYNC_OP_WRITE;
+}
+
+static int desc_valid_basic(const mdg_async_op_desc *desc)
+{
+    if (!desc)
+        return 0;
+    if (desc->service_op != XMP_ASYNC_OP_READ &&
+        desc->service_op != XMP_ASYNC_OP_WRITE)
+        return 0;
+    if (desc->response_cap == 0 ||
+        desc->response_cap > XMP_ASYNC_MAX_RESPONSE_CAP)
+        return 0;
+    if (desc->request_cap >
+        XMP_ASYNC_MAX_REQUEST_PAYLOAD - sizeof(mdg_async_req_hdr))
+        return 0;
+    return 1;
+}
+
+const mdg_async_op_desc *mdg_async_op_desc_for(mdg_async_kind kind)
+{
+    switch ((int)kind) {
+    case MDG_ASYNC_KIND_ROSTER_GET:
+        return &mdg_async_desc_roster_get;
+    default:
+        return NULL;
+    }
+}
+
+static int key_valid(const mdg_async_key *k)
+{
+    if (!k)
+        return 0;
+    if (k->kind != MDG_ASYNC_KEY_GLOBAL &&
+        k->kind != MDG_ASYNC_KEY_ACCOUNT && k->kind != MDG_ASYNC_KEY_ROOM)
+        return 0;
+    if (k->kind == MDG_ASYNC_KEY_GLOBAL)
+        return k->len == 0;
+    if (k->len == 0 || (size_t)k->len >= sizeof(k->value))
+        return 0;
+    if (memchr(k->value, '\0', sizeof k->value) == NULL)
+        return 0;
+    return strlen(k->value) == (size_t)k->len;
+}
+
+static int copy_keys(mdg_async_pending *p, const mdg_async_key *keys,
+                     size_t key_count)
+{
+    size_t i;
+
+    if (key_count > MDG_ASYNC_MAX_KEYS)
+        return 0;
+    if (key_count > 0 && !keys)
+        return 0;
+    for (i = 0; i < key_count; i++) {
+        if (!key_valid(&keys[i]))
+            return 0;
+        memset(&p->keys[i], 0, sizeof p->keys[i]);
+        p->keys[i].kind = keys[i].kind;
+        p->keys[i].len = keys[i].len;
+        if (keys[i].kind != MDG_ASYNC_KEY_GLOBAL) {
+            memcpy(p->keys[i].value, keys[i].value,
+                   (size_t)keys[i].len + 1u);
+        }
+    }
+    p->key_count = key_count;
+    return 1;
+}
+
+static int keys_intersect(const mdg_async_pending *p,
+                          const mdg_async_key *keys, size_t key_count)
+{
+    size_t i;
+    size_t j;
+
+    if (p->key_count == 0)
+        return 1;
+    for (i = 0; i < p->key_count; i++) {
+        if (p->keys[i].kind == MDG_ASYNC_KEY_GLOBAL)
+            return 1;
+    }
+    for (i = 0; i < key_count; i++) {
+        if (keys[i].kind == MDG_ASYNC_KEY_GLOBAL)
+            return 1;
+    }
+    for (i = 0; i < p->key_count; i++) {
+        for (j = 0; j < key_count; j++) {
+            if (p->keys[i].kind != keys[j].kind ||
+                p->keys[i].len != keys[j].len)
+                continue;
+            if (p->keys[i].len == 0 ||
+                memcmp(p->keys[i].value, keys[j].value,
+                       (size_t)p->keys[i].len) == 0)
+                return 1;
+        }
     }
     return 0;
 }
-#else
-#define mdg_async_test_gate() 0
-#endif
 
-/* ---- reader-thread execution callback ---------------------------------- */
+/* ---- pending entries --------------------------------------------------- */
 
-static xmp_status mdg_async_exec(void *ctx, const xmp_async_request_view *req,
-                                 xmp_txn *tx, xmp_async_response *resp,
-                                 xmp_error *err)
-{
-    mdg_async_roster_req rq;
-    xmp_roster_items items;
-    xmp_status st;
-    int over = 0;
-    size_t need;
-
-    (void)ctx;
-    if (!req || !tx || !resp || req->op != XMP_ASYNC_OP_READ ||
-        !req->payload || req->payload_len != sizeof(rq)) {
-        set_err(err, XMP_INVALID_ARGUMENT);
-        return XMP_INVALID_ARGUMENT;
-    }
-    memcpy(&rq, req->payload, sizeof rq);
-    if (rq.kind != MDG_ASYNC_REQ_ROSTER_GET || rq.reserved != 0 ||
-        rq.owner[0] == '\0' ||
-        memchr(rq.owner, '\0', sizeof rq.owner) == NULL) {
-        set_err(err, XMP_INVALID_ARGUMENT);
-        return XMP_INVALID_ARGUMENT;
-    }
-    if (mdg_async_test_gate() != 0) {
-        set_err(err, XMP_UNAVAILABLE);
-        return XMP_UNAVAILABLE;
-    }
-    memset(&items, 0, sizeof items);
-    st = xmp_roster_list(tx, rq.owner, &items, err);
-    if (st != XMP_OK) {
-        xmp_roster_items_free(&items);
-        return st;
-    }
-    need = mdg_async_roster_payload_size(&items, &over);
-    if (over || need == 0 || need > req->response_cap) {
-        mdg_async_roster_resp_hdr hdr;
-        void *buf;
-
-        xmp_roster_items_free(&items);
-        memset(&hdr, 0, sizeof hdr);
-        hdr.kind = MDG_ASYNC_RESP_ROSTER_GET;
-        hdr.flags = MDG_ASYNC_ROSTER_FLAG_OVER_BUDGET;
-        buf = xmp_async_response_alloc_payload(resp, sizeof hdr);
-        if (!buf) {
-            set_err(err, XMP_NO_MEMORY);
-            return XMP_NO_MEMORY;
-        }
-        memcpy(buf, &hdr, sizeof hdr);
-        return XMP_OK;
-    }
-    {
-        void *buf = xmp_async_response_alloc_payload(resp, need);
-        size_t out_len = 0;
-        int pack_rc;
-        xmp_status status;
-
-        if (!buf) {
-            xmp_roster_items_free(&items);
-            set_err(err, XMP_NO_MEMORY);
-            return XMP_NO_MEMORY;
-        }
-        pack_rc = mdg_async_roster_pack(buf, need, &items, &out_len);
-        xmp_roster_items_free(&items);
-        if (pack_rc != 0 || out_len != need) {
-            set_err(err, XMP_UNAVAILABLE);
-            return XMP_UNAVAILABLE;
-        }
-        status = XMP_OK;
-        return status;
-    }
-}
-
-static void mdg_async_wake(void *ctx)
-{
-    if (ctx)
-        xp_io_wake((xp_io *)ctx);
-}
-
-/* ---- pending table / continuations ------------------------------------- */
-
-static void free_pending(mdg_async_pending *p)
+static void pending_free(mdg_async_pending *p, int call_free_ctx)
 {
     if (!p)
         return;
+    if (call_free_ctx && p->free_op_ctx)
+        p->free_op_ctx(p->op_ctx);
     mdg_sp_free(p->root);
     free(p);
+}
+
+static mdg_async_pending *pending_create(
+    mdg_async *a, const mdg_async_op_desc *desc, uint64_t token,
+    mdg_conn_id conn, uint64_t session_serial, const char *bare,
+    const char *full, const sp_node *root, const mdg_async_key *keys,
+    size_t key_count, void *op_ctx, void (*free_op_ctx)(void *))
+{
+    mdg_async_pending *p;
+    sp_node *clone = NULL;
+    size_t bare_len;
+    size_t full_len;
+
+    if (!a || !desc || !desc_valid_basic(desc) || conn == MDG_WM_CONN_NONE ||
+        !bare || !full)
+        return NULL;
+    bare_len = strlen(bare);
+    full_len = strlen(full);
+    if (bare_len == 0 || full_len == 0 || bare_len >= MDG_JID_MAX ||
+        full_len >= MDG_JID_MAX)
+        return NULL;
+    if (root) {
+        if (mdg_sp_clone(root, &clone) != MDG_SG_OK || !clone)
+            return NULL;
+    }
+    p = (mdg_async_pending *)calloc(1, sizeof *p);
+    if (!p) {
+        mdg_sp_free(clone);
+        return NULL;
+    }
+    p->token = token;
+    p->desc = desc;
+    p->conn = conn;
+    p->session_serial = session_serial;
+    memcpy(p->bare, bare, bare_len + 1u);
+    memcpy(p->full, full, full_len + 1u);
+    p->root = clone;
+    p->op_ctx = op_ctx;
+    p->free_op_ctx = free_op_ctx;
+    if (!copy_keys(p, keys, key_count)) {
+        pending_free(p, 0);
+        return NULL;
+    }
+    p->deadline_ms = (a->loop ? xp_io_now_ms(a->loop) : 0) +
+                     pending_timeout_clamp(a->timeout_ms);
+    return p;
+}
+
+static void pending_fill_view(const mdg_async_pending *p,
+                              mdg_async_pending_view *v)
+{
+    memset(v, 0, sizeof *v);
+    v->token = p->token;
+    v->kind = p->desc->kind;
+    v->conn = p->conn;
+    v->session_serial = p->session_serial;
+    v->bare = p->bare;
+    v->full = p->full;
+    v->op_ctx = p->op_ctx;
+    v->expired = p->expired;
+    v->detached = p->detached;
+    v->root = p->root;
 }
 
 static int pending_for_conn(const mdg_async *a, mdg_conn_id conn)
@@ -560,115 +272,166 @@ static int pending_for_conn(const mdg_async *a, mdg_conn_id conn)
     return 0;
 }
 
-static unsigned pending_timeout_clamp(unsigned timeout_ms)
+static uint64_t next_token(mdg_async *a)
 {
-    if (timeout_ms == 0)
-        return 1;
-    return timeout_ms;
+    uint64_t token = a->next_token++;
+
+    if (token == 0) {
+        a->next_token = 2;
+        token = 1;
+    }
+    return token;
 }
 
-static void emit_roster_error(mdg_async *a, const mdg_async_pending *p,
-                              const char *reason)
-{
-    rq_arena *arena;
-    mdg_out out;
-    sg_node *stanza = NULL;
-    const char *id;
+/* ---- generic exec callback (persistence executor thread) --------------- */
 
-    arena = rq_arena_new(MDG_ROSTER_ARENA_CAP);
-    if (!arena) {
-        mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                "async roster error build failed for %s", p->bare);
-        return;
+static xmp_status mdg_async_exec(void *exec_ctx,
+                                 const xmp_async_request_view *req,
+                                 xmp_txn *tx, xmp_async_response *resp,
+                                 xmp_error *err)
+{
+    mdg_async_req_hdr hdr;
+    const mdg_async_op_desc *desc;
+    xmp_async_request_view sub;
+
+    if (!req || !tx || !resp || !req->payload ||
+        req->payload_len < sizeof hdr) {
+        set_err(err, XMP_INVALID_ARGUMENT);
+        return XMP_INVALID_ARGUMENT;
     }
-    memset(&out, 0, sizeof out);
-    if (mdg_out_init_arena(&out, arena) != 0) {
-        rq_arena_destroy(arena);
-        mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                "async roster error build failed for %s", p->bare);
-        return;
+    memcpy(&hdr, req->payload, sizeof hdr);
+    if (hdr.reserved != 0 || hdr.reserved2 != 0) {
+        set_err(err, XMP_INVALID_ARGUMENT);
+        return XMP_INVALID_ARGUMENT;
     }
-    id = error_id_of(p->root);
-    mdg_log(MDG_LOG_INFO, MDG_ASYNC_ROSTER_COMPONENT,
-            "sending error to sender: internal-server-error (%s)", reason);
-    if (mdg_sg_iq_error_a(id, p->bare, p->full, "wait",
-                          "internal-server-error", p->root, arena,
-                          &stanza) != MDG_SG_OK ||
-        !stanza) {
-        mdg_out_free(&out);
-        mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                "async roster error build failed for %s", p->bare);
-        return;
+    desc = mdg_async_op_desc_for((mdg_async_kind)hdr.kind);
+    if (!desc || !desc->exec || !desc_valid_basic(desc) ||
+        req->op != desc->service_op) {
+        set_err(err, XMP_INVALID_ARGUMENT);
+        return XMP_INVALID_ARGUMENT;
     }
-    if (mdg_out_add(&out, (mdg_conn_token)(uintptr_t)p->conn, stanza) != 0) {
-        mdg_out_free(&out);
-        mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                "async roster error build failed for %s", p->bare);
-        return;
+    if (req->payload_len - sizeof hdr != (size_t)hdr.payload_len ||
+        (size_t)hdr.payload_len > desc->request_cap) {
+        set_err(err, XMP_INVALID_ARGUMENT);
+        return XMP_INVALID_ARGUMENT;
     }
-    if (a->cb.deliver_out)
-        a->cb.deliver_out(a->cb.ctx, &out);
-    mdg_out_free(&out);
+    sub = *req;
+    sub.payload = (const unsigned char *)req->payload + sizeof hdr;
+    sub.payload_len = (size_t)hdr.payload_len;
+    return desc->exec(exec_ctx, &sub, tx, resp, err);
 }
 
-static void emit_roster_success(mdg_async *a, const mdg_async_pending *p,
-                                const xmp_roster_items *items)
-{
-    rq_arena *arena;
-    mdg_out out;
-    sg_node *result;
-    const char *id;
-    int fits;
+/* ---- service/submission ------------------------------------------------ */
 
-    arena = rq_arena_new(MDG_ROSTER_ARENA_CAP);
-    if (!arena) {
-        mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                "cannot build async roster result for %s", p->bare);
-        return;
+static void mdg_async_wake(void *ctx)
+{
+    if (ctx)
+        xp_io_wake((xp_io *)ctx);
+}
+
+static mdg_async_submit_rc submit_descriptor(
+    mdg_async *a, const mdg_async_op_desc *desc, mdg_conn_id conn,
+    uint64_t session_serial, const char *bare, const char *full,
+    const sp_node *root, const mdg_async_key *keys, size_t key_count,
+    void *op_ctx, void (*free_op_ctx)(void *), const void *payload,
+    size_t payload_len)
+{
+    mdg_async_pending *p;
+    mdg_async_req_hdr hdr;
+    xmp_error err;
+    xmp_status st;
+    unsigned char *reqbuf;
+    size_t total;
+    uint64_t token;
+
+    if (!a || !a->consumer || !desc || !desc_valid_basic(desc) || !desc->exec)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    if (conn == MDG_WM_CONN_NONE || !bare || !full)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    if (payload_len > 0 && !payload)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    if (payload_len > desc->request_cap ||
+        payload_len > XMP_ASYNC_MAX_REQUEST_PAYLOAD - sizeof hdr)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    if (pending_for_conn(a, conn))
+        return MDG_ASYNC_SUBMIT_BUSY;
+    token = next_token(a);
+    p = pending_create(a, desc, token, conn, session_serial, bare, full, root,
+                       keys, key_count, op_ctx, free_op_ctx);
+    if (!p)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    total = sizeof hdr + payload_len;
+    reqbuf = (unsigned char *)malloc(total);
+    if (!reqbuf) {
+        pending_free(p, 0);
+        return MDG_ASYNC_SUBMIT_ERROR;
     }
-    memset(&out, 0, sizeof out);
-    if (mdg_out_init_arena(&out, arena) != 0) {
-        rq_arena_destroy(arena);
-        mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                "cannot build async roster result for %s", p->bare);
-        return;
+    memset(&hdr, 0, sizeof hdr);
+    hdr.kind = (uint32_t)desc->kind;
+    hdr.payload_len = (uint32_t)payload_len;
+    memcpy(reqbuf, &hdr, sizeof hdr);
+    if (payload_len > 0)
+        memcpy(reqbuf + sizeof hdr, payload, payload_len);
+    xmp_error_clear(&err);
+    st = xmp_async_submit(a->consumer, desc->service_op, token, reqbuf,
+                          total, desc->response_cap, &err);
+    free(reqbuf);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_DEBUG, MDG_ASYNC_COMPONENT,
+                "async submit kind %u failed (status %d)", (unsigned)desc->kind,
+                (int)st);
+        pending_free(p, 0);
+        return st == XMP_UNAVAILABLE ? MDG_ASYNC_SUBMIT_BUSY
+                                     : MDG_ASYNC_SUBMIT_ERROR;
     }
-    id = error_id_of(p->root);
-    result = mdg_roster_build_result_a(arena, id, p->bare, p->full, items);
-    if (!result) {
-        mdg_out_free(&out);
-        mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                "cannot build async roster result for %s", p->bare);
-        return;
+    p->next = a->pending_head;
+    a->pending_head = p;
+    return MDG_ASYNC_SUBMIT_OK;
+}
+
+mdg_async_submit_rc mdg_async_submit_write(
+    mdg_async *a, mdg_async_kind kind, mdg_conn_id conn,
+    uint64_t session_serial, const char *bare, const char *full,
+    const sp_node *root, const mdg_async_key *keys, size_t key_count,
+    void *op_ctx, void (*free_op_ctx)(void *), const void *payload,
+    size_t payload_len)
+{
+    const mdg_async_op_desc *desc;
+
+    if (!a)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    desc = mdg_async_op_desc_for(kind);
+    if (!desc || desc->service_op != XMP_ASYNC_OP_WRITE)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    return submit_descriptor(a, desc, conn, session_serial, bare, full, root,
+                             keys, key_count, op_ctx, free_op_ctx, payload,
+                             payload_len);
+}
+
+int mdg_async_submit_roster_get(mdg_async *a, mdg_conn_id conn,
+                                uint64_t session_serial,
+                                const char *sender_bare,
+                                const char *sender_full,
+                                const sp_node *root)
+{
+    size_t len;
+    mdg_async_submit_rc rc;
+
+    if (!a || conn == MDG_WM_CONN_NONE || !sender_bare || !sender_full ||
+        !root)
+        return 0;
+    len = strlen(sender_bare) + 1u;
+    if (len == 0 || len > MDG_ASYNC_ROSTER_REQUEST_CAP)
+        return 0;
+    rc = submit_descriptor(a, &mdg_async_desc_roster_get, conn,
+                           session_serial, sender_bare, sender_full, root,
+                           NULL, 0, NULL, NULL, sender_bare, len);
+    if (rc != MDG_ASYNC_SUBMIT_OK) {
+        mdg_log(MDG_LOG_DEBUG, MDG_ASYNC_COMPONENT,
+                "async roster submit busy/error; using sync path");
+        return 0;
     }
-    fits = (result->child_count >= 1 && result->children)
-               ? mdg_sg_measure((const sg_node *)&result->children[0],
-                                MDG_ROSTER_QUERY_XML_MAX)
-               : -1;
-    if (fits != 1) {
-        if (fits == 0) {
-            mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                    "roster query exceeds serialized budget for %s",
-                    p->bare);
-        } else {
-            mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                    "roster query serialization failed for %s", p->bare);
-        }
-        mdg_out_free(&out);
-        emit_roster_error(a, p, "roster query over budget");
-        return;
-    }
-    if (mdg_out_add(&out, (mdg_conn_token)(uintptr_t)p->conn, result) != 0) {
-        mdg_out_free(&out);
-        mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                "cannot build async roster result for %s", p->bare);
-        return;
-    }
-    if (a->cb.deliver_out)
-        a->cb.deliver_out(a->cb.ctx, &out);
-    mdg_out_free(&out);
-    mdg_log(MDG_LOG_DEBUG, MDG_ASYNC_ROSTER_COMPONENT,
-            "serving roster get for %s", p->full);
+    return 1;
 }
 
 /* ---- deferred stanza queues -------------------------------------------- */
@@ -813,7 +576,7 @@ int mdg_async_defer_stanza(mdg_async *a, mdg_conn_id conn,
     return 0;
 }
 
-/* ---- completion processing -------------------------------------------- */
+/* ---- completion and timeout processing --------------------------------- */
 
 static void process_completion_fields(mdg_async *a, uint64_t token,
                                       xmp_status status, const xmp_error *err,
@@ -821,10 +584,13 @@ static void process_completion_fields(mdg_async *a, uint64_t token,
 {
     mdg_async_pending **pp = &a->pending_head;
     mdg_async_pending *p;
+    mdg_async_pending_view view;
     mdg_conn_id conn;
     int current;
+    int is_write;
+    int reply_allowed;
+    int rc = 0;
 
-    (void)err;
     while (*pp && (*pp)->token != token)
         pp = &(*pp)->next;
     if (!*pp) {
@@ -836,84 +602,96 @@ static void process_completion_fields(mdg_async *a, uint64_t token,
     p = *pp;
     *pp = p->next;
     conn = p->conn;
+    is_write = pending_is_write(p);
     current = a->cb.conn_current
                   ? a->cb.conn_current(a->cb.ctx, p->conn, p->session_serial,
                                        p->full)
                   : 0;
-    if (!current) {
+    if (!is_write && !current) {
         mdg_log(MDG_LOG_DEBUG, MDG_ASYNC_COMPONENT,
-                "dropping stale async roster completion for conn %llu",
+                "dropping stale async completion for conn %llu",
                 (unsigned long long)p->conn);
-        free_pending(p);
+        pending_free(p, 1);
         defer_drop_conn(a, conn);
         return;
     }
-    if (status != XMP_OK) {
-        mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                "roster store error during roster list (status %d)",
-                (int)status);
-        emit_roster_error(a, p, "roster list failed");
-    } else {
-        mdg_async_roster_decoded dec;
-
-        memset(&dec, 0, sizeof dec);
-        if (!payload || len == 0 ||
-            mdg_async_roster_unpack(payload, len, &dec) != 0) {
+    if (is_write && !current)
+        p->detached = 1;
+    pending_fill_view(p, &view);
+    reply_allowed = !(p->expired || p->detached);
+    if (p->desc->continue_completion) {
+        rc = p->desc->continue_completion(a, &view, status, err, payload, len,
+                                          reply_allowed);
+        if (rc != 0) {
             mdg_log(MDG_LOG_ERROR, MDG_ASYNC_COMPONENT,
-                    "async roster response decode failed for %s", p->bare);
-            emit_roster_error(a, p, "roster response invalid");
-        } else if (dec.over_budget) {
-            mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                    "roster query exceeds serialized budget for %s",
-                    p->bare);
-            emit_roster_error(a, p, "roster query over budget");
-        } else {
-            emit_roster_success(a, p, &dec.items);
+                    "async completion continuation failed (kind %u)",
+                    (unsigned)p->desc->kind);
         }
-        mdg_async_roster_decoded_free(&dec);
     }
-    free_pending(p);
-    replay_deferred(a, conn);
+    {
+        int detached = p->detached;
+
+        pending_free(p, 1);
+        if (detached)
+            defer_drop_conn(a, conn);
+        else
+            replay_deferred(a, conn);
+    }
 }
 
 static void check_timeouts(mdg_async *a)
 {
-    uint64_t now;
-
     if (!a || !a->pending_head)
         return;
     for (;;) {
         mdg_async_pending **pp = &a->pending_head;
         mdg_async_pending *p = NULL;
+        mdg_async_pending_view view;
         mdg_conn_id conn;
+        uint64_t now = a->loop ? xp_io_now_ms(a->loop) : 0;
+        int is_write;
         int current;
 
-        now = a->loop ? xp_io_now_ms(a->loop) : 0;
         while (*pp) {
-            if ((*pp)->deadline_ms <= now) {
-                p = *pp;
-                *pp = p->next;
+            mdg_async_pending *cand = *pp;
+
+            if (cand->desc && cand->desc->timeout_enabled && !cand->expired &&
+                cand->deadline_ms <= now) {
+                p = cand;
                 break;
             }
-            pp = &(*pp)->next;
+            pp = &cand->next;
         }
         if (!p)
             break;
         conn = p->conn;
+        is_write = pending_is_write(p);
         current = a->cb.conn_current
                       ? a->cb.conn_current(a->cb.ctx, p->conn,
                                            p->session_serial, p->full)
                       : 0;
+        p->expired = 1;
+        if (!current)
+            p->detached = 1;
+        if (is_write) {
+            pending_fill_view(p, &view);
+            if (p->desc->on_timeout)
+                p->desc->on_timeout(a, &view);
+            /* Keep the write entry, op_ctx and keys until completion. */
+            continue;
+        }
+        /* Reads are dropped on timeout as in Phase 4.2. */
+        *pp = p->next;
         if (current) {
-            mdg_log(MDG_LOG_ERROR, MDG_ASYNC_ROSTER_COMPONENT,
-                    "async roster read timed out for %s", p->bare);
-            emit_roster_error(a, p, "roster read timed out");
+            pending_fill_view(p, &view);
+            if (p->desc->on_timeout)
+                p->desc->on_timeout(a, &view);
         } else {
             mdg_log(MDG_LOG_DEBUG, MDG_ASYNC_COMPONENT,
-                    "dropping timed-out async roster get for stale conn %llu",
+                    "dropping timed-out async read for stale conn %llu",
                     (unsigned long long)p->conn);
         }
-        free_pending(p);
+        pending_free(p, 1);
         if (current)
             replay_deferred(a, conn);
         else
@@ -922,6 +700,47 @@ static void check_timeouts(mdg_async *a)
 }
 
 /* ---- public internal API ----------------------------------------------- */
+
+#ifdef MDG_TEST_HOOKS
+int mdg_async_test_gate(void)
+{
+    const char *gate = getenv("MDG_TEST_ASYNC_GATE");
+    char path[1024];
+    FILE *f;
+    uint64_t start;
+
+    if (!gate || !gate[0])
+        return 0;
+    if (snprintf(path, sizeof path, "%s.reached", gate) >=
+        (int)sizeof path)
+        return 0;
+    f = fopen(path, "wb");
+    if (f)
+        (void)fclose(f);
+    start = xp_wall_ms();
+    for (;;) {
+        if (snprintf(path, sizeof path, "%s.release", gate) >=
+            (int)sizeof path)
+            break;
+        f = fopen(path, "rb");
+        if (f) {
+            (void)fclose(f);
+            break;
+        }
+        if (xp_wall_ms() - start > 5000u)
+            break;
+        mdg_thread_sleep_ms(1);
+    }
+    if (snprintf(path, sizeof path, "%s.fail", gate) >= (int)sizeof path)
+        return 0;
+    f = fopen(path, "rb");
+    if (f) {
+        (void)fclose(f);
+        return 1;
+    }
+    return 0;
+}
+#endif
 
 mdg_async *mdg_async_create(xp_io *state_loop, xmp_persistence *store,
                             const mdg_async_callbacks *callbacks)
@@ -988,7 +807,7 @@ void mdg_async_destroy(mdg_async *a)
         mdg_async_pending *p = a->pending_head;
 
         a->pending_head = p->next;
-        free_pending(p);
+        pending_free(p, 1);
     }
     while (a->defer_head) {
         mdg_async_defer_q *q = a->defer_head;
@@ -1033,13 +852,16 @@ unsigned mdg_async_next_timeout_ms(const mdg_async *a)
         return 0;
     now = a->loop ? xp_io_now_ms(a->loop) : 0;
     for (p = a->pending_head; p; p = p->next) {
-        uint64_t rem = p->deadline_ms > now ? p->deadline_ms - now : 1u;
+        uint64_t rem;
 
+        if (!p->desc || !p->desc->timeout_enabled || p->expired)
+            continue;
+        rem = p->deadline_ms > now ? p->deadline_ms - now : 1u;
         if (best == 0 || rem < best)
             best = rem;
     }
     if (best == 0)
-        best = 1;
+        return 0;
     if (best > 0x7fffffffu)
         best = 0x7fffffffu;
     return (unsigned)best;
@@ -1058,68 +880,10 @@ int mdg_async_conn_busy(const mdg_async *a, mdg_conn_id conn)
     return 0;
 }
 
-int mdg_async_submit_roster_get(mdg_async *a, mdg_conn_id conn,
-                                uint64_t session_serial,
-                                const char *sender_bare,
-                                const char *sender_full,
-                                const sp_node *root)
+void mdg_async_deliver_out(mdg_async *a, const mdg_out *out)
 {
-    mdg_async_pending *p;
-    sp_node *clone = NULL;
-    mdg_async_roster_req rq;
-    xmp_error err;
-    uint64_t token;
-    size_t bare_len;
-    size_t full_len;
-
-    if (!a || !a->consumer || conn == MDG_WM_CONN_NONE || !sender_bare ||
-        !sender_full || !root)
-        return 0;
-    bare_len = strlen(sender_bare);
-    full_len = strlen(sender_full);
-    if (bare_len == 0 || full_len == 0 || bare_len >= sizeof p->bare ||
-        full_len >= sizeof p->full)
-        return 0;
-    if (pending_for_conn(a, conn))
-        return 0;
-    if (mdg_sp_clone(root, &clone) != MDG_SG_OK || !clone)
-        return 0;
-    p = (mdg_async_pending *)calloc(1, sizeof *p);
-    if (!p) {
-        mdg_sp_free(clone);
-        return 0;
-    }
-    token = a->next_token++;
-    if (token == 0) {
-        a->next_token = 2;
-        token = 1;
-    }
-    p->token = token;
-    p->conn = conn;
-    p->session_serial = session_serial;
-    memcpy(p->bare, sender_bare, bare_len + 1u);
-    memcpy(p->full, sender_full, full_len + 1u);
-    p->root = clone;
-    p->deadline_ms = xp_io_now_ms(a->loop) +
-                     pending_timeout_clamp(a->timeout_ms);
-
-    memset(&rq, 0, sizeof rq);
-    rq.kind = MDG_ASYNC_REQ_ROSTER_GET;
-    memcpy(rq.owner, sender_bare, bare_len + 1u);
-    xmp_error_clear(&err);
-    if (xmp_async_submit(a->consumer, XMP_ASYNC_OP_READ, token, &rq,
-                         sizeof rq, MDG_ASYNC_ROSTER_RESPONSE_CAP,
-                         &err) != XMP_OK) {
-        mdg_log(MDG_LOG_DEBUG, MDG_ASYNC_COMPONENT,
-                "async roster submit failed (status %d); using sync path",
-                (int)err.code);
-        mdg_sp_free(clone);
-        free(p);
-        return 0;
-    }
-    p->next = a->pending_head;
-    a->pending_head = p;
-    return 1;
+    if (a && a->cb.deliver_out && out)
+        a->cb.deliver_out(a->cb.ctx, out);
 }
 
 void mdg_async_conn_dropped(mdg_async *a, mdg_conn_id conn)
@@ -1132,11 +896,16 @@ void mdg_async_conn_dropped(mdg_async *a, mdg_conn_id conn)
     while (*pp) {
         mdg_async_pending *p = *pp;
 
-        if (p->conn == conn) {
-            *pp = p->next;
-            free_pending(p);
-        } else {
+        if (p->conn != conn) {
             pp = &p->next;
+            continue;
+        }
+        if (pending_is_write(p)) {
+            p->detached = 1;
+            pp = &p->next;
+        } else {
+            *pp = p->next;
+            pending_free(p, 1);
         }
     }
     defer_drop_conn(a, conn);
@@ -1152,6 +921,41 @@ size_t mdg_async_pending_count(const mdg_async *a)
     for (p = a->pending_head; p; p = p->next)
         n++;
     return n;
+}
+
+size_t mdg_async_writes_pending(const mdg_async *a)
+{
+    size_t n = 0;
+    const mdg_async_pending *p;
+
+    if (!a)
+        return 0;
+    for (p = a->pending_head; p; p = p->next) {
+        if (pending_is_write(p))
+            n++;
+    }
+    return n;
+}
+
+int mdg_async_keys_blocked(const mdg_async *a, const mdg_async_key *keys,
+                           size_t key_count)
+{
+    const mdg_async_pending *p;
+    size_t i;
+
+    if (!a || !keys || key_count == 0)
+        return 0;
+    for (i = 0; i < key_count; i++) {
+        if (!key_valid(&keys[i]))
+            return 0;
+    }
+    for (p = a->pending_head; p; p = p->next) {
+        if (!pending_is_write(p))
+            continue;
+        if (keys_intersect(p, keys, key_count))
+            return 1;
+    }
+    return 0;
 }
 
 size_t mdg_async_deferred_count(const mdg_async *a, mdg_conn_id conn)
@@ -1170,47 +974,38 @@ size_t mdg_async_deferred_count(const mdg_async *a, mdg_conn_id conn)
 /* ---- test-only hooks --------------------------------------------------- */
 
 #ifdef MDG_TEST_HOOKS
+uint64_t mdg_async_test_add_pending(
+    mdg_async *a, const mdg_async_op_desc *desc, mdg_conn_id conn,
+    uint64_t session_serial, const char *sender_bare, const char *sender_full,
+    const sp_node *root, const mdg_async_key *keys, size_t key_count,
+    void *op_ctx, void (*free_op_ctx)(void *))
+{
+    mdg_async_pending *p;
+    uint64_t token;
+
+    if (!a || !desc)
+        return 0;
+    token = next_token(a);
+    p = pending_create(a, desc, token, conn, session_serial, sender_bare,
+                       sender_full, root, keys, key_count, op_ctx,
+                       free_op_ctx);
+    if (!p)
+        return 0;
+    p->next = a->pending_head;
+    a->pending_head = p;
+    return token;
+}
+
 uint64_t mdg_async_test_add_roster_pending(mdg_async *a, mdg_conn_id conn,
                                            uint64_t session_serial,
                                            const char *sender_bare,
                                            const char *sender_full,
                                            const sp_node *root)
 {
-    mdg_async_pending *p;
-    sp_node *clone = NULL;
-    uint64_t token;
-    size_t bare_len;
-    size_t full_len;
-
-    if (!a || !sender_bare || !sender_full || !root)
-        return 0;
-    bare_len = strlen(sender_bare);
-    full_len = strlen(sender_full);
-    if (bare_len >= sizeof p->bare || full_len >= sizeof p->full)
-        return 0;
-    if (mdg_sp_clone(root, &clone) != MDG_SG_OK || !clone)
-        return 0;
-    p = (mdg_async_pending *)calloc(1, sizeof *p);
-    if (!p) {
-        mdg_sp_free(clone);
-        return 0;
-    }
-    token = a->next_token++;
-    if (token == 0) {
-        a->next_token = 2;
-        token = 1;
-    }
-    p->token = token;
-    p->conn = conn;
-    p->session_serial = session_serial;
-    memcpy(p->bare, sender_bare, bare_len + 1u);
-    memcpy(p->full, sender_full, full_len + 1u);
-    p->root = clone;
-    p->deadline_ms = (a->loop ? xp_io_now_ms(a->loop) : 0) +
-                     pending_timeout_clamp(a->timeout_ms);
-    p->next = a->pending_head;
-    a->pending_head = p;
-    return token;
+    return mdg_async_test_add_pending(a, &mdg_async_desc_roster_get, conn,
+                                      session_serial, sender_bare,
+                                      sender_full, root, NULL, 0, NULL,
+                                      NULL);
 }
 
 void mdg_async_test_complete(mdg_async *a, uint64_t token, xmp_status status,
