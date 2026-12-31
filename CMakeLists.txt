@@ -88,6 +88,10 @@ add_library(madrigal_core STATIC
     src/mdg_router.c
     src/mdg_worker_msg.c
     src/mdg_delivery.c
+    src/mdg_thread.c
+    src/mdg_worker.c
+    src/mdg_state_owner.c
+    src/mdg_acceptor.c
     src/mdg_server.c)
 target_include_directories(madrigal_core PUBLIC src)
 target_link_libraries(madrigal_core PRIVATE xmppconnection xmpp_auth xmpp_platform
@@ -141,6 +145,12 @@ if(MDG_BUILD_TESTS)
     target_link_libraries(test_mdg_delivery PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable regionq)
     mdg_enable_warnings(test_mdg_delivery)
     add_test(NAME mdg_delivery COMMAND test_mdg_delivery)
+
+    add_executable(test_mdg_worker tests/mdg_unit_worker.c tests/mdg_test_support.c)
+    target_link_libraries(test_mdg_worker PRIVATE madrigal_core xmppconnection
+        xmpp_i18n op_hashtable regionq xmpp_platform)
+    mdg_enable_warnings(test_mdg_worker)
+    add_test(NAME mdg_worker COMMAND test_mdg_worker)
 
     add_executable(test_mdg_registry tests/mdg_unit_registry.c)
     target_link_libraries(test_mdg_registry PRIVATE madrigal_core xmppconnection xmpp_i18n op_hashtable)
@@ -274,6 +284,17 @@ if(MDG_BUILD_TESTS)
         MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
     mdg_enable_warnings(test_mdg_disco_it)
     add_test(NAME mdg_disco_it COMMAND test_mdg_disco_it)
+
+    add_executable(test_mdg_workers_it tests/mdg_it_workers.c
+        tests/mdg_test_support.c tests/mdg_test_template.c)
+    target_link_libraries(test_mdg_workers_it PRIVATE madrigal_core
+        xmpp_persistence xmppconnection xmpp_auth xmpp_platform xmpp_i18n
+        op_hashtable)
+    target_compile_definitions(test_mdg_workers_it PRIVATE
+        MDG_BINARY="$<TARGET_FILE:madrigald>"
+        MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
+    mdg_enable_warnings(test_mdg_workers_it)
+    add_test(NAME mdg_workers_it COMMAND test_mdg_workers_it)
 endif()
 
 if(MDG_BUILD_BENCHMARKS)

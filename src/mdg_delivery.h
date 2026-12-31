@@ -3,8 +3,13 @@
 
 #include "mdg_conn.h"
 #include "mdg_out.h"
+#include "mdg_worker_msg.h"
 
 #include <stddef.h>
+
+#define MDG_DELIVERY_MAX_WORKERS 64u
+
+struct rq_shared;
 
 /*
  * Delivery sink: the boundary between state-owner output (`mdg_out` items
@@ -65,5 +70,46 @@ int mdg_delivery_sink_deliver_out(mdg_delivery_sink *sink,
 
 /* Number of registered tokens (0 for NULL/uninitialized sink). */
 size_t mdg_delivery_sink_count(const mdg_delivery_sink *sink);
+
+/* ---- frozen state-owner delivery batches (Phase 3 mailbox mode) --------
+ *
+ * The state owner converts one mdg_out list into a single frozen rq_shared
+ * arena containing per-worker slices of copied sg_node trees and opaque
+ * connection ids. Each target worker gets an MDG_WM_DELIVERY message (with its
+ * own retained shared ref) carrying its slice offset/count; workers serialize
+ * and release. The builder keeps the initial shared ref until
+ * mdg_delivery_batch_release(). */
+
+typedef int (*mdg_delivery_route_fn)(void *ctx, mdg_conn_token token,
+                                     mdg_conn_id *conn_out,
+                                     uint32_t *worker_out);
+
+typedef struct mdg_delivery_slice {
+    uint32_t items_off;   /* byte offset from rq_shared_root(shared) */
+    uint32_t items_count;
+} mdg_delivery_slice;
+
+typedef struct mdg_delivery_batch {
+    struct rq_shared *shared; /* NULL when total_items == 0 */
+    uint32_t worker_count;
+    uint32_t total_items;
+    mdg_delivery_slice slices[MDG_DELIVERY_MAX_WORKERS];
+} mdg_delivery_batch;
+
+/* Builds one frozen delivery batch from out. route(ctx, item.conn, &conn_id,
+ * &worker) returns 1 for an active target, 0 to drop a stale/unknown token,
+ * or -1 to fail the whole build (route may be called more than once per item
+ * and must be deterministic). Only items whose worker is < worker_count and
+ * conn_id != 0 are retained; stale items are dropped. Item order within each
+ * worker slice follows out order. On failure batch is zeroed (no shared ref)
+ * and -1 is returned. On success with no routable items returns 0 with
+ * batch->shared == NULL and total_items == 0. */
+int mdg_delivery_batch_build(const mdg_out *out, uint32_t worker_count,
+                             mdg_delivery_route_fn route, void *ctx,
+                             mdg_delivery_batch *batch);
+
+/* Releases the batch's initial shared reference and zeroes the batch. Safe
+ * with NULL and repeated calls. Does not touch queued MDG_WM_DELIVERY refs. */
+void mdg_delivery_batch_release(mdg_delivery_batch *batch);
 
 #endif

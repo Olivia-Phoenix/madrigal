@@ -47,7 +47,18 @@ and `regionq` are linked PRIVATE.
   never dereferences it), `mdg_delivery.[ch]` (transport delivery boundary:
   direct `mdg_delivery_sink` maps registered opaque tokens to transport handles
   via `op_hashtable`, delivers `mdg_out` items in order, and skips stale/unknown
-  tokens), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
+  tokens; `mdg_delivery_batch_build` builds one frozen `rq_shared` delivery
+  arena with per-worker slices of deep-copied `sg_node` trees),
+  `mdg_thread.[ch]` (internal joinable-thread/sleep wrapper),
+  `mdg_acceptor.[ch]` (raw listen sockets + acceptor thread in worker mode,
+  handing accepted sockets to workers via `mdg_worker_post_open`),
+  `mdg_worker.[ch]` (worker thread owning an `xp_io` loop, plain SPSC mailbox
+  rings for `CONN_OPEN`/control/delivery/state close events, local connection
+  table, `xp_io_adopt_stream` adoption, read-discard/EOF close, serialized
+  delivery callback, stale-connection dropping, stats), `mdg_state_owner.[ch]`
+  (wakeable state-owner/control loop, worker ring draining, cross-thread
+  request-stop via flag+`xp_io_wake`, `MDG_WM_DELIVERY` dispatch through
+  `mdg_state_owner_queue_out`), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
   `mdg_wm` envelopes for `CONN_OPEN`/`CONN_READY`/`STANZA`/`CONN_CLOSE`/`BIND_REQ`/
   `BIND_RESP`/`DELIVERY`/`DRAIN_START`/`STOP` with opaque `uint64_t` connection
   ids, worker index, strict size/offset/count validation, socket-take and
@@ -96,7 +107,7 @@ and `regionq` are linked PRIVATE.
   preference-gated two-account archiving in one write transaction, offline
   store including hidden denied rows and bounded offline delivery step), `mdg_router.[ch]` (pure IQ routing/error rules,
   `MDG_ROUTE_SERVER`; forwarded/error stanzas build in a per-result arena
-  capped at 1 MiB and freed by `mdg_router_result_free`), `mdg_server.[ch]` (listeners, transport-owned `mdg_conn` connections registered under generated opaque tokens in the direct `mdg_delivery_sink`; state/session handlers still run inline on the single thread, with all `mdg_out`/router result delivery going through the sink; transport
+  capped at 1 MiB and freed by `mdg_router_result_free`), `mdg_server.[ch]` (listeners, transport-owned `mdg_conn` connections registered under generated opaque tokens in the direct `mdg_delivery_sink`; state/session handlers still run inline on the single thread, with all `mdg_out`/router result delivery going through the sink; in `workers=1` direct mode one caller-thread loop as before, in `workers>=2` mailbox mode an acceptor thread hands raw sockets to N worker threads on their own `xp_io` loops and the caller thread runs the wakeable state-owner/control loop with the stop handler; Phase 3.3 worker transport currently adopts/reads/discards/closes raw TCP connections and reports CONN_CLOSE state events - TLS/SASL/bind/session/stanza handling and end-to-end delivery are completed in Tasks 3.4/3.5; transport
   glue, message/presence/roster dispatch, session-end presence, bounded
   offline drain, drain/shutdown, XmppConnection staging that grows from 4 KiB
   to 64 KiB on demand; receive buffer grows from 4 KiB to 16 KiB on demand and
@@ -127,17 +138,22 @@ and `regionq` are linked PRIVATE.
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
   `run-tests.ps1` (`madrigal` is the last runner item).
-- **Tests (24):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
+- **Tests (26):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
   `mdg_cli_it`, `mdg_jid`, `mdg_stanza`, `mdg_worker_msg`, `mdg_delivery`,
-  `mdg_registry`, `mdg_roster`,
+  `mdg_worker`, `mdg_registry`, `mdg_roster`,
   `mdg_presence`, `mdg_message`, `mdg_router`, `mdg_mam`, `mdg_disco`,
   `mdg_muc`, `mdg_server_it`, `mdg_routing_it`, `mdg_roster_it`,
   `mdg_presence_it`, `mdg_message_it`, `mdg_mam_it`, `mdg_muc_it`,
-  `mdg_disco_it`.
+  `mdg_disco_it`, `mdg_workers_it`.
   Unit tests include arena ownership/round-trip, `mdg_out` heap/arena/shared
   mode separation, router arena cap/failure, worker message round-trip/corrupt
   bounds/arena failure/ASan poison checks, direct delivery-sink token mapping
-  and opaque fake-token state/router delivery, and forced arena allocation
+  and opaque fake-token state/router delivery, workers config parsing,
+  delivery-batch freeze/refcount/ASan poison, one-worker mailbox lifecycle
+  (open/adopt/delivery/stale-drop/EOF close/state event/wake/stop; the
+  one-mailbox-worker path is exercised directly via mdg_state_owner_create(1,
+  ...)+mdg_worker_create(0,...), independent of the server workers config) and
+  backpressure, and forced arena allocation
   failures via the test-only `mdg_sg_test_fail_arena_alloc_after` and
   `mdg_wm_test_fail_alloc_after` hooks (`MDG_TEST_HOOKS` only; absent from
   production builds).
@@ -152,6 +168,8 @@ and `regionq` are linked PRIVATE.
   differ from `domain`; absent disables MUC entirely), `db_sync` (`full`
   default, or `normal` WAL synchronous mode for `madrigal_db`), `log_level`
   (`error|warn|info|debug`, default `info`).
+  optional `workers` (`1..64`, default `1`: direct single-thread loop; `>=2`:
+  acceptor + worker threads + state-owner/control loop mailbox mode).
   `#`/`;` full-line comments,
   lowercase keys; unknown/duplicate keys and missing required values are errors;
   relative paths (`auth_db`, `madrigal_db`, cert/key/ca/crl) resolve against the

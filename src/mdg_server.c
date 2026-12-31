@@ -10,6 +10,7 @@
 
 #include "mdg_server.h"
 
+#include "mdg_acceptor.h"
 #include "mdg_auth.h"
 #include "mdg_delivery.h"
 #include "mdg_disco.h"
@@ -23,6 +24,9 @@
 #include "mdg_roster.h"
 #include "mdg_router.h"
 #include "mdg_stanza.h"
+#include "mdg_state_owner.h"
+#include "mdg_worker.h"
+#include "regionq.h"
 #include "xmpp_conn.h"
 #include "xmpp_io.h"
 #include "xmpp_platform.h"
@@ -124,6 +128,12 @@ struct mdg_server {
     mdg_message messages;
     mdg_delivery_sink sink;
     uint64_t next_conn_token;
+    int worker_mode;
+    int rq_inited;
+    mdg_state_owner *state_owner;
+    mdg_acceptor *acceptor;
+    mdg_worker **workers;
+    uint32_t worker_count;
     xm_tls *tls;
     xm_rng *rng;
     xp_io *loop;
@@ -232,6 +242,13 @@ static void mdg_server_deliver_token(mdg_server *srv, mdg_conn_token token,
                                      const sg_node *stanza);
 static void mdg_server_deliver_out(mdg_server *srv, const mdg_out *out);
 static mdg_conn *mdg_server_find_conn(mdg_server *srv, mdg_conn_token token);
+static void mdg_server_worker_delivery(void *ctx, uint32_t worker_index,
+                                       mdg_conn_id conn_id,
+                                       const unsigned char *xml, size_t len);
+static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
+                                    uint32_t worker_index,
+                                    const mdg_wm *msg);
+static int mdg_server_run_workers(mdg_server *srv);
 
 /* ---- connection timers and buffers ------------------------------------ */
 
@@ -1083,6 +1100,37 @@ static mdg_conn *mdg_server_find_conn(mdg_server *srv, mdg_conn_token token)
     return (mdg_conn *)handle;
 }
 
+/* ---- worker/mailbox mode callbacks (Phase 3.3) ------------------------- */
+
+static void mdg_server_worker_delivery(void *ctx, uint32_t worker_index,
+                                       mdg_conn_id conn_id,
+                                       const unsigned char *xml, size_t len)
+{
+    (void)ctx;
+    (void)xml;
+    mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+            "worker %u delivered %zu bytes to connection %llu", worker_index,
+            len, (unsigned long long)conn_id);
+}
+
+static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
+                                    uint32_t worker_index,
+                                    const mdg_wm *msg)
+{
+    (void)ctx;
+    (void)owner;
+    if (!msg)
+        return;
+    if (msg->hdr.kind == MDG_WM_CONN_CLOSE) {
+        mdg_wm_close_reason reason = mdg_wm_conn_close_reason(msg);
+
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "worker %u state close event for connection %llu (reason %u)",
+                worker_index, (unsigned long long)msg->hdr.conn,
+                (unsigned)reason);
+    }
+}
+
 /* Returns 1 when the IQ was dropped or rejected (oversize or unmeasurable),
  * 0 when it fits and may proceed to IQ dispatch. */
 static int reject_oversize_iq(mdg_conn *c, const sp_node *root)
@@ -1743,6 +1791,42 @@ static void mdg_server_on_completion(void *user,
     mdg_server_service_needs_drive(srv);
 }
 
+static int mdg_server_run_workers(mdg_server *srv)
+{
+    int rc = 0;
+    uint32_t i;
+
+    if (!srv || !srv->state_owner || !srv->acceptor)
+        return 1;
+    for (i = 0; i < srv->worker_count; i++) {
+        if (mdg_worker_start(srv->workers[i]) != 0) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "cannot start worker %u", i);
+            rc = 1;
+            goto shutdown;
+        }
+    }
+    if (mdg_acceptor_start(srv->acceptor) != 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                "cannot start acceptor thread");
+        rc = 1;
+        goto shutdown;
+    }
+    if (mdg_state_owner_run(srv->state_owner) != 0)
+        rc = 1;
+
+shutdown:
+    mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "shutting down");
+    mdg_acceptor_stop_join(srv->acceptor);
+    (void)mdg_state_owner_broadcast_stop(srv->state_owner,
+                                         MDG_WM_STOP_GRACEFUL);
+    for (i = 0; i < srv->worker_count; i++)
+        mdg_worker_join(srv->workers[i]);
+    mdg_state_owner_drain(srv->state_owner);
+    mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "stopped");
+    return rc;
+}
+
 /* ---- public API -------------------------------------------------------- */
 
 mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
@@ -1845,6 +1929,83 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
         goto fail;
     }
     srv->global_inited = 1;
+    if (cfg->workers > 1) {
+        if (cfg->workers > MDG_WORKERS_MAX) {
+            mdg_srv_set_err(err, err_cap, "invalid workers value '%u'",
+                            cfg->workers);
+            goto fail;
+        }
+        if (rq_global_init() != 0) {
+            mdg_srv_set_err(err, err_cap, "cannot initialize regionq");
+            goto fail;
+        }
+        srv->rq_inited = 1;
+        srv->worker_mode = 1;
+        srv->worker_count = cfg->workers;
+        srv->state_owner = mdg_state_owner_create(
+            srv->worker_count, mdg_server_worker_event, srv);
+        if (!srv->state_owner) {
+            mdg_srv_set_err(err, err_cap, "cannot create state owner");
+            goto fail;
+        }
+        srv->workers = (mdg_worker **)calloc(srv->worker_count,
+                                             sizeof *srv->workers);
+        if (!srv->workers) {
+            mdg_srv_set_err(err, err_cap, "out of memory");
+            goto fail;
+        }
+        for (i = 0; i < srv->worker_count; i++) {
+            srv->workers[i] = mdg_worker_create(
+                (uint32_t)i, mdg_state_owner_loop(srv->state_owner),
+                mdg_server_worker_delivery, srv);
+            if (!srv->workers[i]) {
+                mdg_srv_set_err(err, err_cap, "cannot create worker %u",
+                                (unsigned)i);
+                goto fail;
+            }
+            if (mdg_state_owner_add_worker(srv->state_owner, (uint32_t)i,
+                                           srv->workers[i]) != 0) {
+                mdg_srv_set_err(err, err_cap,
+                                "cannot register worker %u", (unsigned)i);
+                goto fail;
+            }
+        }
+        srv->acceptor = mdg_acceptor_create(
+            cfg->listen_host, cfg->listen_port, 128, srv->workers,
+            srv->worker_count, err, err_cap);
+        if (!srv->acceptor) {
+            if (!err || err_cap == 0 || err[0] == '\0') {
+                mdg_srv_set_err(err, err_cap,
+                                "cannot listen on %s:%u",
+                                cfg->listen_host, cfg->listen_port);
+            }
+            goto fail;
+        }
+        if (mdg_state_owner_install_stop_handler(srv->state_owner) != 0) {
+            mdg_srv_set_err(err, err_cap, "cannot install stop handler");
+            goto fail;
+        }
+        mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
+                "domain %s, auth db %s, madrigal db %s (workers=%u)",
+                cfg->domain, cfg->auth_db, cfg->madrigal_db,
+                srv->worker_count);
+        count = mdg_acceptor_address_count(srv->acceptor);
+        for (i = 0; i < count; i++) {
+            xp_io_address addr;
+
+            memset(&addr, 0, sizeof addr);
+            if (mdg_acceptor_address(srv->acceptor, i, &addr) != 0)
+                continue;
+            if (addr.family == AF_INET6) {
+                mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
+                        "listening on [%s]:%u", addr.host, addr.port);
+            } else {
+                mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
+                        "listening on %s:%u", addr.host, addr.port);
+            }
+        }
+        return srv;
+    }
     srv->loop = xp_io_create();
     if (!srv->loop) {
         mdg_srv_set_err(err, err_cap, "cannot create I/O loop");
@@ -1905,7 +2066,12 @@ int mdg_server_run(mdg_server *srv)
 {
     int rc = 0;
 
-    if (!srv || !srv->loop) {
+    if (!srv) {
+        return 1;
+    }
+    if (srv->worker_mode)
+        return mdg_server_run_workers(srv);
+    if (!srv->loop) {
         return 1;
     }
     while (!xp_io_stopped(srv->loop)) {
@@ -1936,6 +2102,28 @@ void mdg_server_destroy(mdg_server *srv)
 {
     if (!srv) {
         return;
+    }
+    if (srv->worker_mode) {
+        uint32_t i;
+
+        if (srv->acceptor) {
+            mdg_acceptor_destroy(srv->acceptor);
+            srv->acceptor = NULL;
+        }
+        if (srv->state_owner && srv->workers)
+            mdg_state_owner_drain(srv->state_owner);
+        if (srv->workers) {
+            for (i = 0; i < srv->worker_count; i++) {
+                if (srv->workers[i])
+                    mdg_worker_destroy(srv->workers[i]);
+            }
+            free(srv->workers);
+            srv->workers = NULL;
+        }
+        if (srv->state_owner) {
+            mdg_state_owner_destroy(srv->state_owner);
+            srv->state_owner = NULL;
+        }
     }
     if (srv->listener) {
         xp_listener_free(srv->listener);
@@ -1981,6 +2169,10 @@ void mdg_server_destroy(mdg_server *srv)
     if (srv->rng) {
         xm_rng_destroy(srv->rng);
         srv->rng = NULL;
+    }
+    if (srv->rq_inited) {
+        rq_global_cleanup();
+        srv->rq_inited = 0;
     }
     if (srv->global_inited) {
         xp_io_global_cleanup();

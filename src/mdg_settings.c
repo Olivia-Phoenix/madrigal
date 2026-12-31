@@ -217,7 +217,7 @@ static int mdg_key_known(const char *key)
 {
     static const char *const known[] = {
         "domain", "muc_domain", "listen", "cert", "key", "ca", "crl",
-        "auth_db", "madrigal_db", "db_sync", "log_level"
+        "auth_db", "madrigal_db", "db_sync", "log_level", "workers"
     };
     size_t i;
 
@@ -542,6 +542,28 @@ static int mdg_host_ok(const char *h, size_t n, int allow_colon)
     return 1;
 }
 
+static int mdg_parse_workers(const char *val, unsigned *out)
+{
+    unsigned value = 0;
+    size_t i;
+    size_t len = strlen(val);
+
+    if (len == 0 || len > 2) {
+        return -1;
+    }
+    for (i = 0; i < len; i++) {
+        if (val[i] < '0' || val[i] > '9') {
+            return -1;
+        }
+        value = value * 10u + (unsigned)(val[i] - '0');
+    }
+    if (value < 1u || value > MDG_WORKERS_MAX) {
+        return -1;
+    }
+    *out = value;
+    return 0;
+}
+
 static int mdg_parse_listen(const char *val, char host_out[MDG_LISTEN_HOST_MAX],
                             unsigned *port_out)
 {
@@ -619,6 +641,7 @@ int mdg_config_resolve(const mdg_settings *s, int for_server, mdg_config *out,
     cfg.listen_port = 5222u;
     cfg.db_sync = MDG_DB_SYNC_FULL;
     cfg.log_level = MDG_LOG_INFO;
+    cfg.workers = MDG_WORKERS_DEFAULT;
 
     domain = mdg_settings_get(s, "domain");
     auth_db = mdg_settings_get(s, "auth_db");
@@ -702,6 +725,14 @@ int mdg_config_resolve(const mdg_settings *s, int for_server, mdg_config *out,
     if (v) {
         if (mdg_log_level_parse(v, &cfg.log_level) != 0) {
             mdg_set_err(err, err_cap, "invalid log_level '%s'", v);
+            return -1;
+        }
+    }
+
+    v = mdg_settings_get(s, "workers");
+    if (v) {
+        if (mdg_parse_workers(v, &cfg.workers) != 0) {
+            mdg_set_err(err, err_cap, "invalid workers value '%s'", v);
             return -1;
         }
     }

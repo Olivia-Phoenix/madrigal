@@ -11,6 +11,8 @@
 #define MDG_LOCALPART_MAX 1024
 #define MDG_RESOURCE_MAX 1024
 #define MDG_JID_MAX 3073
+#define MDG_WORKERS_DEFAULT 1u
+#define MDG_WORKERS_MAX 64u
 
 /* Opaque key/value settings handle. The file loader is one source; future
  * sources (e.g. a database) can populate the same handle without changing
@@ -47,6 +49,7 @@ typedef struct {
     char madrigal_db[MDG_PATH_MAX];       /* "" when absent */
     mdg_db_sync db_sync;
     mdg_log_level log_level;
+    unsigned workers; /* 1 (default) = direct loop; >1 = worker/mailbox mode */
 } mdg_config;
 
 /* Validates and resolves the settings into a typed, immutable config.
