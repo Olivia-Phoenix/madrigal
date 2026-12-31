@@ -1684,13 +1684,27 @@ static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
         int rc;
 
         memset(&mout, 0, sizeof mout);
-        if (strcmp(root->local, "iq") == 0 && srv->worker_mode &&
-            srv->async && be->sender_conn != MDG_WM_CONN_NONE) {
+        if (srv->worker_mode && srv->async &&
+            be->sender_conn != MDG_WM_CONN_NONE &&
+            (strcmp(root->local, "iq") == 0 ||
+             strcmp(root->local, "presence") == 0 ||
+             strcmp(root->local, "message") == 0)) {
             int submitted = 0;
-            int h = mdg_muc_async_handle_iq(
-                srv->async, &srv->muc, be->sender_conn, session, root,
-                &mout, &submitted);
+            int h;
 
+            if (strcmp(root->local, "iq") == 0) {
+                h = mdg_muc_async_handle_iq(
+                    srv->async, &srv->muc, be->sender_conn, session, root,
+                    &mout, &submitted);
+            } else if (strcmp(root->local, "presence") == 0) {
+                h = mdg_muc_async_handle_presence(
+                    srv->async, &srv->muc, be->sender_conn, session, root,
+                    &mout, &submitted);
+            } else {
+                h = mdg_muc_async_handle_message(
+                    srv->async, &srv->muc, be->sender_conn, session, root,
+                    &mout, &submitted);
+            }
             if (h > 0) {
                 if (submitted) {
                     mdg_out_free(&mout);
@@ -1702,7 +1716,7 @@ static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
             }
             if (h < 0) {
                 mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                        "muc async iq handling failed");
+                        "muc async handling failed");
                 mdg_out_free(&mout);
                 return 0;
             }

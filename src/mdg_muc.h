@@ -230,6 +230,39 @@ int mdg_muc_session_leave_all(mdg_muc *m, const mdg_session *session,
                               mdg_out *out);
 void mdg_muc_shutdown(mdg_muc *m, mdg_out *out);
 
+/* Presence state-owner preparation plan shared by the async wrapper. SYNC
+ * means the caller should run the synchronous handler (validation error,
+ * read-only, nick change, or RAM-only active leave). */
+typedef enum {
+    MDG_MUC_PLAN_SYNC = 0,
+    MDG_MUC_PLAN_JOIN_CREATE,
+    MDG_MUC_PLAN_LEAVE_LOCKED,
+    MDG_MUC_PLAN_LEAVE_EMPTY,
+    MDG_MUC_PLAN_ERROR
+} mdg_muc_presence_plan_kind;
+
+typedef struct {
+    mdg_muc_presence_plan_kind kind;
+    char room[MDG_JID_MAX];
+    char to_full[MDG_JID_MAX];
+    char to_bare[MDG_JID_MAX];
+    char nick[MDG_RESOURCE_MAX];
+    char root_id[MDG_JID_MAX];
+    int has_root;
+    char archive[MDG_JID_MAX + 24];
+    uint64_t room_gen;
+    xmp_affiliation actor_aff;
+    xmp_role actor_role;
+    mdg_muc_config cfg;
+    int64_t now_ms;
+    int64_t lock_timeout_ms;
+    int send_self;
+} mdg_muc_presence_plan;
+
+int mdg_muc_prepare_presence(mdg_muc *m, const mdg_session *sender,
+                             const sp_node *root,
+                             mdg_muc_presence_plan *out, mdg_out *sync_out);
+
 /* Test-only hooks (defined only when madrigal_core is built with
  * MDG_TEST_HOOKS). */
 uint64_t mdg_muc_test_room_gen(const mdg_muc *m, const char *bare);

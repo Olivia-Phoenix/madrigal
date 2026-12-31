@@ -1,3 +1,7 @@
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
 #include "mdg_muc.h"
 
 #include "mdg_async.h"
@@ -7242,6 +7246,2082 @@ static void test_async_muc_config_continuation_semantics(void)
     }
 }
 
+/* ---- M3 async MUC join/leave/subject tests ----------------------------- */
+
+static void m3_set_env(const char *name, const char *value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value)
+        setenv(name, value, 1);
+    else
+        unsetenv(name);
+#endif
+}
+
+static void m3_gate_init(fixture *f, char *gate, size_t gate_cap,
+                         const char *op)
+{
+    CHECK(mdg_test_path_join(gate, gate_cap, f->dir, "m3_gate") == 0);
+    m3_set_env("MDG_TEST_ASYNC_GATE", gate);
+    m3_set_env("MDG_TEST_ASYNC_GATE_OP", op);
+}
+
+static void m3_gate_clear(const char *gate)
+{
+    char path[1024];
+
+    if (gate) {
+        if (snprintf(path, sizeof path, "%s.release", gate) <
+            (int)sizeof path)
+            remove(path);
+        if (snprintf(path, sizeof path, "%s.reached", gate) <
+            (int)sizeof path)
+            remove(path);
+        if (snprintf(path, sizeof path, "%s.fail", gate) <
+            (int)sizeof path)
+            remove(path);
+    }
+    m3_set_env("MDG_TEST_ASYNC_GATE", NULL);
+    m3_set_env("MDG_TEST_ASYNC_GATE_OP", NULL);
+}
+
+static int m3_file_exists(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+
+    if (!fp)
+        return 0;
+    fclose(fp);
+    return 1;
+}
+
+static int m3_gate_write(const char *gate, const char *suffix)
+{
+    char path[1024];
+
+    if (snprintf(path, sizeof path, "%s.%s", gate, suffix) >=
+        (int)sizeof path)
+        return -1;
+    return mdg_test_write_file(path, "1");
+}
+
+static int m3_wait_gate(muc_async_env *e, const char *gate,
+                        const char *suffix, int timeout_ms)
+{
+    char path[1024];
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    if (snprintf(path, sizeof path, "%s.%s", gate, suffix) >=
+        (int)sizeof path)
+        return 0;
+    for (;;) {
+        if (e && e->a)
+            mdg_async_poll(e->a);
+        if (m3_file_exists(path))
+            return 1;
+        if (xp_wall_ms() >= deadline)
+            return 0;
+        mdg_thread_sleep_ms(1);
+    }
+}
+
+static int submit_async_presence_xml(muc_async_env *e,
+                                     const mdg_session *sender,
+                                     const char *xml, mdg_out *sync_out,
+                                     int *submitted)
+{
+    sp_node *root = NULL;
+    int rc;
+
+    memset(sync_out, 0, sizeof *sync_out);
+    *submitted = 0;
+    if (mdg_sp_parse_stanza(xml, strlen(xml), &root) != MDG_SG_OK ||
+        !root) {
+        mdg_sp_free(root);
+        return -1;
+    }
+    rc = mdg_muc_async_handle_presence(
+        e->a, &e->f->muc, (mdg_conn_id)(uintptr_t)sender->conn, sender,
+        root, sync_out, submitted);
+    mdg_sp_free(root);
+    return rc;
+}
+
+static int submit_async_message_xml(muc_async_env *e,
+                                    const mdg_session *sender,
+                                    const char *xml, mdg_out *sync_out,
+                                    int *submitted)
+{
+    sp_node *root = NULL;
+    int rc;
+
+    memset(sync_out, 0, sizeof *sync_out);
+    *submitted = 0;
+    if (mdg_sp_parse_stanza(xml, strlen(xml), &root) != MDG_SG_OK ||
+        !root) {
+        mdg_sp_free(root);
+        return -1;
+    }
+    rc = mdg_muc_async_handle_message(
+        e->a, &e->f->muc, (mdg_conn_id)(uintptr_t)sender->conn, sender,
+        root, sync_out, submitted);
+    mdg_sp_free(root);
+    return rc;
+}
+
+static void run_sync_presence_capture(fixture *f,
+                                      const mdg_session *sender,
+                                      const char *xml, muc_capture *cap)
+{
+    mdg_out out;
+
+    memset(&out, 0, sizeof out);
+    CHECK(handle_presence(f, sender, xml, &out) == 0);
+    cap_append(f, cap, &out);
+    drop_out(&out);
+}
+
+static void run_async_presence_capture(muc_async_env *e,
+                                       const mdg_session *sender,
+                                       const char *xml, muc_capture *cap)
+{
+    mdg_out sync;
+    int submitted = 0;
+    int rc;
+
+    e->cap = cap;
+    e->current = (mdg_session *)(uintptr_t)sender;
+    rc = submit_async_presence_xml(e, sender, xml, &sync, &submitted);
+    CHECK(rc > 0);
+    if (rc > 0) {
+        if (submitted)
+            env_pump_done(e, 5000);
+        else
+            cap_append(e->f, cap, &sync);
+    }
+    mdg_out_free(&sync);
+}
+
+static void run_sync_message_capture(fixture *f,
+                                     const mdg_session *sender,
+                                     const char *xml, muc_capture *cap)
+{
+    mdg_out out;
+
+    memset(&out, 0, sizeof out);
+    CHECK(handle_message(f, sender, xml, &out) == 0);
+    cap_append(f, cap, &out);
+    drop_out(&out);
+}
+
+static void run_async_message_capture(muc_async_env *e,
+                                      const mdg_session *sender,
+                                      const char *xml, muc_capture *cap)
+{
+    mdg_out sync;
+    int submitted = 0;
+    int rc;
+
+    e->cap = cap;
+    e->current = (mdg_session *)(uintptr_t)sender;
+    rc = submit_async_message_xml(e, sender, xml, &sync, &submitted);
+    CHECK(rc > 0);
+    if (rc > 0) {
+        if (submitted)
+            env_pump_done(e, 5000);
+        else
+            cap_append(e->f, cap, &sync);
+    }
+    mdg_out_free(&sync);
+}
+
+static int m3_archive_rows(fixture *f, const char *room)
+{
+    char archive[1024];
+    xmp_archive_page page;
+    int count;
+
+    get_room_archive(f, room, archive, sizeof archive);
+    fetch_archive(f, archive, &page);
+    count = (int)page.count;
+    xmp_archive_page_free(&page);
+    return count;
+}
+
+static void m3_store_subject(fixture *f, const char *room, char *out,
+                             size_t cap)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_room r;
+    bool found = false;
+
+    memset(&r, 0, sizeof r);
+    if (out && cap)
+        out[0] = '\0';
+    xmp_error_clear(&err);
+    if (xmp_read_begin(f->store, &tx, &err) != XMP_OK || !tx)
+        return;
+    xmp_error_clear(&err);
+    CHECK(xmp_room_get(tx, room, &r, &found, &err) == XMP_OK);
+    CHECK(found);
+    if (found && r.subject && out && cap)
+        snprintf(out, cap, "%s", r.subject);
+    xmp_room_free(&r);
+    xmp_rollback(tx);
+}
+
+static void test_async_muc_m3_codecs(void)
+{
+    mdg_muc_cfg_request cr;
+    mdg_muc_leave_bg_request lr;
+    mdg_muc_leave_bg_response lresp;
+    mdg_muc_archive_async_request ar;
+    mdg_muc_archive_async_response arsp;
+    unsigned char *buf = malloc(MDG_ASYNC_MUC_CONFIG_REQUEST_CAP);
+    unsigned char *lbuf = malloc(MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP);
+    unsigned char *abuf = malloc(MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP);
+    unsigned char *tmp;
+    sp_node *root = NULL;
+    uint8_t *base = NULL;
+    size_t base_len = 0;
+    size_t need;
+    size_t packed;
+    size_t i;
+    uint32_t v;
+
+    CHECK(buf && lbuf && abuf);
+    if (!buf || !lbuf || !abuf) {
+        free(buf);
+        free(lbuf);
+        free(abuf);
+        return;
+    }
+    /* JOIN_CREATE request roundtrip and bounds. */
+    memset(&cr, 0, sizeof cr);
+    fill_cfg_req_common(&cr, MDG_MUC_SUB_JOIN_CREATE);
+    cr.archive[0] = '\0';
+    cr.room_gen = 0;
+    cr.now_ms = 123456;
+    cr.lock_timeout_ms = MDG_MUC_LOCK_TIMEOUT_MS;
+    snprintf(cr.actor_nick, sizeof cr.actor_nick, "%s", "n1");
+    test_fill_cfg(&cr.cfg, 0, 0);
+    need = mdg_muc_cfg_request_size(&cr);
+    CHECK(need > 0);
+    CHECK(mdg_muc_cfg_request_pack(buf, need, &cr, &packed) == 0 &&
+          packed == need);
+    {
+        mdg_muc_cfg_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_cfg_request_unpack(buf, need, &ur) == 0);
+        CHECK(ur.now_ms == 123456);
+        CHECK(ur.lock_timeout_ms == MDG_MUC_LOCK_TIMEOUT_MS);
+        CHECK(cfg_req_eq(&cr, &ur));
+        mdg_muc_cfg_request_free(&ur);
+    }
+    cr.lock_timeout_ms = 0;
+    CHECK(mdg_muc_cfg_request_size(&cr) == 0);
+    cr.lock_timeout_ms = 1;
+    cr.actor_nick[0] = '\0';
+    CHECK(mdg_muc_cfg_request_size(&cr) == 0);
+    cr.actor_nick[0] = 'n';
+    cr.archive[0] = 'x';
+    CHECK(mdg_muc_cfg_request_size(&cr) != 0);
+    cr.subop = MDG_MUC_SUB_ACTIVATE;
+    cr.now_ms = 0;
+    cr.lock_timeout_ms = 0;
+    CHECK(mdg_muc_cfg_request_size(&cr) != 0);
+    cr.archive[0] = '\0';
+    CHECK(mdg_muc_cfg_request_size(&cr) == 0);
+
+    /* LEAVE_BG request/response roundtrip and corrupt bounds. */
+    for (i = MDG_MUC_LEAVE_CLIENT_EMPTY;
+         i <= MDG_MUC_LEAVE_COMPENSATE; i++) {
+        mdg_muc_leave_bg_request ur;
+
+        memset(&lr, 0, sizeof lr);
+        lr.mode = (uint8_t)i;
+        lr.send_self = i == MDG_MUC_LEAVE_CLIENT_EMPTY ? 1 : 0;
+        snprintf(lr.room, sizeof lr.room, "%s",
+                 "leave@conference.example.test");
+        snprintf(lr.archive, sizeof lr.archive, "%s",
+                 "leave@conference.example.test#1");
+        lr.room_gen = 4;
+        snprintf(lr.leaver_bare, sizeof lr.leaver_bare, "%s",
+                 "alice@example.test");
+        snprintf(lr.leaver_full, sizeof lr.leaver_full, "%s",
+                 "alice@example.test/r1");
+        snprintf(lr.nick, sizeof lr.nick, "%s", "n1");
+        lr.aff = XMP_AFF_OWNER;
+        lr.role = XMP_ROLE_MODERATOR;
+        lr.chain_flags = (uint8_t)(i & 1);
+        need = mdg_muc_leave_bg_request_size(&lr);
+        CHECK(need > 0);
+        CHECK(mdg_muc_leave_bg_request_pack(lbuf, need, &lr, &packed) == 0 &&
+              packed == need);
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_leave_bg_request_unpack(lbuf, need, &ur) == 0);
+        CHECK(ur.mode == lr.mode && ur.send_self == lr.send_self &&
+              ur.chain_flags == lr.chain_flags &&
+              ur.room_gen == lr.room_gen && ur.aff == lr.aff &&
+              ur.role == lr.role &&
+              strcmp(ur.room, lr.room) == 0 &&
+              strcmp(ur.archive, lr.archive) == 0 &&
+              strcmp(ur.leaver_bare, lr.leaver_bare) == 0 &&
+              strcmp(ur.leaver_full, lr.leaver_full) == 0 &&
+              strcmp(ur.nick, lr.nick) == 0);
+        mdg_muc_leave_bg_request_free(&ur);
+    }
+    need = mdg_muc_leave_bg_request_size(&lr);
+    tmp = malloc(need + 2);
+    CHECK(tmp != NULL);
+    if (tmp) {
+        CHECK(mdg_muc_leave_bg_request_pack(lbuf, need, &lr, &packed) == 0);
+        for (i = 0; i < need; i++)
+            CHECK(mdg_muc_leave_bg_request_unpack(lbuf, i, &lr) != 0);
+        memcpy(tmp, lbuf, need);
+        tmp[need] = 0;
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need + 1, &lr) != 0);
+        memcpy(tmp, lbuf, need);
+        v = 2;
+        memcpy(tmp, &v, sizeof v);
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need, &lr) != 0);
+        memcpy(tmp, lbuf, need);
+        v = 9;
+        memcpy(tmp + 4, &v, sizeof v);
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need, &lr) != 0);
+        memcpy(tmp, lbuf, need);
+        v = 1;
+        memcpy(tmp + 12, &v, sizeof v);
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need, &lr) != 0);
+        memcpy(tmp, lbuf, need);
+        v = 2;
+        memcpy(tmp + 8, &v, sizeof v);
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need, &lr) != 0);
+        memcpy(tmp, lbuf, need);
+        v = 256;
+        memcpy(tmp + 16, &v, sizeof v);
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need, &lr) != 0);
+        free(tmp);
+    }
+    memset(&lr, 0, sizeof lr);
+    lr.mode = MDG_MUC_LEAVE_CLIENT_EMPTY;
+    lr.send_self = 1;
+    snprintf(lr.room, sizeof lr.room, "%s", "leave@conference.example.test");
+    snprintf(lr.archive, sizeof lr.archive, "%s",
+             "leave@conference.example.test#1");
+    snprintf(lr.leaver_bare, sizeof lr.leaver_bare, "%s",
+             "alice@example.test");
+    snprintf(lr.leaver_full, sizeof lr.leaver_full, "%s",
+             "alice@example.test/r1");
+    CHECK(mdg_muc_leave_bg_request_size(&lr) != 0);
+    lr.archive[0] = '\0';
+    CHECK(mdg_muc_leave_bg_request_size(&lr) == 0);
+    lr.archive[0] = 'x';
+    lr.reserved = 1;
+    CHECK(mdg_muc_leave_bg_request_size(&lr) == 0);
+    lr.reserved = 0;
+    lr.leaver_full[0] = '\0';
+    CHECK(mdg_muc_leave_bg_request_size(&lr) == 0);
+    memset(&lresp, 0, sizeof lresp);
+    lresp.outcome = MDG_MUC_OP_OK;
+    lresp.flags = MDG_MUC_LEAVE_BG_RESP_FLAG_DESTROYED;
+    need = mdg_muc_leave_bg_response_size(&lresp);
+    CHECK(need == 16);
+    CHECK(mdg_muc_leave_bg_response_pack(lbuf, need, &lresp, &packed) == 0);
+    {
+        mdg_muc_leave_bg_response ur;
+
+        CHECK(mdg_muc_leave_bg_response_unpack(lbuf, need, &ur) == 0);
+        CHECK(ur.outcome == MDG_MUC_OP_OK &&
+              ur.flags == MDG_MUC_LEAVE_BG_RESP_FLAG_DESTROYED);
+    }
+    CHECK(mdg_muc_leave_bg_response_unpack(lbuf, need - 1, &lresp) != 0);
+    lresp.flags = 0x80;
+    CHECK(mdg_muc_leave_bg_response_size(&lresp) == 0);
+
+    /* SUBJECT archive request/response roundtrip and bounds. */
+    CHECK(mdg_sp_parse_stanza(
+              "<message xmlns='jabber:client' type='groupchat' id='s1'>"
+              "<subject>Hello</subject></message>",
+              strlen("<message xmlns='jabber:client' type='groupchat' "
+                     "id='s1'><subject>Hello</subject></message>"),
+              &root) == MDG_SG_OK &&
+          root);
+    CHECK(mdg_muc_build_groupchat_base(
+              root, "subj@conference.example.test/n1", 1,
+              XMP_AFF_MEMBER, XMP_ROLE_PARTICIPANT,
+              "alice@example.test/r1", &base, &base_len) == 0);
+    mdg_sp_free(root);
+    memset(&ar, 0, sizeof ar);
+    ar.subop = MDG_MUC_SUB_SUBJECT;
+    snprintf(ar.room, sizeof ar.room, "%s",
+             "subj@conference.example.test");
+    snprintf(ar.archive, sizeof ar.archive, "%s",
+             "subj@conference.example.test#1");
+    ar.room_gen = 2;
+    snprintf(ar.sender_bare, sizeof ar.sender_bare, "%s",
+             "alice@example.test");
+    ar.whois_anyone = 1;
+    ar.ts = 123456789;
+    ar.base_blob = base;
+    ar.base_len = base_len;
+    snprintf(ar.subject, sizeof ar.subject, "%s", "Hello");
+    need = mdg_muc_archive_async_request_size(&ar);
+    CHECK(need > 0);
+    CHECK(mdg_muc_archive_async_request_pack(abuf, need, &ar, &packed) ==
+              0 &&
+          packed == need);
+    {
+        mdg_muc_archive_async_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_archive_async_request_unpack(abuf, need, &ur) == 0);
+        CHECK(ur.subop == MDG_MUC_SUB_SUBJECT && ur.whois_anyone == 1 &&
+              ur.ts == 123456789 && ur.room_gen == 2 &&
+              ur.base_len == base_len &&
+              memcmp(ur.base_blob, base, base_len) == 0 &&
+              strcmp(ur.room, ar.room) == 0 &&
+              strcmp(ur.archive, ar.archive) == 0 &&
+              strcmp(ur.sender_bare, ar.sender_bare) == 0 &&
+              strcmp(ur.subject, ar.subject) == 0);
+        mdg_muc_archive_async_request_free(&ur);
+    }
+    tmp = malloc(need + 2);
+    CHECK(tmp != NULL);
+    if (tmp) {
+        for (i = 0; i < need; i++) {
+            mdg_muc_archive_async_request ur;
+
+            CHECK(mdg_muc_archive_async_request_unpack(abuf, i, &ur) != 0);
+            mdg_muc_archive_async_request_free(&ur);
+        }
+        memcpy(tmp, abuf, need);
+        tmp[need] = 0;
+        {
+            mdg_muc_archive_async_request ur;
+
+            CHECK(mdg_muc_archive_async_request_unpack(tmp, need + 1,
+                                                       &ur) != 0);
+            mdg_muc_archive_async_request_free(&ur);
+        }
+        memcpy(tmp, abuf, need);
+        v = 2;
+        memcpy(tmp, &v, sizeof v);
+        {
+            mdg_muc_archive_async_request ur;
+
+            CHECK(mdg_muc_archive_async_request_unpack(tmp, need, &ur) !=
+                  0);
+            mdg_muc_archive_async_request_free(&ur);
+        }
+        free(tmp);
+    }
+    {
+        mdg_muc_archive_async_request bad = ar;
+        mdg_muc_archive_async_request ur;
+
+        bad.subop = MDG_MUC_SUB_ACTIVATE;
+        CHECK(mdg_muc_archive_async_request_size(&bad) == 0);
+        bad = ar;
+        bad.whois_anyone = 2;
+        CHECK(mdg_muc_archive_async_request_size(&bad) == 0);
+        bad = ar;
+        bad.room[0] = '@';
+        CHECK(mdg_muc_archive_async_request_size(&bad) == 0);
+        bad = ar;
+        bad.base_len = 0;
+        CHECK(mdg_muc_archive_async_request_size(&bad) == 0);
+        bad = ar;
+        memset(bad.subject, 'a', MDG_MUC_TEXT_MAX + 1);
+        CHECK(mdg_muc_archive_async_request_size(&bad) == 0);
+        bad = ar;
+        bad.ts = -1;
+        CHECK(mdg_muc_archive_async_request_size(&bad) == 0);
+        bad = ar;
+        bad.archive[0] = '\0';
+        CHECK(mdg_muc_archive_async_request_size(&bad) == 0);
+        bad = ar;
+        bad.sender_bare[0] = '\0';
+        CHECK(mdg_muc_archive_async_request_size(&bad) == 0);
+        memset(&ur, 0, sizeof ur);
+    }
+    mdg_muc_archive_async_request_free(&ar);
+    memset(&arsp, 0, sizeof arsp);
+    arsp.outcome = MDG_MUC_OP_OK;
+    snprintf(arsp.room_uid, sizeof arsp.room_uid, "%s",
+             "11111111-2222-3333-4444-555555555555");
+    arsp.changed = 1;
+    need = mdg_muc_archive_async_response_size(&arsp);
+    CHECK(need > 0);
+    CHECK(mdg_muc_archive_async_response_pack(abuf, need, &arsp, &packed) ==
+              0 &&
+          packed == need);
+    {
+        mdg_muc_archive_async_response ur;
+
+        CHECK(mdg_muc_archive_async_response_unpack(abuf, need, &ur) == 0);
+        CHECK(ur.outcome == MDG_MUC_OP_OK && ur.changed == 1 &&
+              strcmp(ur.room_uid, arsp.room_uid) == 0);
+    }
+    {
+        mdg_muc_archive_async_response ur;
+
+        CHECK(mdg_muc_archive_async_response_unpack(abuf, need - 1, &ur) !=
+              0);
+    }
+    arsp.outcome = MDG_MUC_OP_STORE_FAILURE;
+    CHECK(mdg_muc_archive_async_response_size(&arsp) == 0);
+    arsp.room_uid[0] = '\0';
+    CHECK(mdg_muc_archive_async_response_size(&arsp) != 0);
+    free(buf);
+    free(lbuf);
+    free(abuf);
+}
+
+static void cap_mask_ids(unsigned char *bytes, size_t len)
+{
+    size_t i = 0;
+
+    while (i + 4u <= len) {
+        char quote;
+
+        if (memcmp(bytes + i, "id='", 4) == 0)
+            quote = '\'';
+        else if (memcmp(bytes + i, "id=\"", 4) == 0)
+            quote = '"';
+        else {
+            i++;
+            continue;
+        }
+        i += 4u;
+        while (i < len && bytes[i] != (unsigned char)quote) {
+            bytes[i] = '*';
+            i++;
+        }
+        if (i < len)
+            i++;
+    }
+}
+
+static int cap_equal_mask_id(const muc_capture *a, const muc_capture *b)
+{
+    size_t i;
+
+    if (a->count != b->count)
+        return 0;
+    for (i = 0; i < a->count; i++) {
+        unsigned char *ab;
+        unsigned char *bb;
+        int same;
+
+        if (strcmp(a->items[i].label, b->items[i].label) != 0 ||
+            a->items[i].len != b->items[i].len)
+            return 0;
+        ab = (unsigned char *)malloc(a->items[i].len + 1u);
+        bb = (unsigned char *)malloc(b->items[i].len + 1u);
+        if (!ab || !bb) {
+            free(ab);
+            free(bb);
+            return 0;
+        }
+        memcpy(ab, a->items[i].bytes, a->items[i].len);
+        memcpy(bb, b->items[i].bytes, b->items[i].len);
+        cap_mask_ids(ab, a->items[i].len);
+        cap_mask_ids(bb, b->items[i].len);
+        same = memcmp(ab, bb, a->items[i].len) == 0;
+        free(ab);
+        free(bb);
+        if (!same)
+            return 0;
+    }
+    return 1;
+}
+
+static void test_async_muc_join_leave_subject_parity(void)
+{
+    fixture fs;
+    fixture fa;
+    muc_capture cs;
+    muc_capture ca;
+    muc_async_env ea;
+    mdg_out out;
+    char xml[1024];
+    bool found = false;
+    const char *room = "joinpar@conference.example.test";
+
+    /* New room creation parity. */
+    memset(&fs, 0, sizeof fs);
+    memset(&fa, 0, sizeof fa);
+    memset(&ea, 0, sizeof ea);
+    memset(&cs, 0, sizeof cs);
+    memset(&ca, 0, sizeof ca);
+    if (fixture_init(&fs) == 0 && fixture_init(&fa) == 0 &&
+        env_init(&ea, &fa, &ca) == 0) {
+        snprintf(xml, sizeof xml,
+                 "<presence id='j1' to='%s/n1'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 room);
+        run_sync_presence_capture(&fs, &fs.alice_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.alice_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(mdg_muc_room_exists(&fs.muc, room) == 1);
+        CHECK(mdg_muc_room_exists(&fa.muc, room) == 1);
+        CHECK(mdg_muc_occupant_count(&fa.muc, room) == 1);
+        CHECK(store_room_exists(fs.store, room, &found) == 0 && found);
+        found = false;
+        CHECK(store_room_exists(fa.store, room, &found) == 0 && found);
+    }
+    cap_reset(&cs);
+    cap_reset(&ca);
+    env_destroy(&ea);
+    fixture_destroy(&fs);
+    fixture_destroy(&fa);
+
+    /* Existing active join and locked resync parity. */
+    memset(&fs, 0, sizeof fs);
+    memset(&fa, 0, sizeof fa);
+    memset(&ea, 0, sizeof ea);
+    memset(&cs, 0, sizeof cs);
+    memset(&ca, 0, sizeof ca);
+    if (fixture_init(&fs) == 0 && fixture_init(&fa) == 0 &&
+        env_init(&ea, &fa, &ca) == 0) {
+        setup_active_persistent(&fs, room, 0);
+        setup_active_persistent(&fa, room, 0);
+        snprintf(xml, sizeof xml,
+                 "<presence id='j2' to='%s/n2'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 room);
+        run_sync_presence_capture(&fs, &fs.bob_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.bob_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(mdg_muc_occupant_count(&fa.muc, room) == 2);
+        cap_reset(&cs);
+        cap_reset(&ca);
+
+        snprintf(xml, sizeof xml,
+                 "<presence id='j3' to='%s/n1'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 "lockedres@conference.example.test");
+        join_ok(&fs, &fs.alice_r1, "lockedres@conference.example.test",
+                "n1", &out);
+        drop_out(&out);
+        join_ok(&fa, &fa.alice_r1, "lockedres@conference.example.test",
+                "n1", &out);
+        drop_out(&out);
+        run_sync_presence_capture(&fs, &fs.alice_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.alice_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+    }
+    cap_reset(&cs);
+    cap_reset(&ca);
+    env_destroy(&ea);
+    fixture_destroy(&fs);
+    fixture_destroy(&fa);
+
+    /* Reserved nick precedence parity. */
+    memset(&fs, 0, sizeof fs);
+    memset(&fa, 0, sizeof fa);
+    memset(&ea, 0, sizeof ea);
+    memset(&cs, 0, sizeof cs);
+    memset(&ca, 0, sizeof ca);
+    if (fixture_init(&fs) == 0 && fixture_init(&fa) == 0 &&
+        env_init(&ea, &fa, &ca) == 0) {
+        join_ok(&fs, &fs.alice_r1, room, "n1", &out);
+        drop_out(&out);
+        join_ok(&fa, &fa.alice_r1, room, "n1", &out);
+        drop_out(&out);
+        {
+            char iqxml[1024];
+
+            submit_owner_iq(iqxml, sizeof iqxml, "i1", room,
+                            MUC_FORM_TYPE
+                            "<field var='muc#roomconfig_persistentroom'>"
+                            "<value>1</value></field>");
+            CHECK(handle_iq(&fs, &fs.alice_r1, iqxml, &out) == 0);
+            drop_out(&out);
+            CHECK(handle_iq(&fa, &fa.alice_r1, iqxml, &out) == 0);
+            drop_out(&out);
+        }
+        store_set_aff(&fs, room, "carol@example.test", XMP_AFF_MEMBER,
+                      XMP_NICK_SET, "Reserved");
+        store_set_aff(&fa, room, "carol@example.test", XMP_AFF_MEMBER,
+                      XMP_NICK_SET, "Reserved");
+        snprintf(xml, sizeof xml,
+                 "<presence to='%s/Other'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 room);
+        run_sync_presence_capture(&fs, &fs.carol_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.carol_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(cap_bytes_contains(&ca, 0, "not-acceptable"));
+        cap_reset(&cs);
+        cap_reset(&ca);
+        snprintf(xml, sizeof xml,
+                 "<presence to='%s/Reserved'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 room);
+        run_sync_presence_capture(&fs, &fs.bob_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.bob_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(cap_bytes_contains(&ca, 0, "conflict"));
+        CHECK(mdg_muc_occupant_count(&fa.muc, room) == 1);
+        cap_reset(&cs);
+        cap_reset(&ca);
+
+        /* Locked leave parity. */
+        snprintf(xml, sizeof xml,
+                 "<presence type='unavailable' to='%s/n1'/>",
+                 "lockpar@conference.example.test");
+        join_ok(&fs, &fs.alice_r1, "lockpar@conference.example.test",
+                "n1", &out);
+        drop_out(&out);
+        join_ok(&fa, &fa.alice_r1, "lockpar@conference.example.test",
+                "n1", &out);
+        drop_out(&out);
+        run_sync_presence_capture(&fs, &fs.alice_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.alice_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(mdg_muc_room_exists(&fa.muc,
+                                  "lockpar@conference.example.test") == 0);
+        cap_reset(&cs);
+        cap_reset(&ca);
+
+        /* Active non-persistent last-member leave parity. */
+        snprintf(xml, sizeof xml,
+                 "<presence type='unavailable' to='%s/n1'/>",
+                 "emptypar@conference.example.test");
+        join_ok(&fs, &fs.alice_r1, "emptypar@conference.example.test", "n1",
+                &out);
+        drop_out(&out);
+        join_ok(&fa, &fa.alice_r1, "emptypar@conference.example.test", "n1",
+                &out);
+        drop_out(&out);
+        {
+            char iqxml[1024];
+
+            snprintf(iqxml, sizeof iqxml,
+                     "<iq type='set' id='i1' "
+                     "to='emptypar@conference.example.test'>"
+                     "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                     "<x xmlns='jabber:x:data' type='submit'/></query></iq>");
+            CHECK(handle_iq(&fs, &fs.alice_r1, iqxml, &out) == 0);
+            drop_out(&out);
+            CHECK(handle_iq(&fa, &fa.alice_r1, iqxml, &out) == 0);
+            drop_out(&out);
+        }
+        run_sync_presence_capture(&fs, &fs.alice_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.alice_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(mdg_muc_room_exists(&fa.muc,
+                                  "emptypar@conference.example.test") == 0);
+        cap_reset(&cs);
+        cap_reset(&ca);
+
+        /* Subject change and unchanged-subject parity. */
+        {
+            const char *sroom = "subjpar@conference.example.test";
+
+            setup_active_persistent(&fs, sroom, 0);
+            setup_active_persistent(&fa, sroom, 0);
+            snprintf(xml, sizeof xml,
+                     "<message to='%s' type='groupchat' id='s1'>"
+                     "<subject>Hello</subject></message>",
+                     sroom);
+            run_sync_message_capture(&fs, &fs.alice_r1, xml, &cs);
+            run_async_message_capture(&ea, &fa.alice_r1, xml, &ca);
+            CHECK(cap_equal_mask_id(&cs, &ca));
+            {
+                mdg_muc_room_view vs;
+                mdg_muc_room_view va;
+                char subj_s[128];
+                char subj_a[128];
+
+                memset(&vs, 0, sizeof vs);
+                memset(&va, 0, sizeof va);
+                CHECK(mdg_muc_room_view_get(&fs.muc, sroom, &vs) == 1);
+                CHECK(mdg_muc_room_view_get(&fa.muc, sroom, &va) == 1);
+                CHECK_STR(vs.subject, "Hello");
+                CHECK_STR(va.subject, "Hello");
+                m3_store_subject(&fs, sroom, subj_s, sizeof subj_s);
+                m3_store_subject(&fa, sroom, subj_a, sizeof subj_a);
+                CHECK_STR(subj_s, "Hello");
+                CHECK_STR(subj_a, "Hello");
+                CHECK(m3_archive_rows(&fs, sroom) == 1);
+                CHECK(m3_archive_rows(&fa, sroom) == 1);
+            }
+            cap_reset(&cs);
+            cap_reset(&ca);
+            snprintf(xml, sizeof xml,
+                     "<message to='%s' type='groupchat' id='s2'>"
+                     "<subject>Hello</subject></message>",
+                     sroom);
+            run_sync_message_capture(&fs, &fs.alice_r1, xml, &cs);
+            run_async_message_capture(&ea, &fa.alice_r1, xml, &ca);
+            CHECK(cap_equal_mask_id(&cs, &ca));
+            CHECK(m3_archive_rows(&fs, sroom) == 2);
+            CHECK(m3_archive_rows(&fa, sroom) == 2);
+        }
+    }
+    cap_reset(&cs);
+    cap_reset(&ca);
+    env_destroy(&ea);
+    fixture_destroy(&fs);
+    fixture_destroy(&fa);
+}
+
+static void test_async_muc_m3_edges(void)
+{
+    fixture f;
+    muc_capture cap;
+    muc_async_env e;
+    char gate[1024];
+    char xml[1024];
+    mdg_out out;
+
+    /* Join timeout late: timeout error once, room applied, self suppressed. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        m3_gate_init(&f, gate, sizeof gate, "muc_join");
+        snprintf(xml, sizeof xml,
+                 "<presence id='jt1' to='%s/n1'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 "jointimeout@conference.example.test");
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        CHECK(submit_async_presence_xml(&e, &f.alice_r1, xml, &out,
+                                        &(int){0}) > 0);
+        mdg_out_free(&out);
+        CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+        mdg_async_test_expire_pending(e.a);
+        mdg_async_poll(e.a);
+        CHECK(cap.count == 1 &&
+              cap_bytes_contains(&cap, 0, "internal-server-error"));
+        CHECK(m3_gate_write(gate, "release") == 0);
+        env_pump_done(&e, 5000);
+        CHECK(cap.count == 1);
+        CHECK(mdg_muc_room_exists(&f.muc,
+                                  "jointimeout@conference.example.test") ==
+              1);
+        CHECK(mdg_muc_occupant_count(
+                  &f.muc, "jointimeout@conference.example.test") == 1);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Detached new-room join submits compensation destroy, no RAM/output. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        bool found = true;
+
+        m3_gate_init(&f, gate, sizeof gate, "muc_join");
+        snprintf(xml, sizeof xml,
+                 "<presence id='jc1' to='%s/n1'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 "joincomp@conference.example.test");
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        {
+            int submitted = 0;
+
+            CHECK(submit_async_presence_xml(&e, &f.alice_r1, xml, &out,
+                                            &submitted) > 0);
+            CHECK(submitted == 1);
+            mdg_out_free(&out);
+        }
+        CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+        e.conn_current = 0;
+        e.current = NULL;
+        CHECK(m3_gate_write(gate, "release") == 0);
+        env_pump_done(&e, 5000);
+        CHECK(cap.count == 0);
+        CHECK(mdg_muc_room_exists(&f.muc,
+                                  "joincomp@conference.example.test") == 0);
+        CHECK(store_room_exists(f.store,
+                                "joincomp@conference.example.test",
+                                &found) == 0);
+        CHECK(!found);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Join gate failure rollback maps presence wait/internal, no room. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        bool found = true;
+
+        m3_gate_init(&f, gate, sizeof gate, "muc_join");
+        CHECK(m3_gate_write(gate, "release") == 0);
+        CHECK(m3_gate_write(gate, "fail") == 0);
+        snprintf(xml, sizeof xml,
+                 "<presence to='%s/n1'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 "joinfail@conference.example.test");
+        run_async_presence_capture(&e, &f.alice_r1, xml, &cap);
+        CHECK(cap.count == 1 &&
+              cap_bytes_contains(&cap, 0, "internal-server-error"));
+        CHECK(mdg_muc_room_exists(&f.muc,
+                                  "joinfail@conference.example.test") == 0);
+        CHECK(store_room_exists(f.store,
+                                "joinfail@conference.example.test",
+                                &found) == 0 &&
+              !found);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Locked leave timeout late: error once, release drops room, no duplicate
+     * destroy presence. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        m3_gate_init(&f, gate, sizeof gate, "muc_leave");
+        join_ok(&f, &f.alice_r1, "lvtimeout@conference.example.test", "n1",
+                &out);
+        drop_out(&out);
+        snprintf(xml, sizeof xml,
+                 "<presence type='unavailable' "
+                 "to='lvtimeout@conference.example.test/n1'/>");
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        {
+            int submitted = 0;
+
+            CHECK(submit_async_presence_xml(&e, &f.alice_r1, xml, &out,
+                                            &submitted) > 0);
+            CHECK(submitted == 1);
+            mdg_out_free(&out);
+        }
+        CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+        mdg_async_test_expire_pending(e.a);
+        mdg_async_poll(e.a);
+        CHECK(cap.count == 1 &&
+              cap_bytes_contains(&cap, 0, "internal-server-error"));
+        CHECK(m3_gate_write(gate, "release") == 0);
+        env_pump_done(&e, 5000);
+        CHECK(cap.count == 1);
+        CHECK(mdg_muc_room_exists(&f.muc,
+                                  "lvtimeout@conference.example.test") == 0);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Locked leave failure rollback keeps room and emits presence error. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        m3_gate_init(&f, gate, sizeof gate, "muc_leave");
+        join_ok(&f, &f.alice_r1, "lvfail@conference.example.test", "n1",
+                &out);
+        drop_out(&out);
+        CHECK(m3_gate_write(gate, "release") == 0);
+        CHECK(m3_gate_write(gate, "fail") == 0);
+        snprintf(xml, sizeof xml,
+                 "<presence type='unavailable' "
+                 "to='lvfail@conference.example.test/n1'/>");
+        run_async_presence_capture(&e, &f.alice_r1, xml, &cap);
+        CHECK(cap.count == 1 &&
+              cap_bytes_contains(&cap, 0, "internal-server-error"));
+        CHECK(mdg_muc_room_exists(&f.muc,
+                                  "lvfail@conference.example.test") == 1);
+        CHECK(mdg_muc_occupant_count(
+                  &f.muc, "lvfail@conference.example.test") == 1);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Active-empty leave failure still drops RAM room and emits self 110. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        bool found = false;
+
+        m3_gate_init(&f, gate, sizeof gate, "muc_leave_bg");
+        join_ok(&f, &f.alice_r1, "empfail@conference.example.test", "n1",
+                &out);
+        drop_out(&out);
+        CHECK(handle_iq(&f, &f.alice_r1,
+                        "<iq type='set' id='e0' "
+                        "to='empfail@conference.example.test'>"
+                        "<query "
+                        "xmlns='http://jabber.org/protocol/muc#owner'>"
+                        "<x xmlns='jabber:x:data' type='submit'/></query>"
+                        "</iq>",
+                        &out) == 0);
+        drop_out(&out);
+        CHECK(m3_gate_write(gate, "release") == 0);
+        CHECK(m3_gate_write(gate, "fail") == 0);
+        snprintf(xml, sizeof xml,
+                 "<presence type='unavailable' "
+                 "to='empfail@conference.example.test/n1'/>");
+        run_async_presence_capture(&e, &f.alice_r1, xml, &cap);
+        CHECK(cap.count == 1);
+        CHECK(mdg_muc_room_exists(&f.muc,
+                                  "empfail@conference.example.test") == 0);
+        CHECK(store_room_exists(f.store,
+                                "empfail@conference.example.test",
+                                &found) == 0 &&
+              found);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Subject rollback failure keeps old subject/archive/no broadcast. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        const char *sroom = "subjfail@conference.example.test";
+        char subj[64];
+        mdg_muc_room_view view;
+
+        m3_gate_init(&f, gate, sizeof gate, "muc_subject");
+        setup_active_persistent(&f, sroom, 0);
+        snprintf(xml, sizeof xml,
+                 "<message to='%s' type='groupchat' id='s0'>"
+                 "<subject>Old</subject></message>",
+                 sroom);
+        CHECK(handle_message(&f, &f.alice_r1, xml, &out) == 0);
+        drop_out(&out);
+        CHECK(m3_gate_write(gate, "release") == 0);
+        CHECK(m3_gate_write(gate, "fail") == 0);
+        snprintf(xml, sizeof xml,
+                 "<message to='%s' type='groupchat' id='sf'>"
+                 "<subject>New</subject></message>",
+                 sroom);
+        run_async_message_capture(&e, &f.alice_r1, xml, &cap);
+        CHECK(cap.count == 1 &&
+              cap_bytes_contains(&cap, 0, "internal-server-error"));
+        memset(&view, 0, sizeof view);
+        CHECK(mdg_muc_room_view_get(&f.muc, sroom, &view) == 1);
+        CHECK_STR(view.subject, "Old");
+        m3_store_subject(&f, sroom, subj, sizeof subj);
+        CHECK_STR(subj, "Old");
+        CHECK(m3_archive_rows(&f, sroom) == 1);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Subject timeout late: one error, broadcast to other occupants only,
+     * RAM/DB updated. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        const char *sroom = "subjtimeout@conference.example.test";
+        char subj[64];
+        mdg_muc_room_view view;
+
+        m3_gate_init(&f, gate, sizeof gate, "muc_subject");
+        setup_active_persistent(&f, sroom, 0);
+        snprintf(xml, sizeof xml,
+                 "<message to='%s' type='groupchat' id='st0'>"
+                 "<subject>Old</subject></message>",
+                 sroom);
+        CHECK(handle_message(&f, &f.alice_r1, xml, &out) == 0);
+        drop_out(&out);
+        snprintf(xml, sizeof xml,
+                 "<message to='%s' type='groupchat' id='st1'>"
+                 "<subject>New</subject></message>",
+                 sroom);
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        {
+            int submitted = 0;
+
+            CHECK(submit_async_message_xml(&e, &f.alice_r1, xml, &out,
+                                           &submitted) > 0);
+            CHECK(submitted == 1);
+            mdg_out_free(&out);
+        }
+        CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+        mdg_async_test_expire_pending(e.a);
+        mdg_async_poll(e.a);
+        CHECK(cap.count == 1 &&
+              cap_bytes_contains(&cap, 0, "internal-server-error"));
+        CHECK(m3_gate_write(gate, "release") == 0);
+        env_pump_done(&e, 5000);
+        CHECK(cap.count == 2);
+        if (cap.count == 2) {
+            CHECK_STR(cap.items[1].label, "bob");
+            CHECK(cap_bytes_contains(&cap, 1, "New"));
+        }
+        memset(&view, 0, sizeof view);
+        CHECK(mdg_muc_room_view_get(&f.muc, sroom, &view) == 1);
+        CHECK_STR(view.subject, "New");
+        m3_store_subject(&f, sroom, subj, sizeof subj);
+        CHECK_STR(subj, "New");
+        CHECK(m3_archive_rows(&f, sroom) == 2);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Subject stale generation drops RAM broadcast and emits stale error. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        const char *sroom = "subjstale@conference.example.test";
+        mdg_muc_room_view view;
+
+        m3_gate_init(&f, gate, sizeof gate, "muc_subject");
+        setup_active_persistent(&f, sroom, 0);
+        snprintf(xml, sizeof xml,
+                 "<message to='%s' type='groupchat' id='sst0'>"
+                 "<subject>Old</subject></message>",
+                 sroom);
+        CHECK(handle_message(&f, &f.alice_r1, xml, &out) == 0);
+        drop_out(&out);
+        snprintf(xml, sizeof xml,
+                 "<message to='%s' type='groupchat' id='sst1'>"
+                 "<subject>New</subject></message>",
+                 sroom);
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        {
+            int submitted = 0;
+
+            CHECK(submit_async_message_xml(&e, &f.alice_r1, xml, &out,
+                                           &submitted) > 0);
+            CHECK(submitted == 1);
+            mdg_out_free(&out);
+        }
+        CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+        CHECK(mdg_muc_test_bump_room_gen(&f.muc, sroom) == 0);
+        CHECK(m3_gate_write(gate, "release") == 0);
+        env_pump_done(&e, 5000);
+        CHECK(cap.count == 1 &&
+              cap_bytes_contains(&cap, 0, "not-acceptable"));
+        memset(&view, 0, sizeof view);
+        CHECK(mdg_muc_room_view_get(&f.muc, sroom, &view) == 1);
+        CHECK_STR(view.subject, "Old");
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+}
+
+
+/* ---- M3 additional codec bounds and edge tests -------------------------- */
+
+static void test_async_muc_m3_codec_bounds(void)
+{
+    mdg_muc_cfg_request jr;
+    mdg_muc_leave_bg_request lr;
+    mdg_muc_leave_bg_response lresp;
+    mdg_muc_archive_async_request ar;
+    mdg_muc_archive_async_response arsp;
+    unsigned char *buf;
+    unsigned char *tmp;
+    size_t need;
+    size_t packed;
+    size_t i;
+    uint32_t v;
+
+    buf = (unsigned char *)malloc(MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP);
+    tmp = (unsigned char *)malloc(MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP + 2u);
+    CHECK(buf && tmp);
+    if (!buf || !tmp) {
+        free(buf);
+        free(tmp);
+        return;
+    }
+    fill_cfg_req_common(&jr, MDG_MUC_SUB_JOIN_CREATE);
+    jr.archive[0] = '\0';
+    jr.room_gen = 0;
+    jr.now_ms = 7;
+    jr.lock_timeout_ms = MDG_MUC_LOCK_TIMEOUT_MS;
+    need = mdg_muc_cfg_request_size(&jr);
+    CHECK(need > 0);
+    CHECK(mdg_muc_cfg_request_pack(buf, need, &jr, &packed) == 0 &&
+          packed == need);
+    for (i = 0; i < need; i++) {
+        mdg_muc_cfg_request ur;
+
+        CHECK(mdg_muc_cfg_request_unpack(buf, i, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    tmp[need] = 0;
+    {
+        mdg_muc_cfg_request ur;
+
+        CHECK(mdg_muc_cfg_request_unpack(tmp, need + 1, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 2;
+    memcpy(tmp, &v, sizeof v);
+    {
+        mdg_muc_cfg_request ur;
+
+        CHECK(mdg_muc_cfg_request_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 99;
+    memcpy(tmp + 4, &v, sizeof v);
+    {
+        mdg_muc_cfg_request ur;
+
+        CHECK(mdg_muc_cfg_request_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 0x80;
+    memcpy(tmp + 8, &v, sizeof v);
+    {
+        mdg_muc_cfg_request ur;
+
+        CHECK(mdg_muc_cfg_request_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 1;
+    memcpy(tmp + 12, &v, sizeof v);
+    {
+        mdg_muc_cfg_request ur;
+
+        CHECK(mdg_muc_cfg_request_unpack(tmp, need, &ur) != 0);
+    }
+    jr.now_ms = -1;
+    CHECK(mdg_muc_cfg_request_size(&jr) == 0);
+    jr.now_ms = 7;
+    jr.lock_timeout_ms = 0;
+    CHECK(mdg_muc_cfg_request_size(&jr) == 0);
+    fill_cfg_req_common(&jr, MDG_MUC_SUB_JOIN_CREATE);
+    jr.room_gen = 0;
+    jr.now_ms = 7;
+    jr.lock_timeout_ms = MDG_MUC_LOCK_TIMEOUT_MS;
+    jr.actor_aff = XMP_AFF_NONE;
+    jr.actor_role = XMP_ROLE_NONE;
+    CHECK(mdg_muc_cfg_request_size(&jr) != 0);
+
+    memset(&lr, 0, sizeof lr);
+    lr.mode = MDG_MUC_LEAVE_CLIENT_EMPTY;
+    lr.send_self = 1;
+    snprintf(lr.room, sizeof lr.room, "%s",
+             "bounds@conference.example.test");
+    snprintf(lr.archive, sizeof lr.archive, "%s",
+             "bounds@conference.example.test#1");
+    snprintf(lr.leaver_bare, sizeof lr.leaver_bare, "%s",
+             "alice@example.test");
+    snprintf(lr.leaver_full, sizeof lr.leaver_full, "%s",
+             "alice@example.test/r1");
+    need = mdg_muc_leave_bg_request_size(&lr);
+    CHECK(need > 0);
+    CHECK(mdg_muc_leave_bg_request_pack(buf, need, &lr, &packed) == 0 &&
+          packed == need);
+    for (i = 0; i < need; i++) {
+        mdg_muc_leave_bg_request ur;
+
+        CHECK(mdg_muc_leave_bg_request_unpack(buf, i, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    tmp[need] = 0;
+    {
+        mdg_muc_leave_bg_request ur;
+
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need + 1, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 9;
+    memcpy(tmp + 4, &v, sizeof v);
+    {
+        mdg_muc_leave_bg_request ur;
+
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need, &ur) != 0);
+    }
+    lr.mode = MDG_MUC_LEAVE_CLIENT_EMPTY;
+    lr.send_self = 1;
+    memset(&lresp, 0, sizeof lresp);
+    lresp.outcome = MDG_MUC_OP_OK;
+    lresp.flags = MDG_MUC_LEAVE_BG_RESP_FLAG_DESTROYED;
+    need = mdg_muc_leave_bg_response_size(&lresp);
+    CHECK(need == 16);
+    CHECK(mdg_muc_leave_bg_response_pack(buf, need, &lresp, &packed) == 0);
+    for (i = 0; i < need; i++) {
+        mdg_muc_leave_bg_response ur;
+
+        CHECK(mdg_muc_leave_bg_response_unpack(buf, i, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    tmp[need] = 0;
+    {
+        mdg_muc_leave_bg_response ur;
+
+        CHECK(mdg_muc_leave_bg_response_unpack(tmp, need + 1, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 2;
+    memcpy(tmp, &v, sizeof v);
+    {
+        mdg_muc_leave_bg_response ur;
+
+        CHECK(mdg_muc_leave_bg_response_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 99;
+    memcpy(tmp + 4, &v, sizeof v);
+    {
+        mdg_muc_leave_bg_response ur;
+
+        CHECK(mdg_muc_leave_bg_response_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 0x80;
+    memcpy(tmp + 8, &v, sizeof v);
+    {
+        mdg_muc_leave_bg_response ur;
+
+        CHECK(mdg_muc_leave_bg_response_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 1;
+    memcpy(tmp + 12, &v, sizeof v);
+    {
+        mdg_muc_leave_bg_response ur;
+
+        CHECK(mdg_muc_leave_bg_response_unpack(tmp, need, &ur) != 0);
+    }
+    lresp.flags = 0x80;
+    CHECK(mdg_muc_leave_bg_response_size(&lresp) == 0);
+    lresp.flags = 0;
+    lresp.outcome = (mdg_muc_outcome)99;
+    CHECK(mdg_muc_leave_bg_response_size(&lresp) == 0);
+
+    memset(&ar, 0, sizeof ar);
+    ar.subop = MDG_MUC_SUB_SUBJECT;
+    snprintf(ar.room, sizeof ar.room, "%s",
+             "sbound@conference.example.test");
+    snprintf(ar.archive, sizeof ar.archive, "%s",
+             "sbound@conference.example.test#1");
+    snprintf(ar.sender_bare, sizeof ar.sender_bare, "%s",
+             "alice@example.test");
+    ar.ts = 1;
+    ar.base_len = 4;
+    ar.base_blob = (uint8_t *)malloc(4);
+    CHECK(ar.base_blob != NULL);
+    memcpy(ar.base_blob, "<x/>", 4);
+    need = mdg_muc_archive_async_request_size(&ar);
+    CHECK(need > 0);
+    CHECK(mdg_muc_archive_async_request_pack(buf, need, &ar, &packed) ==
+              0 &&
+          packed == need);
+    memcpy(tmp, buf, need);
+    v = 99;
+    memcpy(tmp + 4, &v, sizeof v);
+    {
+        mdg_muc_archive_async_request ur;
+
+        CHECK(mdg_muc_archive_async_request_unpack(tmp, need, &ur) != 0);
+        mdg_muc_archive_async_request_free(&ur);
+    }
+    memcpy(tmp, buf, need);
+    v = 2;
+    memcpy(tmp + 8, &v, sizeof v);
+    {
+        mdg_muc_archive_async_request ur;
+
+        CHECK(mdg_muc_archive_async_request_unpack(tmp, need, &ur) != 0);
+        mdg_muc_archive_async_request_free(&ur);
+    }
+    memcpy(tmp, buf, need);
+    v = 1;
+    memcpy(tmp + 12, &v, sizeof v);
+    {
+        mdg_muc_archive_async_request ur;
+
+        CHECK(mdg_muc_archive_async_request_unpack(tmp, need, &ur) != 0);
+        mdg_muc_archive_async_request_free(&ur);
+    }
+    ar.base_len = MDG_MUC_ASYNC_BLOB_MAX + 1u;
+    CHECK(mdg_muc_archive_async_request_size(&ar) == 0);
+    ar.base_len = 4;
+    mdg_muc_archive_async_request_free(&ar);
+
+    memset(&arsp, 0, sizeof arsp);
+    arsp.outcome = MDG_MUC_OP_OK;
+    snprintf(arsp.room_uid, sizeof arsp.room_uid, "%s",
+             "11111111-2222-3333-4444-555555555555");
+    arsp.changed = 1;
+    need = mdg_muc_archive_async_response_size(&arsp);
+    CHECK(need > 0);
+    CHECK(mdg_muc_archive_async_response_pack(buf, need, &arsp, &packed) ==
+              0 &&
+          packed == need);
+    for (i = 0; i < need; i++) {
+        mdg_muc_archive_async_response ur;
+
+        CHECK(mdg_muc_archive_async_response_unpack(buf, i, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    tmp[need] = 0;
+    {
+        mdg_muc_archive_async_response ur;
+
+        CHECK(mdg_muc_archive_async_response_unpack(tmp, need + 1, &ur) !=
+              0);
+    }
+    memcpy(tmp, buf, need);
+    v = 99;
+    memcpy(tmp + 4, &v, sizeof v);
+    {
+        mdg_muc_archive_async_response ur;
+
+        CHECK(mdg_muc_archive_async_response_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 2;
+    memcpy(tmp + 8, &v, sizeof v);
+    {
+        mdg_muc_archive_async_response ur;
+
+        CHECK(mdg_muc_archive_async_response_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 1;
+    memcpy(tmp + 12, &v, sizeof v);
+    {
+        mdg_muc_archive_async_response ur;
+
+        CHECK(mdg_muc_archive_async_response_unpack(tmp, need, &ur) != 0);
+    }
+    free(buf);
+    free(tmp);
+}
+
+static int g_m3_cfg_free_count;
+
+static void m3_free_cfg_ctx(void *vp)
+{
+    mdg_muc_cfg_request *r = (mdg_muc_cfg_request *)vp;
+
+    if (!r)
+        return;
+    g_m3_cfg_free_count++;
+    mdg_muc_cfg_request_free(r);
+    free(r);
+}
+
+static uint64_t add_m3_cfg_pending(muc_async_env *e,
+                                   const mdg_session *sender,
+                                   const char *xml,
+                                   const mdg_muc_cfg_request *req)
+{
+    sp_node *root = NULL;
+    mdg_muc_cfg_request *ctx;
+    uint64_t token;
+
+    if (!e || !e->a || !sender || !xml || !req)
+        return 0;
+    if (mdg_sp_parse_stanza(xml, strlen(xml), &root) != MDG_SG_OK ||
+        !root) {
+        mdg_sp_free(root);
+        return 0;
+    }
+    ctx = (mdg_muc_cfg_request *)calloc(1, sizeof *ctx);
+    CHECK(ctx != NULL);
+    if (!ctx) {
+        mdg_sp_free(root);
+        return 0;
+    }
+    *ctx = *req;
+    ctx->items = NULL;
+    token = mdg_async_test_add_pending(
+        e->a, &mdg_async_desc_muc_config,
+        (mdg_conn_id)(uintptr_t)sender->conn, sender->serial, sender->bare,
+        sender->full, root, NULL, 0, ctx, m3_free_cfg_ctx);
+    mdg_sp_free(root);
+    if (token == 0)
+        m3_free_cfg_ctx(ctx);
+    return token;
+}
+
+static void test_async_muc_m3_compensation_failure_and_duplicate(void)
+{
+    fixture f;
+    muc_capture cap;
+    muc_async_env e;
+    mdg_muc_cfg_request req;
+    mdg_muc_cfg_response resp;
+    mdg_muc_config cfg;
+    unsigned char *payload = NULL;
+    size_t plen = 0;
+    size_t packed = 0;
+    uint64_t token;
+    uint64_t fake;
+    uint64_t now = xp_wall_ms();
+    bool found = false;
+    char xml[1024];
+    char archive[MDG_JID_MAX + 24];
+    const char *room = "compfail@conference.example.test";
+
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    if (fixture_init(&f) != 0)
+        return;
+    CHECK(seed_room_raw(f.store, room, "alice@example.test", (int64_t)now,
+                        MDG_MUC_LOCK_TIMEOUT_MS, NULL, 0, 0) == 0);
+    get_room_archive(&f, room, archive, sizeof archive);
+    CHECK(archive[0] != '\0');
+    CHECK(env_init(&e, &f, &cap) == 0);
+
+    test_fill_cfg(&cfg, 0, 0);
+    memset(&req, 0, sizeof req);
+    req.subop = MDG_MUC_SUB_JOIN_CREATE;
+    snprintf(req.room, sizeof req.room, "%s", room);
+    req.archive[0] = '\0';
+    req.room_gen = 0;
+    req.now_ms = (int64_t)now;
+    req.lock_timeout_ms = MDG_MUC_LOCK_TIMEOUT_MS;
+    snprintf(req.actor_bare, sizeof req.actor_bare, "%s",
+             "alice@example.test");
+    snprintf(req.actor_full, sizeof req.actor_full, "%s",
+             "alice@example.test/r1");
+    snprintf(req.actor_nick, sizeof req.actor_nick, "%s", "n1");
+    req.actor_aff = XMP_AFF_NONE;
+    req.actor_role = XMP_ROLE_NONE;
+    req.cfg = cfg;
+
+    memset(&resp, 0, sizeof resp);
+    resp.outcome = MDG_MUC_OP_OK;
+    resp.created = 1;
+    resp.state_valid = 1;
+    resp.state = XMP_ROOM_LOCKED;
+    resp.cfg = cfg;
+    snprintf(resp.room.jid, sizeof resp.room.jid, "%s", room);
+    snprintf(resp.room.archive, sizeof resp.room.archive, "%s", archive);
+    resp.room.state = XMP_ROOM_LOCKED;
+    resp.room.created = 1;
+    resp.room.cfg = cfg;
+    resp.room.owner_aff = XMP_AFF_OWNER;
+    resp.room.has_lock_deadline = 1;
+    resp.room.lock_deadline_ms = (int64_t)now + MDG_MUC_LOCK_TIMEOUT_MS;
+    plen = mdg_muc_cfg_response_size(&resp);
+    CHECK(plen > 0);
+    payload = (unsigned char *)malloc(plen);
+    CHECK(payload != NULL);
+    if (!payload) {
+        cap_reset(&cap);
+        env_destroy(&e);
+        fixture_destroy(&f);
+        return;
+    }
+    CHECK(mdg_muc_cfg_response_pack(payload, plen, &resp, &packed) == 0 &&
+          packed == plen);
+
+    snprintf(xml, sizeof xml,
+             "<presence id='cf1' to='%s/n1'>"
+             "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+             room);
+    g_m3_cfg_free_count = 0;
+    token = add_m3_cfg_pending(&e, &f.alice_r1, xml, &req);
+    CHECK(token != 0);
+    fake = mdg_async_test_add_pending(
+        e.a, &mdg_async_desc_muc_leave_bg,
+        (mdg_conn_id)(uintptr_t)f.alice_r1.conn, f.alice_r1.serial,
+        f.alice_r1.bare, f.alice_r1.full, NULL, NULL, 0, NULL, NULL);
+    CHECK(fake != 0);
+    e.cap = &cap;
+    e.conn_current = 0;
+    e.current = NULL;
+    mdg_async_test_complete(e.a, token, XMP_OK, NULL, payload, plen);
+    CHECK(cap.count == 0);
+    CHECK(g_m3_cfg_free_count == 1);
+    CHECK(mdg_muc_room_exists(&f.muc, room) == 0);
+    CHECK(store_room_exists(f.store, room, &found) == 0 && found);
+    mdg_async_test_complete(e.a, token, XMP_OK, NULL, payload, plen);
+    CHECK(cap.count == 0);
+    CHECK(g_m3_cfg_free_count == 1);
+    CHECK(mdg_async_writes_pending(e.a) == 1);
+    free(payload);
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+}
+
+static void test_async_muc_m3_detached_current_and_superseded(void)
+{
+    fixture f;
+    muc_capture cap;
+    muc_async_env e;
+    char gate[1024];
+    char xml[1024];
+    mdg_out out;
+
+    /* Detached-but-current join applies room + owner, self suppressed. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        const char *room = "detcur@conference.example.test";
+        int submitted = 0;
+
+        m3_gate_init(&f, gate, sizeof gate, "muc_join");
+        snprintf(xml, sizeof xml,
+                 "<presence id='dc1' to='%s/n1'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 room);
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        CHECK(submit_async_presence_xml(&e, &f.alice_r1, xml, &out,
+                                        &submitted) > 0);
+        CHECK(submitted == 1);
+        mdg_out_free(&out);
+        CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+        e.conn_current = 0;
+        CHECK(m3_gate_write(gate, "release") == 0);
+        env_pump_done(&e, 5000);
+        CHECK(cap.count == 0);
+        CHECK(mdg_muc_room_exists(&f.muc, room) == 1);
+        CHECK(mdg_muc_occupant_count(&f.muc, room) == 1);
+        memset(&out, 0, sizeof out);
+        CHECK(mdg_muc_session_leave_all(&f.muc, &f.alice_r1, &out) == 0);
+        drop_out(&out);
+        CHECK(mdg_muc_room_exists(&f.muc, room) == 0);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Superseded replacement is not initiator; subject reaches other only. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        const char *sroom = "subjsup@conference.example.test";
+        mdg_muc_room_view view;
+        mdg_session replacement;
+        int replacement_conn = 0;
+        int submitted = 0;
+
+        m3_gate_init(&f, gate, sizeof gate, "muc_subject");
+        setup_active_persistent(&f, sroom, 0);
+        snprintf(xml, sizeof xml,
+                 "<message to='%s' type='groupchat' id='old'>"
+                 "<subject>Old</subject></message>",
+                 sroom);
+        CHECK(handle_message(&f, &f.alice_r1, xml, &out) == 0);
+        drop_out(&out);
+        cap_reset(&cap);
+        snprintf(xml, sizeof xml,
+                 "<message to='%s' type='groupchat' id='new'>"
+                 "<subject>New</subject></message>",
+                 sroom);
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        CHECK(submit_async_message_xml(&e, &f.alice_r1, xml, &out,
+                                       &submitted) > 0);
+        CHECK(submitted == 1);
+        mdg_out_free(&out);
+        CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+        make_session(&replacement, "alice", "example.test", "r1",
+                     &replacement_conn);
+        replacement.serial = 77;
+        e.conn_current = 0;
+        e.current = &replacement;
+        CHECK(m3_gate_write(gate, "release") == 0);
+        env_pump_done(&e, 5000);
+        CHECK(cap.count == 1);
+        if (cap.count == 1) {
+            CHECK_STR(cap.items[0].label, "bob");
+            CHECK(cap_bytes_contains(&cap, 0, "New"));
+        }
+        memset(&view, 0, sizeof view);
+        CHECK(mdg_muc_room_view_get(&f.muc, sroom, &view) == 1);
+        CHECK_STR(view.subject, "New");
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+}
+
+static void test_async_muc_m3_join_variants(void)
+{
+    fixture fs;
+    fixture fa;
+    muc_capture cs;
+    muc_capture ca;
+    muc_async_env ea;
+    mdg_out out;
+    char xml[1024];
+    static const field_pair persist[] = {
+        { "muc#roomconfig_persistentroom", "1" }
+    };
+    static const field_pair members[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+        { "muc#roomconfig_membersonly", "1" }
+    };
+    static const field_pair maxone[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+        { "muc#roomconfig_maxusers", "1" }
+    };
+
+    /* Existing active room accepts a new occupant. */
+    memset(&fs, 0, sizeof fs);
+    memset(&fa, 0, sizeof fa);
+    memset(&ea, 0, sizeof ea);
+    memset(&cs, 0, sizeof cs);
+    memset(&ca, 0, sizeof ca);
+    if (fixture_init(&fs) == 0 && fixture_init(&fa) == 0 &&
+        env_init(&ea, &fa, &ca) == 0) {
+        const char *room = "actjoin@conference.example.test";
+
+        setup_active_persistent(&fs, room, 0);
+        setup_active_persistent(&fa, room, 0);
+        snprintf(xml, sizeof xml,
+                 "<presence id='aj' to='%s/n3'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 room);
+        run_sync_presence_capture(&fs, &fs.carol_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.carol_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(mdg_muc_occupant_count(&fs.muc, room) == 3);
+        CHECK(mdg_muc_occupant_count(&fa.muc, room) == 3);
+    }
+    cap_reset(&cs);
+    cap_reset(&ca);
+    env_destroy(&ea);
+    fixture_destroy(&fs);
+    fixture_destroy(&fa);
+
+    /* Outcast rejection parity. */
+    memset(&fs, 0, sizeof fs);
+    memset(&fa, 0, sizeof fa);
+    memset(&ea, 0, sizeof ea);
+    memset(&cs, 0, sizeof cs);
+    memset(&ca, 0, sizeof ca);
+    if (fixture_init(&fs) == 0 && fixture_init(&fa) == 0 &&
+        env_init(&ea, &fa, &ca) == 0) {
+        const char *room = "outjoin@conference.example.test";
+
+        setup_active_persistent(&fs, room, 0);
+        setup_active_persistent(&fa, room, 0);
+        store_set_aff(&fs, room, "carol@example.test", XMP_AFF_OUTCAST,
+                      0, NULL);
+        store_set_aff(&fa, room, "carol@example.test", XMP_AFF_OUTCAST,
+                      0, NULL);
+        snprintf(xml, sizeof xml,
+                 "<presence id='oj' to='%s/n3'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 room);
+        run_sync_presence_capture(&fs, &fs.carol_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.carol_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(cap_bytes_contains(&ca, 0, "forbidden"));
+    }
+    cap_reset(&cs);
+    cap_reset(&ca);
+    env_destroy(&ea);
+    fixture_destroy(&fs);
+    fixture_destroy(&fa);
+
+    /* Members-only rejection parity on a DB-only active room. */
+    memset(&fs, 0, sizeof fs);
+    memset(&fa, 0, sizeof fa);
+    memset(&ea, 0, sizeof ea);
+    memset(&cs, 0, sizeof cs);
+    memset(&ca, 0, sizeof ca);
+    if (fixture_init(&fs) == 0 && fixture_init(&fa) == 0 &&
+        env_init(&ea, &fa, &ca) == 0) {
+        const char *room = "memjoin@conference.example.test";
+
+        CHECK(seed_room_raw(fs.store, room, "alice@example.test",
+                            (int64_t)xp_wall_ms(),
+                            MDG_MUC_LOCK_TIMEOUT_MS, members, 2, 1) == 0);
+        CHECK(seed_room_raw(fa.store, room, "alice@example.test",
+                            (int64_t)xp_wall_ms(),
+                            MDG_MUC_LOCK_TIMEOUT_MS, members, 2, 1) == 0);
+        snprintf(xml, sizeof xml,
+                 "<presence id='mj' to='%s/n3'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 room);
+        run_sync_presence_capture(&fs, &fs.carol_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.carol_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(cap_bytes_contains(&ca, 0, "registration-required"));
+        CHECK(mdg_muc_room_exists(&fa.muc, room) == 1);
+        CHECK(mdg_muc_occupant_count(&fa.muc, room) == 0);
+    }
+    cap_reset(&cs);
+    cap_reset(&ca);
+    env_destroy(&ea);
+    fixture_destroy(&fs);
+    fixture_destroy(&fa);
+
+    /* Nick in use and maxusers rejection parity. */
+    memset(&fs, 0, sizeof fs);
+    memset(&fa, 0, sizeof fa);
+    memset(&ea, 0, sizeof ea);
+    memset(&cs, 0, sizeof cs);
+    memset(&ca, 0, sizeof ca);
+    if (fixture_init(&fs) == 0 && fixture_init(&fa) == 0 &&
+        env_init(&ea, &fa, &ca) == 0) {
+        const char *room = "errjoin@conference.example.test";
+        const char *fullroom = "fulljoin@conference.example.test";
+
+        setup_active_persistent(&fs, room, 0);
+        setup_active_persistent(&fa, room, 0);
+        snprintf(xml, sizeof xml,
+                 "<presence id='nj' to='%s/n1'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 room);
+        run_sync_presence_capture(&fs, &fs.carol_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.carol_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(cap_bytes_contains(&ca, 0, "conflict"));
+        cap_reset(&cs);
+        cap_reset(&ca);
+
+        CHECK(seed_room_raw(fs.store, fullroom, "alice@example.test",
+                            (int64_t)xp_wall_ms(),
+                            MDG_MUC_LOCK_TIMEOUT_MS, maxone, 2, 1) == 0);
+        CHECK(seed_room_raw(fa.store, fullroom, "alice@example.test",
+                            (int64_t)xp_wall_ms(),
+                            MDG_MUC_LOCK_TIMEOUT_MS, maxone, 2, 1) == 0);
+        join_ok(&fs, &fs.alice_r1, fullroom, "n1", &out);
+        drop_out(&out);
+        join_ok(&fa, &fa.alice_r1, fullroom, "n1", &out);
+        drop_out(&out);
+        snprintf(xml, sizeof xml,
+                 "<presence id='fj' to='%s/n3'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 fullroom);
+        run_sync_presence_capture(&fs, &fs.carol_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.carol_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(cap_bytes_contains(&ca, 0, "service-unavailable"));
+    }
+    cap_reset(&cs);
+    cap_reset(&ca);
+    env_destroy(&ea);
+    fixture_destroy(&fs);
+    fixture_destroy(&fa);
+
+    /* DB-only active and locked joins match sync. */
+    memset(&fs, 0, sizeof fs);
+    memset(&fa, 0, sizeof fa);
+    memset(&ea, 0, sizeof ea);
+    memset(&cs, 0, sizeof cs);
+    memset(&ca, 0, sizeof ca);
+    if (fixture_init(&fs) == 0 && fixture_init(&fa) == 0 &&
+        env_init(&ea, &fa, &ca) == 0) {
+        const char *actroom = "dbact@conference.example.test";
+        const char *lockroom = "dblock@conference.example.test";
+
+        CHECK(seed_room_raw(fs.store, actroom, "alice@example.test",
+                            (int64_t)xp_wall_ms(),
+                            MDG_MUC_LOCK_TIMEOUT_MS, persist, 1, 1) == 0);
+        CHECK(seed_room_raw(fa.store, actroom, "alice@example.test",
+                            (int64_t)xp_wall_ms(),
+                            MDG_MUC_LOCK_TIMEOUT_MS, persist, 1, 1) == 0);
+        snprintf(xml, sizeof xml,
+                 "<presence id='dba' to='%s/n1'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 actroom);
+        run_sync_presence_capture(&fs, &fs.alice_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.alice_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(mdg_muc_room_exists(&fa.muc, actroom) == 1);
+        CHECK(mdg_muc_occupant_count(&fa.muc, actroom) == 1);
+        cap_reset(&cs);
+        cap_reset(&ca);
+
+        CHECK(seed_room_raw(fs.store, lockroom, "alice@example.test",
+                            (int64_t)xp_wall_ms(),
+                            MDG_MUC_LOCK_TIMEOUT_MS, NULL, 0, 0) == 0);
+        CHECK(seed_room_raw(fa.store, lockroom, "alice@example.test",
+                            (int64_t)xp_wall_ms(),
+                            MDG_MUC_LOCK_TIMEOUT_MS, NULL, 0, 0) == 0);
+        snprintf(xml, sizeof xml,
+                 "<presence id='dbl' to='%s/n1'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 lockroom);
+        run_sync_presence_capture(&fs, &fs.alice_r1, xml, &cs);
+        run_async_presence_capture(&ea, &fa.alice_r1, xml, &ca);
+        CHECK(cap_equal(&cs, &ca));
+        CHECK(cap_bytes_contains(&ca, 0, "item-not-found"));
+    }
+    cap_reset(&cs);
+    cap_reset(&ca);
+    env_destroy(&ea);
+    fixture_destroy(&fs);
+    fixture_destroy(&fa);
+}
+
+
+static void test_async_muc_m3_stale_generations(void)
+{
+    fixture f;
+    muc_capture cap;
+    muc_async_env e;
+    char gate[1024];
+    char xml[1024];
+    mdg_out out;
+    int submitted = 0;
+    bool found = true;
+
+    /* Stale active-room join emits initiator error only, no occupant/fanout. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        const char *room = "jstale@conference.example.test";
+
+        m3_gate_init(&f, gate, sizeof gate, "muc_join");
+        setup_active_persistent(&f, room, 0);
+        cap_reset(&cap);
+        snprintf(xml, sizeof xml,
+                 "<presence id='sj' to='%s/n3'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 room);
+        e.cap = &cap;
+        e.current = &f.carol_r1;
+        CHECK(submit_async_presence_xml(&e, &f.carol_r1, xml, &out,
+                                        &submitted) > 0);
+        CHECK(submitted == 1);
+        mdg_out_free(&out);
+        CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+        CHECK(mdg_muc_test_bump_room_gen(&f.muc, room) == 0);
+        CHECK(m3_gate_write(gate, "release") == 0);
+        env_pump_done(&e, 5000);
+        CHECK(cap.count == 1);
+        if (cap.count == 1) {
+            CHECK_STR(cap.items[0].label, "carol");
+            CHECK(cap_bytes_contains(&cap, 0, "item-not-found"));
+        }
+        CHECK(mdg_muc_occupant_count(&f.muc, room) == 2);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Stale locked leave drops nothing in RAM and emits stale error only. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    submitted = 0;
+    found = true;
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        const char *room = "lstale@conference.example.test";
+
+        m3_gate_init(&f, gate, sizeof gate, "muc_leave");
+        join_ok(&f, &f.alice_r1, room, "n1", &out);
+        drop_out(&out);
+        cap_reset(&cap);
+        snprintf(xml, sizeof xml,
+                 "<presence id='sl' type='unavailable' to='%s/n1'/>",
+                 room);
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        CHECK(submit_async_presence_xml(&e, &f.alice_r1, xml, &out,
+                                        &submitted) > 0);
+        CHECK(submitted == 1);
+        mdg_out_free(&out);
+        CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+        CHECK(mdg_muc_test_bump_room_gen(&f.muc, room) == 0);
+        CHECK(m3_gate_write(gate, "release") == 0);
+        env_pump_done(&e, 5000);
+        CHECK(cap.count == 1);
+        if (cap.count == 1) {
+            CHECK_STR(cap.items[0].label, "alice");
+            CHECK(cap_bytes_contains(&cap, 0, "item-not-found"));
+        }
+        CHECK(mdg_muc_room_exists(&f.muc, room) == 1);
+        CHECK(store_room_exists(f.store, room, &found) == 0 && !found);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Stale active-empty leave keeps RAM room, emits no output. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    submitted = 0;
+    found = true;
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        const char *room = "estale@conference.example.test";
+
+        m3_gate_init(&f, gate, sizeof gate, "muc_leave_bg");
+        join_ok(&f, &f.alice_r1, room, "n1", &out);
+        drop_out(&out);
+        snprintf(xml, sizeof xml,
+                 "<iq type='set' id='eact' to='%s'>"
+                 "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                 "<x xmlns='jabber:x:data' type='submit'/></query></iq>",
+                 room);
+        CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+        drop_out(&out);
+        cap_reset(&cap);
+        snprintf(xml, sizeof xml,
+                 "<presence id='se' type='unavailable' to='%s/n1'/>",
+                 room);
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        CHECK(submit_async_presence_xml(&e, &f.alice_r1, xml, &out,
+                                        &submitted) > 0);
+        CHECK(submitted == 1);
+        mdg_out_free(&out);
+        CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+        CHECK(mdg_muc_test_bump_room_gen(&f.muc, room) == 0);
+        CHECK(m3_gate_write(gate, "release") == 0);
+        env_pump_done(&e, 5000);
+        CHECK(cap.count == 0);
+        CHECK(mdg_muc_room_exists(&f.muc, room) == 1);
+        CHECK(store_room_exists(f.store, room, &found) == 0 && !found);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+}
+
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -7257,6 +9337,14 @@ int main(void)
     test_async_muc_config_parity();
     test_async_muc_config_rollback();
     test_async_muc_config_continuation_semantics();
+    test_async_muc_m3_codecs();
+    test_async_muc_join_leave_subject_parity();
+    test_async_muc_m3_edges();
+    test_async_muc_m3_codec_bounds();
+    test_async_muc_m3_compensation_failure_and_duplicate();
+    test_async_muc_m3_detached_current_and_superseded();
+    test_async_muc_m3_join_variants();
+    test_async_muc_m3_stale_generations();
     test_room_view_and_visit();
     test_target_classification();
     test_restore_and_sweep();

@@ -63,6 +63,8 @@ typedef struct mdg_muc_cfg_request {
     char room[MDG_JID_MAX];
     char archive[MDG_JID_MAX + 24];
     uint64_t room_gen;
+    int64_t now_ms;
+    int64_t lock_timeout_ms;
     char actor_bare[MDG_JID_MAX];
     char actor_full[MDG_JID_MAX];
     char actor_nick[MDG_RESOURCE_MAX];
@@ -89,6 +91,56 @@ typedef struct mdg_muc_cfg_response {
     mdg_muc_room_dto room;
 } mdg_muc_cfg_response;
 
+typedef enum {
+    MDG_MUC_LEAVE_CLIENT_EMPTY = 1,
+    MDG_MUC_LEAVE_BACKGROUND = 2,
+    MDG_MUC_LEAVE_COMPENSATE = 3
+} mdg_muc_leave_mode;
+
+typedef struct {
+    uint8_t mode;
+    uint8_t send_self;
+    uint16_t reserved;
+    char room[MDG_JID_MAX];
+    char archive[MDG_JID_MAX + 24];
+    uint64_t room_gen;
+    char leaver_bare[MDG_JID_MAX];
+    char leaver_full[MDG_JID_MAX];
+    char nick[MDG_RESOURCE_MAX];
+    xmp_affiliation aff;
+    xmp_role role;
+    uint8_t chain_flags;
+} mdg_muc_leave_bg_request;
+
+typedef struct {
+    mdg_muc_outcome outcome;
+    uint32_t flags;
+} mdg_muc_leave_bg_response;
+
+#define MDG_MUC_LEAVE_BG_RESP_FLAG_DESTROYED 0x1u
+#define MDG_MUC_LEAVE_BG_RESP_FLAG_ALL 0x1u
+
+typedef struct {
+    uint8_t subop;
+    uint8_t flags;
+    uint16_t reserved;
+    char room[MDG_JID_MAX];
+    char archive[MDG_JID_MAX + 24];
+    uint64_t room_gen;
+    char sender_bare[MDG_JID_MAX];
+    int whois_anyone;
+    int64_t ts;
+    uint8_t *base_blob;
+    size_t base_len;
+    char subject[MDG_MUC_TEXT_MAX + 1];
+} mdg_muc_archive_async_request;
+
+typedef struct {
+    mdg_muc_outcome outcome;
+    char room_uid[XMP_UID_BUF];
+    int changed;
+} mdg_muc_archive_async_response;
+
 void mdg_muc_cfg_request_free(mdg_muc_cfg_request *r);
 size_t mdg_muc_cfg_request_size(const mdg_muc_cfg_request *r);
 int mdg_muc_cfg_request_pack(void *buf, size_t cap,
@@ -105,13 +157,60 @@ int mdg_muc_cfg_response_pack(void *buf, size_t cap,
 int mdg_muc_cfg_response_unpack(const void *payload, size_t len,
                                 mdg_muc_cfg_response *out);
 
-extern const mdg_async_op_desc mdg_async_desc_muc_config;
+void mdg_muc_leave_bg_request_free(mdg_muc_leave_bg_request *r);
+size_t mdg_muc_leave_bg_request_size(const mdg_muc_leave_bg_request *r);
+int mdg_muc_leave_bg_request_pack(void *buf, size_t cap,
+                                  const mdg_muc_leave_bg_request *r,
+                                  size_t *out_len);
+int mdg_muc_leave_bg_request_unpack(const void *payload, size_t len,
+                                    mdg_muc_leave_bg_request *out);
+void mdg_muc_leave_bg_response_free(mdg_muc_leave_bg_response *r);
+size_t mdg_muc_leave_bg_response_size(
+    const mdg_muc_leave_bg_response *r);
+int mdg_muc_leave_bg_response_pack(void *buf, size_t cap,
+                                   const mdg_muc_leave_bg_response *r,
+                                   size_t *out_len);
+int mdg_muc_leave_bg_response_unpack(const void *payload, size_t len,
+                                     mdg_muc_leave_bg_response *out);
 
-/* Worker-mode MUC IQ wrapper. Returns 1 handled (submitted or synchronous
- * output in sync_out), 0 fallback to the sync MUC handler, <0 fatal. */
+void mdg_muc_archive_async_request_free(
+    mdg_muc_archive_async_request *r);
+size_t mdg_muc_archive_async_request_size(
+    const mdg_muc_archive_async_request *r);
+int mdg_muc_archive_async_request_pack(
+    void *buf, size_t cap, const mdg_muc_archive_async_request *r,
+    size_t *out_len);
+int mdg_muc_archive_async_request_unpack(
+    const void *payload, size_t len, mdg_muc_archive_async_request *out);
+void mdg_muc_archive_async_response_free(
+    mdg_muc_archive_async_response *r);
+size_t mdg_muc_archive_async_response_size(
+    const mdg_muc_archive_async_response *r);
+int mdg_muc_archive_async_response_pack(
+    void *buf, size_t cap, const mdg_muc_archive_async_response *r,
+    size_t *out_len);
+int mdg_muc_archive_async_response_unpack(
+    const void *payload, size_t len, mdg_muc_archive_async_response *out);
+
+extern const mdg_async_op_desc mdg_async_desc_muc_config;
+extern const mdg_async_op_desc mdg_async_desc_muc_leave_bg;
+extern const mdg_async_op_desc mdg_async_desc_muc_archive;
+
+/* Worker-mode MUC IQ/presence/message wrappers. Return 1 handled (submitted
+ * or synchronous output in sync_out), 0 fallback to sync, <0 fatal. */
 int mdg_muc_async_handle_iq(mdg_async *a, mdg_muc *m, mdg_conn_id conn,
                             const mdg_session *sender, const sp_node *root,
                             mdg_out *sync_out, int *submitted);
+int mdg_muc_async_handle_presence(mdg_async *a, mdg_muc *m,
+                                  mdg_conn_id conn,
+                                  const mdg_session *sender,
+                                  const sp_node *root, mdg_out *sync_out,
+                                  int *submitted);
+int mdg_muc_async_handle_message(mdg_async *a, mdg_muc *m,
+                                 mdg_conn_id conn,
+                                 const mdg_session *sender,
+                                 const sp_node *root, mdg_out *sync_out,
+                                 int *submitted);
 
 /* State-owner preparation / post-commit application helpers implemented in
  * mdg_muc.c. prepare returns 0 fallback sync, 1 request ready, 2 handled with
@@ -125,5 +224,29 @@ int mdg_muc_cfg_apply_async(mdg_muc *m, const mdg_muc_cfg_request *req,
                             const mdg_session *initiator,
                             const sp_node *root, int reply_allowed,
                             mdg_out *out);
+
+/* M3 join/leave/subject shared state-owner helpers (implemented in
+ * mdg_muc.c). apply returns 1 applied, 0 stale generation, <0 failure;
+ * join returns 1 applied, 2 created with initiator gone (compensate), 0 stale,
+ * <0 failure. prepare_subject returns 1 ready, 0 fallback sync, <0 fatal. */
+int mdg_muc_join_apply_async(mdg_muc *m, const mdg_muc_cfg_request *req,
+                             const mdg_muc_cfg_response *resp,
+                             const mdg_session *live,
+                             const mdg_session *snapshot,
+                             const sp_node *root, mdg_out *out);
+int mdg_muc_leave_locked_apply_async(
+    mdg_muc *m, const mdg_muc_cfg_request *req,
+    const mdg_muc_cfg_response *resp, const mdg_session *snapshot,
+    int reply_allowed, mdg_out *out);
+int mdg_muc_leave_empty_apply_async(
+    mdg_muc *m, const mdg_muc_leave_bg_request *req,
+    const mdg_muc_leave_bg_response *resp, const mdg_session *live,
+    const mdg_session *snapshot, mdg_out *out);
+int mdg_muc_prepare_subject_async(mdg_muc *m, const mdg_session *sender,
+                                  const sp_node *root,
+                                  mdg_muc_archive_async_request *req);
+int mdg_muc_archive_apply_subject_async(
+    mdg_muc *m, const mdg_muc_archive_async_request *req,
+    const mdg_muc_archive_async_response *resp, mdg_out *out);
 
 #endif

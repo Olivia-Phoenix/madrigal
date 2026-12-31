@@ -5945,6 +5945,729 @@ int mdg_muc_cfg_apply_async(mdg_muc *m, const mdg_muc_cfg_request *req,
     }
 }
 
+int mdg_muc_prepare_presence(mdg_muc *m, const mdg_session *sender,
+                             const sp_node *root,
+                             mdg_muc_presence_plan *out, mdg_out *sync_out)
+{
+    mdg_jid to;
+    const char *to_attr;
+    const char *type;
+    const char *err_type = NULL;
+    const char *cond = NULL;
+    sg_node *clone = NULL;
+    int fits;
+    size_t i;
+    size_t x_count = 0;
+    const sp_node *x = NULL;
+
+    if (!m || !sender || !root || !out || !sync_out)
+        return -1;
+    memset(out, 0, sizeof *out);
+    out->kind = MDG_MUC_PLAN_SYNC;
+    if (!m->enabled)
+        return 0;
+    if (!root->local || strcmp(root->local, "presence") != 0)
+        return 0;
+    to_attr = mdg_sp_attr(root, "to");
+    if (!to_attr || mdg_jid_parse(to_attr, &to) != MDG_JID_OK ||
+        !mdg_domain_equal(to.domain, m->muc_domain))
+        return 0;
+    type = mdg_sp_attr(root, "type");
+    if (!check_sender_from(root, sender, &err_type, &cond))
+        return 0;
+    if (type && strcmp(type, "error") == 0)
+        return 0;
+    if (!to.has_localpart)
+        return 0;
+    if (type && strcmp(type, "unavailable") != 0 && type[0] != '\0' &&
+        strcmp(type, "subscribe") != 0 && strcmp(type, "subscribed") != 0 &&
+        strcmp(type, "unsubscribe") != 0 &&
+        strcmp(type, "unsubscribed") != 0 && strcmp(type, "probe") != 0)
+        return 0;
+    if (type && (strcmp(type, "subscribe") == 0 ||
+                 strcmp(type, "subscribed") == 0 ||
+                 strcmp(type, "unsubscribe") == 0 ||
+                 strcmp(type, "unsubscribed") == 0 ||
+                 strcmp(type, "probe") == 0))
+        return 0;
+    if (mdg_sg_from_sp(root, NULL, &clone) != MDG_SG_OK || !clone) {
+        mdg_sg_free(clone);
+        return 0;
+    }
+    fits = mdg_sg_measure(clone, MDG_MUC_XML_MAX);
+    mdg_sg_free(clone);
+    if (fits != 1)
+        return 0;
+    if (type && strcmp(type, "unavailable") == 0) {
+        mdg_muc_room *r = room_find(m, to.bare);
+        mdg_muc_occupant *occ = NULL;
+
+        if (!r)
+            return 0;
+        for (i = 0; i < r->occ_count; i++) {
+            if (r->occ[i].session == sender) {
+                occ = &r->occ[i];
+                break;
+            }
+        }
+        if (!occ)
+            return 0;
+        if (r->state == XMP_ROOM_LOCKED) {
+            out->kind = MDG_MUC_PLAN_LEAVE_LOCKED;
+        } else if (r->occ_count == 1 && !r->cfg.persistent) {
+            out->kind = MDG_MUC_PLAN_LEAVE_EMPTY;
+        } else {
+            return 0;
+        }
+        copy_str(out->room, sizeof out->room, r->bare);
+        copy_str(out->to_full, sizeof out->to_full, to.full);
+        copy_str(out->to_bare, sizeof out->to_bare, to.bare);
+        copy_str(out->nick, sizeof out->nick, occ->nick);
+        out->has_root = iq_attr_id(root) != NULL;
+        if (out->has_root)
+            copy_str(out->root_id, sizeof out->root_id, iq_attr_id(root));
+        copy_str(out->archive, sizeof out->archive,
+                 r->archive ? r->archive : "");
+        out->room_gen = r->gen;
+        out->actor_aff = occ->affiliation;
+        out->actor_role = occ->role;
+        out->cfg = r->cfg;
+        out->send_self = 1;
+        return 1;
+    }
+    for (i = 0; i < root->child_count; i++) {
+        const sp_node *c = &root->children[i];
+
+        if (c->ns && strcmp(c->ns, MDG_MUC_NS) == 0 && c->local &&
+            strcmp(c->local, "x") == 0) {
+            x_count++;
+            x = c;
+        }
+    }
+    if (x_count != 1 || !x || !to.has_resource ||
+        !nick_valid(to.resource))
+        return 0;
+    if (x->attr_count > 0)
+        return 0;
+    for (i = 0; i < x->child_count; i++) {
+        const sp_node *c = &x->children[i];
+
+        if (!(c->ns && strcmp(c->ns, MDG_MUC_NS) == 0 && c->local &&
+              strcmp(c->local, "history") == 0) ||
+            c->child_count != 0)
+            return 0;
+    }
+    {
+        mdg_muc_room *r = room_find(m, to.bare);
+
+        out->kind = MDG_MUC_PLAN_JOIN_CREATE;
+        copy_str(out->room, sizeof out->room, to.bare);
+        copy_str(out->to_full, sizeof out->to_full, to.full);
+        copy_str(out->to_bare, sizeof out->to_bare, to.bare);
+        copy_str(out->nick, sizeof out->nick, to.resource);
+        out->has_root = iq_attr_id(root) != NULL;
+        if (out->has_root)
+            copy_str(out->root_id, sizeof out->root_id, iq_attr_id(root));
+        if (r) {
+            copy_str(out->archive, sizeof out->archive,
+                     r->archive ? r->archive : "");
+            out->room_gen = r->gen;
+            out->cfg = r->cfg;
+        } else {
+            config_defaults(&out->cfg);
+            out->archive[0] = '\0';
+            out->room_gen = 0;
+        }
+        out->actor_aff = XMP_AFF_NONE;
+        out->actor_role = XMP_ROLE_NONE;
+        out->now_ms = (int64_t)xp_wall_ms();
+        out->lock_timeout_ms = (int64_t)muc_lock_timeout_ms();
+        out->send_self = 0;
+        return 1;
+    }
+}
+
+static void join_address(const mdg_muc_cfg_request *req, char *out,
+                         size_t cap)
+{
+    if (out && cap)
+        snprintf(out, cap, "%s/%s", req->room, req->actor_nick);
+}
+
+int mdg_muc_join_apply_async(mdg_muc *m, const mdg_muc_cfg_request *req,
+                             const mdg_muc_cfg_response *resp,
+                             const mdg_session *live,
+                             const mdg_session *snapshot,
+                             const sp_node *root, mdg_out *out)
+{
+    char addr[MDG_JID_MAX + MDG_RESOURCE_MAX + 4];
+    const char *id_attr;
+    mdg_muc_room *r;
+    mdg_muc_occupant *existing;
+    mdg_muc_occupant *self;
+    muc_config cfg;
+    xmp_affiliation aff;
+    const int create_codes[2] = { 110, 201 };
+
+    if (!m || !req || !resp || !snapshot || !root || !out)
+        return -1;
+    join_address(req, addr, sizeof addr);
+    id_attr = mdg_sp_attr(root, "id");
+    if (id_attr && id_attr[0] == '\0')
+        id_attr = NULL;
+    if (resp->created) {
+        char from[MDG_JID_MAX + 4];
+        muc_presence_spec sp;
+
+        if (resp->room.jid[0] == '\0')
+            return -1;
+        if (room_find(m, req->room))
+            return 0;
+        if (!live)
+            return 2;
+        r = room_add_dto(m, &resp->room);
+        if (!r) {
+            if (presence_fail(out, snapshot, root, addr, "wait",
+                              "internal-server-error",
+                              "muc room allocation failed") != 0)
+                return -1;
+            return 1;
+        }
+        if (occ_add(r, live, req->actor_nick, XMP_ROLE_MODERATOR,
+                    XMP_AFF_OWNER) != 0) {
+            rooms_truncate(m, m->room_count - 1);
+            if (presence_fail(out, snapshot, root, addr, "wait",
+                              "internal-server-error",
+                              "muc occupant allocation failed") != 0)
+                return -1;
+            return 1;
+        }
+        memset(&sp, 0, sizeof sp);
+        if (build_from_jid(from, sizeof from, r->bare,
+                           req->actor_nick) != 0)
+            return -1;
+        sp.from = from;
+        sp.to = snapshot->full;
+        sp.id = id_attr;
+        sp.aff = XMP_AFF_OWNER;
+        sp.role = XMP_ROLE_MODERATOR;
+        sp.jid = snapshot->full;
+        sp.codes = create_codes;
+        sp.code_count = 2;
+        if (out_add_presence(out, snapshot->conn, &sp) != 0)
+            return -1;
+        mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "created room %s", r->bare);
+        return 1;
+    }
+    if (req->room_gen != 0) {
+        r = room_find(m, req->room);
+        if (!r || r->gen != req->room_gen)
+            return 0;
+    } else {
+        r = room_find(m, req->room);
+        if (r)
+            return 0;
+        if (resp->room.state == XMP_ROOM_LOCKED) {
+            if (presence_fail(out, snapshot, root, addr, "cancel",
+                              "item-not-found", "room is locked") != 0)
+                return -1;
+            return 1;
+        }
+        r = room_add_dto(m, &resp->room);
+        if (!r) {
+            if (presence_fail(out, snapshot, root, addr, "wait",
+                              "internal-server-error",
+                              "muc room allocation failed") != 0)
+                return -1;
+            return 1;
+        }
+    }
+    cfg = resp->room.cfg;
+    aff = resp->room.owner_aff;
+    if (resp->room.state == XMP_ROOM_LOCKED ||
+        r->state == XMP_ROOM_LOCKED) {
+        const int code110[1] = { 110 };
+        char from[MDG_JID_MAX + 4];
+        muc_presence_spec sp;
+
+        self = live ? occ_find_session(r, live) : NULL;
+        if (!self) {
+            if (presence_fail(out, snapshot, root, addr, "cancel",
+                              "item-not-found", "room is locked") != 0)
+                return -1;
+            return 1;
+        }
+        memset(&sp, 0, sizeof sp);
+        if (build_from_jid(from, sizeof from, r->bare, self->nick) != 0)
+            return -1;
+        sp.from = from;
+        sp.to = snapshot->full;
+        sp.id = id_attr;
+        sp.aff = self->affiliation;
+        sp.role = self->role;
+        sp.jid = snapshot->full;
+        sp.codes = code110;
+        sp.code_count = 1;
+        if (out_add_presence(out, snapshot->conn, &sp) != 0)
+            return -1;
+        return 1;
+    }
+    if (!live)
+        return 1;
+    existing = occ_find_session(r, live);
+    if (existing) {
+        size_t i;
+        const int self_codes[2] = { 110, 100 };
+        const int self_code_only[1] = { 110 };
+
+        for (i = 0; i < r->occ_count; i++) {
+            mdg_muc_occupant *o = &r->occ[i];
+            char from[MDG_JID_MAX + 4];
+            muc_presence_spec sp;
+
+            if (o == existing)
+                continue;
+            memset(&sp, 0, sizeof sp);
+            if (build_from_jid(from, sizeof from, r->bare, o->nick) != 0)
+                return -1;
+            sp.from = from;
+            sp.to = snapshot->full;
+            sp.aff = o->affiliation;
+            sp.role = o->role;
+            sp.jid = jid_visible(&r->cfg, existing->role)
+                         ? o->session->full
+                         : NULL;
+            if (out_add_presence(out, snapshot->conn, &sp) != 0)
+                return -1;
+        }
+        {
+            char from[MDG_JID_MAX + 4];
+            muc_presence_spec sp;
+
+            memset(&sp, 0, sizeof sp);
+            if (build_from_jid(from, sizeof from, r->bare,
+                               existing->nick) != 0)
+                return -1;
+            sp.from = from;
+            sp.to = snapshot->full;
+            sp.aff = existing->affiliation;
+            sp.role = existing->role;
+            sp.jid = jid_visible(&r->cfg, existing->role)
+                         ? snapshot->full
+                         : NULL;
+            sp.codes = r->cfg.whois_anyone ? self_codes : self_code_only;
+            sp.code_count = r->cfg.whois_anyone ? 2 : 1;
+            if (out_add_presence(out, snapshot->conn, &sp) != 0)
+                return -1;
+        }
+        {
+            sg_node *subj = build_subject_message(r, snapshot->full);
+
+            if (!subj || mdg_out_add(out, snapshot->conn, subj) != 0) {
+                mdg_sg_free(subj);
+                return -1;
+            }
+        }
+        return 1;
+    }
+    if (aff == XMP_AFF_OUTCAST) {
+        if (presence_fail(out, snapshot, root, addr, "auth", "forbidden",
+                          "banned from room") != 0)
+            return -1;
+        return 1;
+    }
+    if (cfg.membersonly && aff != XMP_AFF_MEMBER && aff != XMP_AFF_ADMIN &&
+        aff != XMP_AFF_OWNER) {
+        if (presence_fail(out, snapshot, root, addr, "auth",
+                          "registration-required",
+                          "members-only room") != 0)
+            return -1;
+        return 1;
+    }
+    if (resp->outcome == MDG_MUC_OP_RESERVED_NICK_REQUIRED) {
+        if (presence_fail(out, snapshot, root, addr, "cancel",
+                          "not-acceptable",
+                          "reserved nickname required") != 0)
+            return -1;
+        return 1;
+    }
+    if (resp->outcome == MDG_MUC_OP_NICK_RESERVED) {
+        if (presence_fail(out, snapshot, root, addr, "cancel", "conflict",
+                          "nickname reserved") != 0)
+            return -1;
+        return 1;
+    }
+    if (resp->outcome != MDG_MUC_OP_OK) {
+        if (presence_fail(out, snapshot, root, addr, "wait",
+                          "internal-server-error", "muc store failure") != 0)
+            return -1;
+        return 1;
+    }
+    if (occ_find_nick(r, req->actor_nick)) {
+        if (presence_fail(out, snapshot, root, addr, "cancel", "conflict",
+                          "nickname in use") != 0)
+            return -1;
+        return 1;
+    }
+    if ((r->occ_count >= r->cfg.maxusers && aff != XMP_AFF_OWNER &&
+         aff != XMP_AFF_ADMIN) ||
+        r->occ_count >= MDG_MUC_MAX_OCCUPANTS) {
+        if (presence_fail(out, snapshot, root, addr, "wait",
+                          "service-unavailable", "room full") != 0)
+            return -1;
+        return 1;
+    }
+    {
+        size_t i;
+        size_t old_count = r->occ_count;
+        xmp_role new_role = role_for(&r->cfg, aff);
+        const int self_codes[2] = { 110, 100 };
+        const int self_code_only[1] = { 110 };
+
+        if (occ_add(r, live, req->actor_nick, new_role, aff) != 0) {
+            if (presence_fail(out, snapshot, root, addr, "wait",
+                              "internal-server-error",
+                              "muc occupant allocation failed") != 0)
+                return -1;
+            return 1;
+        }
+        self = &r->occ[old_count];
+        for (i = 0; i < old_count; i++) {
+            mdg_muc_occupant *o = &r->occ[i];
+            char from[MDG_JID_MAX + 4];
+            muc_presence_spec sp;
+
+            memset(&sp, 0, sizeof sp);
+            if (build_from_jid(from, sizeof from, r->bare, o->nick) != 0)
+                return -1;
+            sp.from = from;
+            sp.to = snapshot->full;
+            sp.aff = o->affiliation;
+            sp.role = o->role;
+            sp.jid = jid_visible(&r->cfg, new_role) ? o->session->full
+                                                    : NULL;
+            if (out_add_presence(out, snapshot->conn, &sp) != 0)
+                return -1;
+        }
+        {
+            char from[MDG_JID_MAX + 4];
+            muc_presence_spec sp;
+
+            memset(&sp, 0, sizeof sp);
+            if (build_from_jid(from, sizeof from, r->bare,
+                               req->actor_nick) != 0)
+                return -1;
+            sp.from = from;
+            sp.to = snapshot->full;
+            sp.aff = self->affiliation;
+            sp.role = self->role;
+            sp.jid = jid_visible(&r->cfg, new_role) ? snapshot->full : NULL;
+            sp.codes = r->cfg.whois_anyone ? self_codes : self_code_only;
+            sp.code_count = r->cfg.whois_anyone ? 2 : 1;
+            if (out_add_presence(out, snapshot->conn, &sp) != 0)
+                return -1;
+        }
+        for (i = 0; i < old_count; i++) {
+            mdg_muc_occupant *o = &r->occ[i];
+            char from[MDG_JID_MAX + 4];
+            muc_presence_spec sp;
+
+            memset(&sp, 0, sizeof sp);
+            if (build_from_jid(from, sizeof from, r->bare,
+                               req->actor_nick) != 0)
+                return -1;
+            sp.from = from;
+            sp.to = o->session->full;
+            sp.aff = self->affiliation;
+            sp.role = self->role;
+            sp.jid = jid_visible(&r->cfg, o->role) ? snapshot->full : NULL;
+            if (out_add_presence(out, o->session->conn, &sp) != 0)
+                return -1;
+        }
+        {
+            sg_node *subj = build_subject_message(r, snapshot->full);
+
+            if (!subj || mdg_out_add(out, snapshot->conn, subj) != 0) {
+                mdg_sg_free(subj);
+                return -1;
+            }
+        }
+        mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "%s joined room %s as %s",
+                snapshot->full, r->bare, req->actor_nick);
+        return 1;
+    }
+}
+
+int mdg_muc_leave_locked_apply_async(mdg_muc *m,
+                                     const mdg_muc_cfg_request *req,
+                                     const mdg_muc_cfg_response *resp,
+                                     const mdg_session *snapshot,
+                                     int reply_allowed, mdg_out *out)
+{
+    mdg_muc_room *r;
+
+    (void)resp;
+    if (!m || !req || !resp || !snapshot || !out)
+        return -1;
+    r = room_find(m, req->room);
+    if (!r || r->gen != req->room_gen)
+        return 0;
+    if (reply_allowed) {
+        char from[MDG_JID_MAX + 4];
+        muc_presence_spec sp;
+
+        if (build_from_jid(from, sizeof from, r->bare,
+                           req->actor_nick) != 0)
+            return -1;
+        memset(&sp, 0, sizeof sp);
+        sp.from = from;
+        sp.to = snapshot->full;
+        sp.unavailable = 1;
+        sp.aff = XMP_AFF_NONE;
+        sp.role = XMP_ROLE_NONE;
+        sp.destroy = 1;
+        if (snapshot->conn &&
+            out_add_presence(out, snapshot->conn, &sp) != 0)
+            return -1;
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "destroyed locked room %s",
+            r->bare);
+    room_drop_index(m, room_find_index(m, r->bare));
+    return 1;
+}
+
+int mdg_muc_leave_empty_apply_async(
+    mdg_muc *m, const mdg_muc_leave_bg_request *req,
+    const mdg_muc_leave_bg_response *resp, const mdg_session *live,
+    const mdg_session *snapshot, mdg_out *out)
+{
+    mdg_muc_room *r;
+    size_t idx = SIZE_MAX;
+    size_t i;
+    char nick[MDG_RESOURCE_MAX];
+    char from[MDG_JID_MAX + 4];
+    xmp_affiliation aff;
+    xmp_role role;
+
+    (void)resp;
+    if (!m || !req || !resp || !snapshot || !out)
+        return -1;
+    r = room_find(m, req->room);
+    if (!r || r->gen != req->room_gen)
+        return 0;
+    for (i = 0; i < r->occ_count; i++) {
+        if (live && r->occ[i].session == live) {
+            idx = i;
+            break;
+        }
+        if (!live && r->occ[i].session &&
+            strcmp(r->occ[i].session->full, req->leaver_full) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == SIZE_MAX)
+        return 1;
+    copy_str(nick, sizeof nick, r->occ[idx].nick);
+    aff = r->occ[idx].affiliation;
+    role = r->occ[idx].role;
+    occ_remove_at(r, idx);
+    if (build_from_jid(from, sizeof from, r->bare, nick) != 0)
+        return -1;
+    if (req->send_self) {
+        const int code110[1] = { 110 };
+        muc_presence_spec sp;
+
+        memset(&sp, 0, sizeof sp);
+        sp.from = from;
+        sp.to = snapshot->full;
+        sp.unavailable = 1;
+        sp.aff = aff;
+        sp.role = XMP_ROLE_NONE;
+        sp.jid = jid_visible(&r->cfg, role) ? snapshot->full : NULL;
+        sp.codes = code110;
+        sp.code_count = 1;
+        if (snapshot->conn &&
+            out_add_presence(out, snapshot->conn, &sp) != 0)
+            return -1;
+    }
+    for (i = 0; i < r->occ_count; i++) {
+        mdg_muc_occupant *o = &r->occ[i];
+        muc_presence_spec sp;
+
+        memset(&sp, 0, sizeof sp);
+        sp.from = from;
+        sp.to = o->session->full;
+        sp.unavailable = 1;
+        sp.aff = aff;
+        sp.role = XMP_ROLE_NONE;
+        sp.jid = jid_visible(&r->cfg, o->role) ? snapshot->full : NULL;
+        if (out_add_presence(out, o->session->conn, &sp) != 0)
+            return -1;
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "%s left room %s as %s",
+            snapshot->full, r->bare, nick);
+    if (r->occ_count == 0 && !r->cfg.persistent)
+        room_drop_index(m, room_find_index(m, r->bare));
+    return 1;
+}
+
+int mdg_muc_prepare_subject_async(mdg_muc *m, const mdg_session *sender,
+                                  const sp_node *root,
+                                  mdg_muc_archive_async_request *req)
+{
+    mdg_jid to;
+    const char *to_attr;
+    const char *type;
+    const char *err_type = NULL;
+    const char *cond = NULL;
+    sg_node *clone = NULL;
+    int fits;
+    mdg_muc_room *r;
+    mdg_muc_occupant *occ;
+    int has_body = 0;
+    int has_subject = 0;
+    const char *subject_text = NULL;
+    size_t i;
+    char from[MDG_JID_MAX + 4];
+    uint8_t *base = NULL;
+    size_t base_len = 0;
+
+    if (!m || !sender || !root || !req)
+        return -1;
+    memset(req, 0, sizeof *req);
+    if (!m->enabled || !root->local ||
+        strcmp(root->local, "message") != 0)
+        return 0;
+    to_attr = mdg_sp_attr(root, "to");
+    if (!to_attr || mdg_jid_parse(to_attr, &to) != MDG_JID_OK ||
+        !mdg_domain_equal(to.domain, m->muc_domain))
+        return 0;
+    if (!check_sender_from(root, sender, &err_type, &cond))
+        return 0;
+    if (!to.has_localpart || to.has_resource)
+        return 0;
+    if (mdg_sg_from_sp(root, NULL, &clone) != MDG_SG_OK || !clone) {
+        mdg_sg_free(clone);
+        return 0;
+    }
+    fits = mdg_sg_measure(clone, MDG_MUC_MESSAGE_XML_MAX);
+    mdg_sg_free(clone);
+    if (fits != 1)
+        return 0;
+    type = mdg_sp_attr(root, "type");
+    if (!type || strcmp(type, "groupchat") != 0)
+        return 0;
+    r = room_find(m, to.bare);
+    if (!r)
+        return 0;
+    occ = occ_find_session(r, sender);
+    if (!occ || occ->role == XMP_ROLE_VISITOR)
+        return 0;
+    for (i = 0; i < root->child_count; i++) {
+        const sp_node *c = &root->children[i];
+        const char *cns = c->ns ? c->ns : "";
+
+        if ((cns[0] == '\0' || strcmp(cns, MDG_MUC_CLIENT_NS) == 0) &&
+            c->local) {
+            if (strcmp(c->local, "body") == 0) {
+                has_body = 1;
+            } else if (strcmp(c->local, "subject") == 0) {
+                if (!has_subject)
+                    subject_text = c->text ? c->text : "";
+                has_subject = 1;
+            }
+        }
+    }
+    if (has_body || !has_subject)
+        return 0;
+    if (!(occ->role == XMP_ROLE_MODERATOR ||
+          (r->cfg.changesubject && occ->role == XMP_ROLE_PARTICIPANT)))
+        return 0;
+    if (strlen(subject_text) > MDG_MUC_TEXT_MAX)
+        return 0;
+    if (build_from_jid(from, sizeof from, r->bare, occ->nick) != 0)
+        return 0;
+    if (mdg_muc_build_groupchat_base(root, from, r->cfg.whois_anyone,
+                                     occ->affiliation, occ->role,
+                                     sender->full, &base, &base_len) != 0)
+        return -1;
+    if (base_len == 0 || base_len > MDG_MUC_ASYNC_BLOB_MAX) {
+        free(base);
+        return -1;
+    }
+    req->subop = MDG_MUC_SUB_SUBJECT;
+    copy_str(req->room, sizeof req->room, r->bare);
+    copy_str(req->archive, sizeof req->archive,
+             r->archive ? r->archive : "");
+    req->room_gen = r->gen;
+    copy_str(req->sender_bare, sizeof req->sender_bare, sender->bare);
+    req->whois_anyone = r->cfg.whois_anyone ? 1 : 0;
+    req->ts = (int64_t)xp_wall_ms();
+    req->base_blob = base;
+    req->base_len = base_len;
+    copy_str(req->subject, sizeof req->subject, subject_text);
+    return 1;
+}
+
+int mdg_muc_archive_apply_subject_async(
+    mdg_muc *m, const mdg_muc_archive_async_request *req,
+    const mdg_muc_archive_async_response *resp, mdg_out *out)
+{
+    mdg_muc_room *r;
+    sp_node *base_sp = NULL;
+    sg_node *base_sg = NULL;
+    sg_node *room_node = NULL;
+    size_t i;
+
+    if (!m || !req || !resp || !out)
+        return -1;
+    r = room_find(m, req->room);
+    if (!r || r->gen != req->room_gen)
+        return 0;
+    {
+        char *subject = req->subject[0] != '\0' ? dup_str(req->subject) : NULL;
+
+        if (req->subject[0] != '\0' && !subject)
+            return -1;
+        free(r->subject);
+        r->subject = subject;
+        r->has_subject_ts = 1;
+        r->subject_ts = req->ts;
+    }
+    if (mdg_muc_parse_sg_bytes(req->base_blob, req->base_len, &base_sp,
+                               &base_sg) != 0)
+        return -1;
+    mdg_sp_free(base_sp);
+    base_sp = NULL;
+    if (build_groupchat_node_pair(base_sg, r->bare, resp->room_uid, NULL,
+                                  NULL, &room_node, NULL) != 0)
+        goto fail;
+    for (i = 0; i < r->occ_count; i++) {
+        sg_node *wire = sg_clone(room_node);
+
+        if (!wire ||
+            node_add_attr(wire, "to", r->occ[i].session->full) != 0) {
+            mdg_sg_free(wire);
+            goto fail;
+        }
+        if (mdg_out_add(out, r->occ[i].session->conn, wire) != 0) {
+            mdg_sg_free(wire);
+            goto fail;
+        }
+    }
+    mdg_sg_free(room_node);
+    mdg_sg_free(base_sg);
+    mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "subject change in %s",
+            r->bare);
+    return 1;
+
+fail:
+    mdg_sg_free(room_node);
+    mdg_sg_free(base_sg);
+    return -1;
+}
+
 /* ---- lifecycle ---------------------------------------------------------- */
 
 void mdg_muc_init(mdg_muc *m, xmp_persistence *store, mdg_mam *mam,

@@ -14,12 +14,30 @@
 
 #define MDG_MUC_ASYNC_COMPONENT "mdg_muc_async"
 
+static void free_op_ctx(void *vp);
+static int build_cfg_keys(const mdg_muc_cfg_request *req,
+                          mdg_async_key keys[MDG_ASYNC_MAX_KEYS],
+                          size_t *out_count);
+static void free_leave_bg_ctx(void *vp);
+static void free_archive_ctx(void *vp);
+static void submit_compensation_destroy(mdg_async *a,
+                                        const mdg_async_pending_view *p,
+                                        const mdg_muc_cfg_request *ctx,
+                                        const char *archive);
+
 static void set_err(xmp_error *err, xmp_status code)
 {
     if (err) {
         xmp_error_clear(err);
         err->code = code;
     }
+}
+
+static void copy_str(char *dst, size_t cap, const char *src)
+{
+    if (!dst || cap == 0)
+        return;
+    snprintf(dst, cap, "%s", src ? src : "");
 }
 
 static int canonical_bare(const char *s)
@@ -294,7 +312,12 @@ static int req_fields_valid(const mdg_muc_cfg_request *r)
     if (!bounded_len(r->room, sizeof r->room, &n) ||
         !canonical_bare(r->room))
         return 0;
-    if (!bounded_len(r->archive, sizeof r->archive, &n) || n == 0)
+    if (!bounded_len(r->archive, sizeof r->archive, &n))
+        return 0;
+    if (n == 0 && r->subop != MDG_MUC_SUB_JOIN_CREATE)
+        return 0;
+    if (r->subop == MDG_MUC_SUB_JOIN_CREATE &&
+        (r->lock_timeout_ms <= 0 || r->now_ms < 0))
         return 0;
     if (!bounded_len(r->actor_bare, sizeof r->actor_bare, &n) ||
         !canonical_bare(r->actor_bare))
@@ -306,6 +329,8 @@ static int req_fields_valid(const mdg_muc_cfg_request *r)
         n > MDG_RESOURCE_MAX - 1u)
         return 0;
     if (n > 0 && !canonical_resource(r->actor_nick))
+        return 0;
+    if (r->subop == MDG_MUC_SUB_JOIN_CREATE && n == 0)
         return 0;
     if ((unsigned)r->actor_aff > (unsigned)XMP_AFF_OUTCAST ||
         (unsigned)r->actor_role > (unsigned)XMP_ROLE_VISITOR)
@@ -370,7 +395,8 @@ size_t mdg_muc_cfg_request_size(const mdg_muc_cfg_request *r)
     if (size_str(r->room, &total, MDG_ASYNC_MUC_CONFIG_REQUEST_CAP) != 0 ||
         size_str(r->archive, &total, MDG_ASYNC_MUC_CONFIG_REQUEST_CAP) != 0)
         return 0;
-    if (add_size(&total, 8u, MDG_ASYNC_MUC_CONFIG_REQUEST_CAP) != 0)
+    if (add_size(&total, 8u + 8u + 8u,
+                 MDG_ASYNC_MUC_CONFIG_REQUEST_CAP) != 0)
         return 0;
     if (size_str(r->actor_bare, &total, MDG_ASYNC_MUC_CONFIG_REQUEST_CAP) !=
             0 ||
@@ -428,6 +454,8 @@ int mdg_muc_cfg_request_pack(void *buf, size_t cap,
         mdg_aw_put_str(&w, r->room) != 0 ||
         mdg_aw_put_str(&w, r->archive) != 0 ||
         mdg_aw_put_u64(&w, r->room_gen) != 0 ||
+        mdg_aw_put_u64(&w, (uint64_t)r->now_ms) != 0 ||
+        mdg_aw_put_u64(&w, (uint64_t)r->lock_timeout_ms) != 0 ||
         mdg_aw_put_str(&w, r->actor_bare) != 0 ||
         mdg_aw_put_str(&w, r->actor_full) != 0 ||
         mdg_aw_put_str(&w, r->actor_nick) != 0 ||
@@ -469,6 +497,8 @@ int mdg_muc_cfg_request_unpack(const void *payload, size_t len,
     uint32_t aff = 0;
     uint32_t role = 0;
     uint32_t count = 0;
+    uint64_t now_ms = 0;
+    uint64_t lock_timeout_ms = 0;
     size_t i;
 
     if (!out)
@@ -500,6 +530,8 @@ int mdg_muc_cfg_request_unpack(const void *payload, size_t len,
     if (mdg_aw_get_str(&r, out->room, sizeof out->room) != 0 ||
         mdg_aw_get_str(&r, out->archive, sizeof out->archive) != 0 ||
         mdg_aw_get_u64(&r, &out->room_gen) != 0 ||
+        mdg_aw_get_u64(&r, &now_ms) != 0 ||
+        mdg_aw_get_u64(&r, &lock_timeout_ms) != 0 ||
         mdg_aw_get_str(&r, out->actor_bare, sizeof out->actor_bare) != 0 ||
         mdg_aw_get_str(&r, out->actor_full, sizeof out->actor_full) != 0 ||
         mdg_aw_get_str(&r, out->actor_nick, sizeof out->actor_nick) != 0 ||
@@ -507,8 +539,12 @@ int mdg_muc_cfg_request_unpack(const void *payload, size_t len,
         mdg_aw_get_u32(&r, &role) != 0)
         goto fail;
     if (aff > (uint32_t)XMP_AFF_OUTCAST ||
-        role > (uint32_t)XMP_ROLE_VISITOR)
+        role > (uint32_t)XMP_ROLE_VISITOR ||
+        now_ms > (uint64_t)INT64_MAX ||
+        lock_timeout_ms > (uint64_t)INT64_MAX)
         goto fail;
+    out->now_ms = (int64_t)now_ms;
+    out->lock_timeout_ms = (int64_t)lock_timeout_ms;
     out->actor_aff = (xmp_affiliation)aff;
     out->actor_role = (xmp_role)role;
     if (cfg_unpack(&r, &out->cfg) != 0)
@@ -800,6 +836,483 @@ fail:
     return -1;
 }
 
+/* ---- MUC_LEAVE_BG codec ------------------------------------------------ */
+
+static int leave_bg_req_valid(const mdg_muc_leave_bg_request *r)
+{
+    size_t n = 0;
+
+    if (!r)
+        return 0;
+    if (r->mode < MDG_MUC_LEAVE_CLIENT_EMPTY ||
+        r->mode > MDG_MUC_LEAVE_COMPENSATE)
+        return 0;
+    if (!bool_field_ok(r->send_self) || r->reserved != 0)
+        return 0;
+    if (!bounded_len(r->room, sizeof r->room, &n) || !canonical_bare(r->room))
+        return 0;
+    if (!bounded_len(r->archive, sizeof r->archive, &n) || n == 0)
+        return 0;
+    if (!bounded_len(r->leaver_bare, sizeof r->leaver_bare, &n) ||
+        !canonical_bare(r->leaver_bare))
+        return 0;
+    if (!bounded_len(r->leaver_full, sizeof r->leaver_full, &n) ||
+        !canonical_full(r->leaver_full))
+        return 0;
+    if (!bounded_len(r->nick, sizeof r->nick, &n) ||
+        n > MDG_RESOURCE_MAX - 1u)
+        return 0;
+    if (n > 0 && !canonical_resource(r->nick))
+        return 0;
+    if ((unsigned)r->aff > (unsigned)XMP_AFF_OUTCAST ||
+        (unsigned)r->role > (unsigned)XMP_ROLE_VISITOR)
+        return 0;
+    return 1;
+}
+
+void mdg_muc_leave_bg_request_free(mdg_muc_leave_bg_request *r)
+{
+    if (!r)
+        return;
+    memset(r, 0, sizeof *r);
+}
+
+size_t mdg_muc_leave_bg_request_size(const mdg_muc_leave_bg_request *r)
+{
+    size_t total = 20u;
+
+    if (!leave_bg_req_valid(r))
+        return 0;
+    if (size_str(r->room, &total, MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP) != 0 ||
+        size_str(r->archive, &total, MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP) !=
+            0 ||
+        add_size(&total, 8u, MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP) != 0 ||
+        size_str(r->leaver_bare, &total,
+                 MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP) != 0 ||
+        size_str(r->leaver_full, &total,
+                 MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP) != 0 ||
+        size_str(r->nick, &total, MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP) != 0 ||
+        add_size(&total, 8u, MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP) != 0)
+        return 0;
+    return total;
+}
+
+int mdg_muc_leave_bg_request_pack(void *buf, size_t cap,
+                                  const mdg_muc_leave_bg_request *r,
+                                  size_t *out_len)
+{
+    mdg_aw_writer w;
+    size_t need;
+
+    if (out_len)
+        *out_len = 0;
+    if (!buf || !r)
+        return -1;
+    need = mdg_muc_leave_bg_request_size(r);
+    if (need == 0 || cap < need)
+        return -1;
+    mdg_aw_writer_init(&w, buf, cap);
+    if (mdg_aw_put_u32(&w, MDG_MUC_ASYNC_REQ_VERSION) != 0 ||
+        mdg_aw_put_u32(&w, r->mode) != 0 ||
+        mdg_aw_put_u32(&w, r->send_self) != 0 ||
+        mdg_aw_put_u32(&w, r->reserved) != 0 ||
+        mdg_aw_put_u32(&w, r->chain_flags) != 0 ||
+        mdg_aw_put_str(&w, r->room) != 0 ||
+        mdg_aw_put_str(&w, r->archive) != 0 ||
+        mdg_aw_put_u64(&w, r->room_gen) != 0 ||
+        mdg_aw_put_str(&w, r->leaver_bare) != 0 ||
+        mdg_aw_put_str(&w, r->leaver_full) != 0 ||
+        mdg_aw_put_str(&w, r->nick) != 0 ||
+        mdg_aw_put_u32(&w, (uint32_t)r->aff) != 0 ||
+        mdg_aw_put_u32(&w, (uint32_t)r->role) != 0 ||
+        mdg_aw_writer_overflow(&w) || mdg_aw_writer_len(&w) != need)
+        return -1;
+    if (out_len)
+        *out_len = need;
+    return 0;
+}
+
+int mdg_muc_leave_bg_request_unpack(const void *payload, size_t len,
+                                    mdg_muc_leave_bg_request *out)
+{
+    mdg_aw_reader r;
+    uint32_t version = 0;
+    uint32_t mode = 0;
+    uint32_t send_self = 0;
+    uint32_t reserved = 0;
+    uint32_t chain_flags = 0;
+    uint32_t aff = 0;
+    uint32_t role = 0;
+
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof *out);
+    if (!payload || len < 20u || len > MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP)
+        return -1;
+    mdg_aw_reader_init(&r, payload, len);
+    if (mdg_aw_get_u32(&r, &version) != 0 ||
+        mdg_aw_get_u32(&r, &mode) != 0 ||
+        mdg_aw_get_u32(&r, &send_self) != 0 ||
+        mdg_aw_get_u32(&r, &reserved) != 0 ||
+        mdg_aw_get_u32(&r, &chain_flags) != 0)
+        return -1;
+    if (version != MDG_MUC_ASYNC_REQ_VERSION ||
+        mode < MDG_MUC_LEAVE_CLIENT_EMPTY ||
+        mode > MDG_MUC_LEAVE_COMPENSATE || send_self > 1u ||
+        reserved != 0 || chain_flags > 255u)
+        return -1;
+    out->mode = (uint8_t)mode;
+    out->send_self = (uint8_t)send_self;
+    out->chain_flags = (uint8_t)chain_flags;
+    if (mdg_aw_get_str(&r, out->room, sizeof out->room) != 0 ||
+        mdg_aw_get_str(&r, out->archive, sizeof out->archive) != 0 ||
+        mdg_aw_get_u64(&r, &out->room_gen) != 0 ||
+        mdg_aw_get_str(&r, out->leaver_bare, sizeof out->leaver_bare) != 0 ||
+        mdg_aw_get_str(&r, out->leaver_full, sizeof out->leaver_full) != 0 ||
+        mdg_aw_get_str(&r, out->nick, sizeof out->nick) != 0 ||
+        mdg_aw_get_u32(&r, &aff) != 0 ||
+        mdg_aw_get_u32(&r, &role) != 0)
+        return -1;
+    if (aff > (uint32_t)XMP_AFF_OUTCAST ||
+        role > (uint32_t)XMP_ROLE_VISITOR)
+        return -1;
+    out->aff = (xmp_affiliation)aff;
+    out->role = (xmp_role)role;
+    if (!mdg_aw_reader_done(&r) || !leave_bg_req_valid(out)) {
+        mdg_muc_leave_bg_request_free(out);
+        return -1;
+    }
+    return 0;
+}
+
+void mdg_muc_leave_bg_response_free(mdg_muc_leave_bg_response *r)
+{
+    if (r)
+        memset(r, 0, sizeof *r);
+}
+
+size_t mdg_muc_leave_bg_response_size(const mdg_muc_leave_bg_response *r)
+{
+    if (!r || (unsigned)r->outcome > (unsigned)MDG_MUC_OP_NICK_RESERVED ||
+        (r->flags & ~MDG_MUC_LEAVE_BG_RESP_FLAG_ALL) != 0)
+        return 0;
+    return 16u;
+}
+
+int mdg_muc_leave_bg_response_pack(void *buf, size_t cap,
+                                   const mdg_muc_leave_bg_response *r,
+                                   size_t *out_len)
+{
+    mdg_aw_writer w;
+    size_t need;
+
+    if (out_len)
+        *out_len = 0;
+    if (!buf || !r)
+        return -1;
+    need = mdg_muc_leave_bg_response_size(r);
+    if (need == 0 || cap < need)
+        return -1;
+    mdg_aw_writer_init(&w, buf, cap);
+    if (mdg_aw_put_u32(&w, MDG_MUC_ASYNC_RESP_VERSION) != 0 ||
+        mdg_aw_put_u32(&w, (uint32_t)r->outcome) != 0 ||
+        mdg_aw_put_u32(&w, r->flags) != 0 ||
+        mdg_aw_put_u32(&w, 0u) != 0 ||
+        mdg_aw_writer_overflow(&w) || mdg_aw_writer_len(&w) != need)
+        return -1;
+    if (out_len)
+        *out_len = need;
+    return 0;
+}
+
+int mdg_muc_leave_bg_response_unpack(const void *payload, size_t len,
+                                     mdg_muc_leave_bg_response *out)
+{
+    mdg_aw_reader r;
+    uint32_t version = 0;
+    uint32_t outcome = 0;
+    uint32_t flags = 0;
+    uint32_t reserved = 0;
+
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof *out);
+    if (!payload || len != 16u)
+        return -1;
+    mdg_aw_reader_init(&r, payload, len);
+    if (mdg_aw_get_u32(&r, &version) != 0 ||
+        mdg_aw_get_u32(&r, &outcome) != 0 ||
+        mdg_aw_get_u32(&r, &flags) != 0 ||
+        mdg_aw_get_u32(&r, &reserved) != 0)
+        return -1;
+    if (version != MDG_MUC_ASYNC_RESP_VERSION || reserved != 0 ||
+        outcome > (uint32_t)MDG_MUC_OP_NICK_RESERVED ||
+        (flags & ~MDG_MUC_LEAVE_BG_RESP_FLAG_ALL) != 0 ||
+        !mdg_aw_reader_done(&r))
+        return -1;
+    out->outcome = (mdg_muc_outcome)outcome;
+    out->flags = flags;
+    return 0;
+}
+
+/* ---- MUC_ARCHIVE (SUBJECT) codec --------------------------------------- */
+
+static int archive_req_valid(const mdg_muc_archive_async_request *r)
+{
+    size_t n = 0;
+
+    if (!r)
+        return 0;
+    if (r->subop != MDG_MUC_SUB_SUBJECT || r->flags != 0 ||
+        r->reserved != 0)
+        return 0;
+    if (!bool_field_ok(r->whois_anyone) || r->ts < 0)
+        return 0;
+    if (!bounded_len(r->room, sizeof r->room, &n) || !canonical_bare(r->room))
+        return 0;
+    if (!bounded_len(r->archive, sizeof r->archive, &n) || n == 0)
+        return 0;
+    if (!bounded_len(r->sender_bare, sizeof r->sender_bare, &n) ||
+        !canonical_bare(r->sender_bare))
+        return 0;
+    if (!r->base_blob || r->base_len == 0 ||
+        r->base_len > MDG_MUC_ASYNC_BLOB_MAX)
+        return 0;
+    if (!bounded_len(r->subject, sizeof r->subject, &n) ||
+        n > MDG_MUC_TEXT_MAX)
+        return 0;
+    return 1;
+}
+
+void mdg_muc_archive_async_request_free(mdg_muc_archive_async_request *r)
+{
+    if (!r)
+        return;
+    free(r->base_blob);
+    memset(r, 0, sizeof *r);
+}
+
+size_t mdg_muc_archive_async_request_size(
+    const mdg_muc_archive_async_request *r)
+{
+    size_t total = 16u;
+
+    if (!archive_req_valid(r))
+        return 0;
+    if (size_str(r->room, &total, MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0 ||
+        size_str(r->archive, &total, MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) !=
+            0 ||
+        add_size(&total, 8u, MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0 ||
+        size_str(r->sender_bare, &total,
+                 MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0 ||
+        add_size(&total, 8u, MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0 ||
+        add_size(&total, 4u + r->base_len,
+                 MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0 ||
+        size_str(r->subject, &total,
+                 MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0)
+        return 0;
+    return total;
+}
+
+int mdg_muc_archive_async_request_pack(
+    void *buf, size_t cap, const mdg_muc_archive_async_request *r,
+    size_t *out_len)
+{
+    mdg_aw_writer w;
+    size_t need;
+
+    if (out_len)
+        *out_len = 0;
+    if (!buf || !r)
+        return -1;
+    need = mdg_muc_archive_async_request_size(r);
+    if (need == 0 || cap < need)
+        return -1;
+    mdg_aw_writer_init(&w, buf, cap);
+    if (mdg_aw_put_u32(&w, MDG_MUC_ASYNC_REQ_VERSION) != 0 ||
+        mdg_aw_put_u32(&w, r->subop) != 0 ||
+        mdg_aw_put_u32(&w, r->whois_anyone) != 0 ||
+        mdg_aw_put_u32(&w, 0u) != 0 ||
+        mdg_aw_put_str(&w, r->room) != 0 ||
+        mdg_aw_put_str(&w, r->archive) != 0 ||
+        mdg_aw_put_u64(&w, r->room_gen) != 0 ||
+        mdg_aw_put_str(&w, r->sender_bare) != 0 ||
+        mdg_aw_put_u64(&w, (uint64_t)r->ts) != 0 ||
+        mdg_aw_put_bytes(&w, r->base_blob, r->base_len) != 0 ||
+        mdg_aw_put_str(&w, r->subject) != 0 ||
+        mdg_aw_writer_overflow(&w) || mdg_aw_writer_len(&w) != need)
+        return -1;
+    if (out_len)
+        *out_len = need;
+    return 0;
+}
+
+int mdg_muc_archive_async_request_unpack(
+    const void *payload, size_t len, mdg_muc_archive_async_request *out)
+{
+    mdg_aw_reader r;
+    uint32_t version = 0;
+    uint32_t subop = 0;
+    uint32_t whois = 0;
+    uint32_t reserved = 0;
+    uint64_t ts = 0;
+
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof *out);
+    if (!payload || len < 16u || len > MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP)
+        return -1;
+    mdg_aw_reader_init(&r, payload, len);
+    if (mdg_aw_get_u32(&r, &version) != 0 ||
+        mdg_aw_get_u32(&r, &subop) != 0 ||
+        mdg_aw_get_u32(&r, &whois) != 0 ||
+        mdg_aw_get_u32(&r, &reserved) != 0)
+        return -1;
+    if (version != MDG_MUC_ASYNC_REQ_VERSION ||
+        subop != MDG_MUC_SUB_SUBJECT || whois > 1u || reserved != 0)
+        return -1;
+    out->subop = (uint8_t)subop;
+    out->whois_anyone = (int)whois;
+    if (mdg_aw_get_str(&r, out->room, sizeof out->room) != 0 ||
+        mdg_aw_get_str(&r, out->archive, sizeof out->archive) != 0 ||
+        mdg_aw_get_u64(&r, &out->room_gen) != 0 ||
+        mdg_aw_get_str(&r, out->sender_bare, sizeof out->sender_bare) != 0 ||
+        mdg_aw_get_u64(&r, &ts) != 0 || ts > (uint64_t)INT64_MAX)
+        goto fail;
+    if (r.pos > r.len || r.len - r.pos < 4u)
+        goto fail;
+    if (len < 4u || r.pos > len - 4u)
+        goto fail;
+    {
+        size_t avail = r.len - r.pos;
+        unsigned char *blob = NULL;
+        size_t got = 0;
+
+        blob = (unsigned char *)malloc(avail);
+        if (!blob)
+            goto fail;
+        if (mdg_aw_get_bytes(&r, blob, avail, &got) != 0) {
+            free(blob);
+            goto fail;
+        }
+        if (got == 0 || got > MDG_MUC_ASYNC_BLOB_MAX) {
+            free(blob);
+            goto fail;
+        }
+        out->base_blob = blob;
+        out->base_len = got;
+    }
+    if (mdg_aw_get_str(&r, out->subject, sizeof out->subject) != 0)
+        goto fail;
+    out->ts = (int64_t)ts;
+    if (!mdg_aw_reader_done(&r) || !archive_req_valid(out))
+        goto fail;
+    return 0;
+
+fail:
+    mdg_muc_archive_async_request_free(out);
+    return -1;
+}
+
+void mdg_muc_archive_async_response_free(mdg_muc_archive_async_response *r)
+{
+    if (r)
+        memset(r, 0, sizeof *r);
+}
+
+static int archive_resp_valid(const mdg_muc_archive_async_response *r)
+{
+    size_t n = 0;
+
+    if (!r || (unsigned)r->outcome > (unsigned)MDG_MUC_OP_NICK_RESERVED ||
+        !bool_field_ok(r->changed))
+        return 0;
+    if (!bounded_len(r->room_uid, sizeof r->room_uid, &n) ||
+        n >= XMP_UID_BUF)
+        return 0;
+    if (r->outcome == MDG_MUC_OP_OK && n == 0)
+        return 0;
+    if (r->outcome != MDG_MUC_OP_OK && n != 0)
+        return 0;
+    return 1;
+}
+
+size_t mdg_muc_archive_async_response_size(
+    const mdg_muc_archive_async_response *r)
+{
+    size_t total = 16u;
+
+    if (!archive_resp_valid(r))
+        return 0;
+    if (size_str(r->room_uid, &total,
+                 MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP) != 0)
+        return 0;
+    return total;
+}
+
+int mdg_muc_archive_async_response_pack(
+    void *buf, size_t cap, const mdg_muc_archive_async_response *r,
+    size_t *out_len)
+{
+    mdg_aw_writer w;
+    size_t need;
+
+    if (out_len)
+        *out_len = 0;
+    if (!buf || !r)
+        return -1;
+    need = mdg_muc_archive_async_response_size(r);
+    if (need == 0 || cap < need)
+        return -1;
+    mdg_aw_writer_init(&w, buf, cap);
+    if (mdg_aw_put_u32(&w, MDG_MUC_ASYNC_RESP_VERSION) != 0 ||
+        mdg_aw_put_u32(&w, (uint32_t)r->outcome) != 0 ||
+        mdg_aw_put_u32(&w, (uint32_t)r->changed) != 0 ||
+        mdg_aw_put_u32(&w, 0u) != 0 ||
+        mdg_aw_put_str(&w, r->room_uid) != 0 ||
+        mdg_aw_writer_overflow(&w) || mdg_aw_writer_len(&w) != need)
+        return -1;
+    if (out_len)
+        *out_len = need;
+    return 0;
+}
+
+int mdg_muc_archive_async_response_unpack(
+    const void *payload, size_t len, mdg_muc_archive_async_response *out)
+{
+    mdg_aw_reader r;
+    uint32_t version = 0;
+    uint32_t outcome = 0;
+    uint32_t changed = 0;
+    uint32_t reserved = 0;
+
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof *out);
+    if (!payload || len < 16u || len > MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP)
+        return -1;
+    mdg_aw_reader_init(&r, payload, len);
+    if (mdg_aw_get_u32(&r, &version) != 0 ||
+        mdg_aw_get_u32(&r, &outcome) != 0 ||
+        mdg_aw_get_u32(&r, &changed) != 0 ||
+        mdg_aw_get_u32(&r, &reserved) != 0)
+        return -1;
+    if (version != MDG_MUC_ASYNC_RESP_VERSION || reserved != 0 ||
+        outcome > (uint32_t)MDG_MUC_OP_NICK_RESERVED || changed > 1u)
+        return -1;
+    out->outcome = (mdg_muc_outcome)outcome;
+    out->changed = (int)changed;
+    if (mdg_aw_get_str(&r, out->room_uid, sizeof out->room_uid) != 0)
+        goto fail;
+    if (!mdg_aw_reader_done(&r) || !archive_resp_valid(out))
+        goto fail;
+    return 0;
+
+fail:
+    mdg_muc_archive_async_response_free(out);
+    return -1;
+}
+
 /* ---- exec / continuation / timeout ------------------------------------- */
 
 static xmp_status write_response_payload(xmp_async_response *resp,
@@ -830,6 +1343,8 @@ static xmp_status write_response_payload(xmp_async_response *resp,
 static const char *gate_op_for_subop(uint8_t subop)
 {
     switch (subop) {
+    case MDG_MUC_SUB_JOIN_CREATE:
+        return "muc_join";
     case MDG_MUC_SUB_ACTIVATE:
     case MDG_MUC_SUB_RECONFIGURE:
         return "muc_config";
@@ -840,6 +1355,8 @@ static const char *gate_op_for_subop(uint8_t subop)
     case MDG_MUC_SUB_ADMIN_AFF:
     case MDG_MUC_SUB_ADMIN_ROLE:
         return "muc_admin";
+    case MDG_MUC_SUB_CLIENT_LEAVE:
+        return "muc_leave";
     default:
         return NULL;
     }
@@ -894,6 +1411,37 @@ static xmp_status muc_cfg_exec(void *exec_ctx,
     out.cfg = rq.cfg;
     if (gate_ok) {
         switch ((mdg_muc_subop)rq.subop) {
+        case MDG_MUC_SUB_JOIN_CREATE: {
+            mdg_muc_room_dto dto;
+            mdg_muc_outcome oc = MDG_MUC_OP_STORE_FAILURE;
+
+            memset(&dto, 0, sizeof dto);
+            (void)mdg_muc_room_claim_txn(
+                tx, store, rq.room, rq.actor_bare, rq.actor_nick, rq.now_ms,
+                rq.lock_timeout_ms, &dto, &oc, err);
+            if (oc == MDG_MUC_OP_OK ||
+                oc == MDG_MUC_OP_RESERVED_NICK_REQUIRED ||
+                oc == MDG_MUC_OP_NICK_RESERVED) {
+                if (dto.jid[0] != '\0') {
+                    out.room = dto;
+                    out.cfg = dto.cfg;
+                    out.state_valid = 1;
+                    out.state = dto.state;
+                    out.created = dto.created;
+                }
+                out.outcome = oc;
+                txn_ok = 1;
+            }
+            break;
+        }
+        case MDG_MUC_SUB_CLIENT_LEAVE:
+            if (mdg_muc_leave_destroy_txn(tx, rq.room, err) == 0) {
+                out.outcome = MDG_MUC_OP_OK;
+                out.destroyed = 1;
+                out.cfg = rq.cfg;
+                txn_ok = 1;
+            }
+            break;
         case MDG_MUC_SUB_ACTIVATE:
             if (mdg_muc_activate_txn(tx, rq.room, &rq.cfg, err) == 0) {
                 out.outcome = MDG_MUC_OP_OK;
@@ -1019,6 +1567,107 @@ static void emit_async_iq_error(mdg_async *a,
     mdg_out_free(&out);
 }
 
+static int emit_sync_presence_error(mdg_out *out, const mdg_session *sender,
+                                    const sp_node *root, const char *from,
+                                    const char *err_type, const char *cond,
+                                    const char *reason)
+{
+    sg_node *node = NULL;
+
+    mdg_log(MDG_LOG_INFO, MDG_MUC_ASYNC_COMPONENT,
+            "sending error to sender: %s (%s)", cond, reason);
+    if (mdg_sg_presence_error(error_id_of(root), from, sender->full,
+                              err_type, cond, &node) != MDG_SG_OK ||
+        !node) {
+        mdg_sg_free(node);
+        return -1;
+    }
+    if (mdg_out_add(out, sender->conn, node) != 0) {
+        mdg_sg_free(node);
+        return -1;
+    }
+    return 0;
+}
+
+static int emit_sync_message_error(mdg_out *out, const mdg_session *sender,
+                                   const sp_node *root, const char *from,
+                                   const char *err_type, const char *cond,
+                                   const char *reason)
+{
+    sg_node *node = NULL;
+
+    mdg_log(MDG_LOG_INFO, MDG_MUC_ASYNC_COMPONENT,
+            "sending error to sender: %s (%s)", cond, reason);
+    if (mdg_sg_message_error(error_id_of(root), from, sender->full,
+                             err_type, cond, &node) != MDG_SG_OK ||
+        !node) {
+        mdg_sg_free(node);
+        return -1;
+    }
+    if (mdg_out_add(out, sender->conn, node) != 0) {
+        mdg_sg_free(node);
+        return -1;
+    }
+    return 0;
+}
+
+static void emit_async_presence_error(mdg_async *a,
+                                      const mdg_async_pending_view *p,
+                                      const char *from, const char *err_type,
+                                      const char *cond, const char *reason)
+{
+    mdg_out out;
+    sg_node *node = NULL;
+
+    mdg_log(MDG_LOG_INFO, MDG_MUC_ASYNC_COMPONENT,
+            "sending error to sender: %s (%s)", cond, reason);
+    if (mdg_sg_presence_error(error_id_of(p->root), from, p->full,
+                              err_type, cond, &node) != MDG_SG_OK ||
+        !node) {
+        mdg_sg_free(node);
+        return;
+    }
+    memset(&out, 0, sizeof out);
+    if (mdg_out_add(&out, (mdg_conn_token)(uintptr_t)p->conn, node) != 0) {
+        mdg_sg_free(node);
+        return;
+    }
+    mdg_async_deliver_out(a, &out);
+    mdg_out_free(&out);
+}
+
+static void emit_async_message_error(mdg_async *a,
+                                     const mdg_async_pending_view *p,
+                                     const char *from, const char *err_type,
+                                     const char *cond, const char *reason)
+{
+    mdg_out out;
+    sg_node *node = NULL;
+
+    mdg_log(MDG_LOG_INFO, MDG_MUC_ASYNC_COMPONENT,
+            "sending error to sender: %s (%s)", cond, reason);
+    if (mdg_sg_message_error(error_id_of(p->root), from, p->full,
+                             err_type, cond, &node) != MDG_SG_OK ||
+        !node) {
+        mdg_sg_free(node);
+        return;
+    }
+    memset(&out, 0, sizeof out);
+    if (mdg_out_add(&out, (mdg_conn_token)(uintptr_t)p->conn, node) != 0) {
+        mdg_sg_free(node);
+        return;
+    }
+    mdg_async_deliver_out(a, &out);
+    mdg_out_free(&out);
+}
+
+static void join_addr_of_req(const mdg_muc_cfg_request *req, char *out,
+                             size_t cap)
+{
+    if (out && cap)
+        snprintf(out, cap, "%s/%s", req->room, req->actor_nick);
+}
+
 static void filter_stale_token(mdg_out *out, mdg_conn_token stale)
 {
     size_t i;
@@ -1063,14 +1712,141 @@ static int muc_cfg_continue(mdg_async *a, const mdg_async_pending_view *p,
     live = mdg_async_session_current(a, p->conn, p->session_serial,
                                      p->full);
     initiator_ok = reply_allowed && live != NULL;
+    memset(&sender, 0, sizeof sender);
+    if (ctx) {
+        sender.conn = (mdg_conn_token)(uintptr_t)p->conn;
+        snprintf(sender.localpart, sizeof sender.localpart, "%s",
+                 ctx->actor_bare);
+        snprintf(sender.full, sizeof sender.full, "%s", ctx->actor_full);
+        snprintf(sender.bare, sizeof sender.bare, "%s", ctx->actor_bare);
+        sender.serial = p->session_serial;
+        sender.active = 1;
+    }
     if (!ctx || !m) {
         if (decoded)
             mdg_muc_cfg_response_free(&resp);
         if (initiator_ok && ctx) {
-            emit_async_iq_error(a, p, ctx->room, "wait",
-                                "internal-server-error",
-                                "muc config state unavailable");
+            if (ctx->subop == MDG_MUC_SUB_JOIN_CREATE ||
+                ctx->subop == MDG_MUC_SUB_CLIENT_LEAVE) {
+                char addr[MDG_JID_MAX + MDG_RESOURCE_MAX + 4];
+                const char *from;
+
+                join_addr_of_req(ctx, addr, sizeof addr);
+                from = ctx->subop == MDG_MUC_SUB_JOIN_CREATE
+                           ? addr
+                           : ctx->actor_full;
+                emit_async_presence_error(a, p, from, "wait",
+                                          "internal-server-error",
+                                          "muc state unavailable");
+            } else {
+                emit_async_iq_error(a, p, ctx->room, "wait",
+                                    "internal-server-error",
+                                    "muc config state unavailable");
+            }
         }
+        return 0;
+    }
+    if (ctx->subop == MDG_MUC_SUB_JOIN_CREATE) {
+        char addr[MDG_JID_MAX + MDG_RESOURCE_MAX + 4];
+        int failed;
+
+        join_addr_of_req(ctx, addr, sizeof addr);
+        failed = status != XMP_OK || !decoded || resp.room.jid[0] == '\0' ||
+                 (resp.outcome != MDG_MUC_OP_OK &&
+                  resp.outcome != MDG_MUC_OP_RESERVED_NICK_REQUIRED &&
+                  resp.outcome != MDG_MUC_OP_NICK_RESERVED);
+        if (failed) {
+            if (decoded)
+                mdg_muc_cfg_response_free(&resp);
+            if (initiator_ok) {
+                emit_async_presence_error(a, p, addr, "wait",
+                                          "internal-server-error",
+                                          "muc store failure");
+            }
+            return 0;
+        }
+        memset(&out, 0, sizeof out);
+        apply_rc = mdg_muc_join_apply_async(m, ctx, &resp, live, &sender,
+                                            p->root, &out);
+        if (apply_rc == 2) {
+            char archive[MDG_JID_MAX + 24];
+
+            copy_str(archive, sizeof archive,
+                     resp.room.archive[0] ? resp.room.archive
+                                          : ctx->archive);
+            mdg_muc_cfg_response_free(&resp);
+            submit_compensation_destroy(a, p, ctx, archive);
+            return 0;
+        }
+        mdg_muc_cfg_response_free(&resp);
+        if (apply_rc == 0) {
+            mdg_out_free(&out);
+            if (initiator_ok) {
+                emit_async_presence_error(a, p, addr, "cancel",
+                                          "item-not-found", "no such room");
+            }
+            mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                    "stale room generation join dropped for %s", ctx->room);
+            return 0;
+        }
+        if (apply_rc < 0) {
+            mdg_out_free(&out);
+            if (initiator_ok) {
+                emit_async_presence_error(a, p, addr, "wait",
+                                          "internal-server-error",
+                                          "muc join failed");
+            }
+            return 0;
+        }
+        if (!initiator_ok) {
+            filter_stale_token(&out, (mdg_conn_token)(uintptr_t)p->conn);
+        }
+        if (out.count > 0)
+            mdg_async_deliver_out(a, &out);
+        mdg_out_free(&out);
+        return 0;
+    }
+    if (ctx->subop == MDG_MUC_SUB_CLIENT_LEAVE) {
+        if (status != XMP_OK || !decoded ||
+            resp.outcome != MDG_MUC_OP_OK) {
+            if (decoded)
+                mdg_muc_cfg_response_free(&resp);
+            if (initiator_ok) {
+                emit_async_presence_error(a, p, ctx->actor_full, "wait",
+                                          "internal-server-error",
+                                          "muc store failure");
+            }
+            return 0;
+        }
+        memset(&out, 0, sizeof out);
+        apply_rc = mdg_muc_leave_locked_apply_async(
+            m, ctx, &resp, &sender, initiator_ok, &out);
+        mdg_muc_cfg_response_free(&resp);
+        if (apply_rc == 0) {
+            mdg_out_free(&out);
+            if (initiator_ok) {
+                emit_async_presence_error(a, p, ctx->actor_full, "cancel",
+                                          "item-not-found", "no such room");
+            }
+            mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                    "stale room generation leave dropped for %s", ctx->room);
+            return 0;
+        }
+        if (apply_rc < 0) {
+            mdg_out_free(&out);
+            if (initiator_ok) {
+                emit_async_presence_error(a, p, ctx->actor_full, "wait",
+                                          "internal-server-error",
+                                          "muc leave failed");
+            }
+            return 0;
+        }
+        if (!initiator_ok) {
+            filter_stale_token(&out, (mdg_conn_token)(uintptr_t)p->conn);
+        }
+        if (out.count > 0)
+            mdg_async_deliver_out(a, &out);
+        mdg_out_free(&out);
         return 0;
     }
     if (status != XMP_OK || !decoded ||
@@ -1079,28 +1855,19 @@ static int muc_cfg_continue(mdg_async *a, const mdg_async_pending_view *p,
             mdg_muc_cfg_response_free(&resp);
         if (initiator_ok) {
             emit_async_iq_error(a, p, ctx->room, "wait",
-                                "internal-server-error",
-                                "muc store failure");
+                                "internal-server-error", "muc store failure");
         }
         return 0;
     }
-    memset(&sender, 0, sizeof sender);
-    sender.conn = (mdg_conn_token)(uintptr_t)p->conn;
-    snprintf(sender.localpart, sizeof sender.localpart, "%s",
-             ctx->actor_bare);
-    snprintf(sender.full, sizeof sender.full, "%s", ctx->actor_full);
-    snprintf(sender.bare, sizeof sender.bare, "%s", ctx->actor_bare);
-    sender.serial = p->session_serial;
-    sender.active = 1;
     memset(&out, 0, sizeof out);
-    apply_rc = mdg_muc_cfg_apply_async(m, ctx, &resp, &sender,
-                                       p->root, initiator_ok, &out);
+    apply_rc = mdg_muc_cfg_apply_async(m, ctx, &resp, &sender, p->root,
+                                       initiator_ok, &out);
     mdg_muc_cfg_response_free(&resp);
     if (apply_rc == 0) {
         mdg_out_free(&out);
         if (initiator_ok) {
-            emit_async_iq_error(a, p, ctx->room, "cancel",
-                                "item-not-found", "no such room");
+            emit_async_iq_error(a, p, ctx->room, "cancel", "item-not-found",
+                                "no such room");
         }
         mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
                 "stale room generation completion dropped for %s",
@@ -1111,8 +1878,7 @@ static int muc_cfg_continue(mdg_async *a, const mdg_async_pending_view *p,
         mdg_out_free(&out);
         if (initiator_ok) {
             emit_async_iq_error(a, p, ctx->room, "wait",
-                                "internal-server-error",
-                                "muc apply failed");
+                                "internal-server-error", "muc apply failed");
         }
         return 0;
     }
@@ -1143,8 +1909,21 @@ static void muc_cfg_timeout(mdg_async *a, const mdg_async_pending_view *p)
     }
     mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
             "async muc config timed out for %s", p->full);
-    emit_async_iq_error(a, p, ctx->room, "wait",
-                        "internal-server-error", "muc request timed out");
+    if (ctx->subop == MDG_MUC_SUB_JOIN_CREATE) {
+        char addr[MDG_JID_MAX + MDG_RESOURCE_MAX + 4];
+
+        join_addr_of_req(ctx, addr, sizeof addr);
+        emit_async_presence_error(a, p, addr, "wait",
+                                  "internal-server-error",
+                                  "muc request timed out");
+    } else if (ctx->subop == MDG_MUC_SUB_CLIENT_LEAVE) {
+        emit_async_presence_error(a, p, ctx->actor_full, "wait",
+                                  "internal-server-error",
+                                  "muc request timed out");
+    } else {
+        emit_async_iq_error(a, p, ctx->room, "wait",
+                            "internal-server-error", "muc request timed out");
+    }
 }
 
 const mdg_async_op_desc mdg_async_desc_muc_config = {
@@ -1156,6 +1935,606 @@ const mdg_async_op_desc mdg_async_desc_muc_config = {
     .exec = muc_cfg_exec,
     .continue_completion = muc_cfg_continue,
     .on_timeout = muc_cfg_timeout
+};
+
+static void free_leave_bg_ctx(void *vp)
+{
+    mdg_muc_leave_bg_request *ctx = (mdg_muc_leave_bg_request *)vp;
+
+    if (!ctx)
+        return;
+    mdg_muc_leave_bg_request_free(ctx);
+    free(ctx);
+}
+
+static void free_archive_ctx(void *vp)
+{
+    mdg_muc_archive_async_request *ctx =
+        (mdg_muc_archive_async_request *)vp;
+
+    if (!ctx)
+        return;
+    mdg_muc_archive_async_request_free(ctx);
+    free(ctx);
+}
+
+static mdg_async_submit_rc submit_cfg_write_req(
+    mdg_async *a, mdg_conn_id conn, const mdg_session *sender,
+    const sp_node *root, const mdg_muc_cfg_request *req)
+{
+    mdg_muc_cfg_request *ctx;
+    mdg_async_key keys[MDG_ASYNC_MAX_KEYS];
+    size_t key_count = 0;
+    unsigned char *payload;
+    size_t need;
+    size_t plen = 0;
+    uint32_t i;
+    mdg_async_submit_rc rc;
+
+    if (!a || conn == MDG_WM_CONN_NONE || !sender || !root || !req)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    need = mdg_muc_cfg_request_size(req);
+    if (need == 0 || need > MDG_ASYNC_MUC_CONFIG_REQUEST_CAP)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    payload = (unsigned char *)malloc(need);
+    if (!payload)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    if (mdg_muc_cfg_request_pack(payload, need, req, &plen) != 0 ||
+        plen != need) {
+        free(payload);
+        return MDG_ASYNC_SUBMIT_ERROR;
+    }
+    ctx = (mdg_muc_cfg_request *)calloc(1, sizeof *ctx);
+    if (!ctx) {
+        free(payload);
+        return MDG_ASYNC_SUBMIT_ERROR;
+    }
+    *ctx = *req;
+    ctx->items = NULL;
+    if (req->item_count > 0) {
+        ctx->items = (mdg_muc_admin_item *)calloc(
+            req->item_count, sizeof *ctx->items);
+        if (!ctx->items) {
+            free(payload);
+            free(ctx);
+            return MDG_ASYNC_SUBMIT_ERROR;
+        }
+        for (i = 0; i < req->item_count; i++)
+            ctx->items[i] = req->items[i];
+    }
+    if (build_cfg_keys(ctx, keys, &key_count) != 0) {
+        free(payload);
+        free_op_ctx(ctx);
+        return MDG_ASYNC_SUBMIT_ERROR;
+    }
+    rc = mdg_async_submit_write(
+        a, MDG_ASYNC_KIND_MUC_CONFIG, conn, sender->serial, sender->bare,
+        sender->full, root, keys, key_count, ctx, free_op_ctx, payload,
+        plen);
+    free(payload);
+    if (rc != MDG_ASYNC_SUBMIT_OK)
+        free_op_ctx(ctx);
+    return rc;
+}
+
+static mdg_async_submit_rc submit_leave_bg_write_req(
+    mdg_async *a, mdg_conn_id conn, uint64_t serial, const char *sender_bare,
+    const char *sender_full, const sp_node *root,
+    const mdg_muc_leave_bg_request *req)
+{
+    mdg_muc_leave_bg_request *ctx;
+    mdg_async_key keys[2];
+    unsigned char *payload;
+    size_t need;
+    size_t plen = 0;
+    size_t len;
+    mdg_async_submit_rc rc;
+
+    if (!a || conn == MDG_WM_CONN_NONE || !sender_bare || !sender_full ||
+        !req)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    need = mdg_muc_leave_bg_request_size(req);
+    if (need == 0 || need > MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    payload = (unsigned char *)malloc(need);
+    if (!payload)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    if (mdg_muc_leave_bg_request_pack(payload, need, req, &plen) != 0 ||
+        plen != need) {
+        free(payload);
+        return MDG_ASYNC_SUBMIT_ERROR;
+    }
+    ctx = (mdg_muc_leave_bg_request *)calloc(1, sizeof *ctx);
+    if (!ctx) {
+        free(payload);
+        return MDG_ASYNC_SUBMIT_ERROR;
+    }
+    *ctx = *req;
+    memset(keys, 0, sizeof keys);
+    len = strlen(req->room);
+    if (len == 0 || len >= MDG_JID_MAX ||
+        strlen(req->leaver_bare) == 0 ||
+        strlen(req->leaver_bare) >= MDG_JID_MAX) {
+        free(payload);
+        free_leave_bg_ctx(ctx);
+        return MDG_ASYNC_SUBMIT_ERROR;
+    }
+    keys[0].kind = MDG_ASYNC_KEY_ROOM;
+    keys[0].len = (uint16_t)len;
+    memcpy(keys[0].value, req->room, len + 1u);
+    len = strlen(req->leaver_bare);
+    keys[1].kind = MDG_ASYNC_KEY_ACCOUNT;
+    keys[1].len = (uint16_t)len;
+    memcpy(keys[1].value, req->leaver_bare, len + 1u);
+    rc = mdg_async_submit_write(
+        a, MDG_ASYNC_KIND_MUC_LEAVE_BG, conn, serial, sender_bare,
+        sender_full, root, keys, 2u, ctx, free_leave_bg_ctx, payload, plen);
+    free(payload);
+    if (rc != MDG_ASYNC_SUBMIT_OK)
+        free_leave_bg_ctx(ctx);
+    return rc;
+}
+
+static mdg_async_submit_rc submit_archive_write_req(
+    mdg_async *a, mdg_conn_id conn, const mdg_session *sender,
+    const sp_node *root, mdg_muc_archive_async_request *req)
+{
+    mdg_muc_archive_async_request *ctx;
+    mdg_async_key keys[3];
+    unsigned char *payload;
+    size_t need;
+    size_t plen = 0;
+    size_t len;
+    mdg_async_submit_rc rc;
+
+    if (!a || conn == MDG_WM_CONN_NONE || !sender || !root || !req)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    need = mdg_muc_archive_async_request_size(req);
+    if (need == 0 || need > MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    payload = (unsigned char *)malloc(need);
+    if (!payload)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    if (mdg_muc_archive_async_request_pack(payload, need, req, &plen) != 0 ||
+        plen != need) {
+        free(payload);
+        return MDG_ASYNC_SUBMIT_ERROR;
+    }
+    ctx = (mdg_muc_archive_async_request *)calloc(1, sizeof *ctx);
+    if (!ctx) {
+        free(payload);
+        return MDG_ASYNC_SUBMIT_ERROR;
+    }
+    *ctx = *req;
+    req->base_blob = NULL;
+    req->base_len = 0;
+    memset(keys, 0, sizeof keys);
+    len = strlen(ctx->room);
+    if (len == 0 || len >= MDG_JID_MAX ||
+        strlen(ctx->sender_bare) == 0 ||
+        strlen(ctx->sender_bare) >= MDG_JID_MAX) {
+        free(payload);
+        free_archive_ctx(ctx);
+        return MDG_ASYNC_SUBMIT_ERROR;
+    }
+    keys[0].kind = MDG_ASYNC_KEY_ROOM;
+    keys[0].len = (uint16_t)len;
+    memcpy(keys[0].value, ctx->room, len + 1u);
+    len = strlen(ctx->sender_bare);
+    keys[1].kind = MDG_ASYNC_KEY_ACCOUNT;
+    keys[1].len = (uint16_t)len;
+    memcpy(keys[1].value, ctx->sender_bare, len + 1u);
+    keys[2].kind = MDG_ASYNC_KEY_ARCHIVE;
+    keys[2].len = 0;
+    rc = mdg_async_submit_write(
+        a, MDG_ASYNC_KIND_MUC_ARCHIVE, conn, sender->serial, sender->bare,
+        sender->full, root, keys, 3u, ctx, free_archive_ctx, payload,
+        plen);
+    free(payload);
+    if (rc != MDG_ASYNC_SUBMIT_OK)
+        free_archive_ctx(ctx);
+    return rc;
+}
+
+static void submit_compensation_destroy(mdg_async *a,
+                                        const mdg_async_pending_view *p,
+                                        const mdg_muc_cfg_request *ctx,
+                                        const char *archive)
+{
+    mdg_muc_leave_bg_request rq;
+    mdg_async_submit_rc rc;
+
+    memset(&rq, 0, sizeof rq);
+    rq.mode = MDG_MUC_LEAVE_COMPENSATE;
+    rq.send_self = 0;
+    copy_str(rq.room, sizeof rq.room, ctx->room);
+    copy_str(rq.archive, sizeof rq.archive, archive);
+    copy_str(rq.leaver_bare, sizeof rq.leaver_bare, ctx->actor_bare);
+    copy_str(rq.leaver_full, sizeof rq.leaver_full, ctx->actor_full);
+    copy_str(rq.nick, sizeof rq.nick, ctx->actor_nick);
+    rq.aff = ctx->actor_aff;
+    rq.role = ctx->actor_role;
+    rc = submit_leave_bg_write_req(a, p->conn, p->session_serial, p->bare,
+                                   p->full, p->root, &rq);
+    if (rc != MDG_ASYNC_SUBMIT_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc compensation destroy submit failed for %s",
+                ctx->room);
+    } else {
+        mdg_log(MDG_LOG_DEBUG, MDG_MUC_ASYNC_COMPONENT,
+                "submitted muc compensation destroy for %s", ctx->room);
+    }
+}
+
+static xmp_status leave_bg_exec(void *exec_ctx,
+                                const xmp_async_request_view *req,
+                                xmp_txn *tx, xmp_async_response *resp,
+                                xmp_error *err)
+{
+    mdg_muc_leave_bg_request rq;
+    mdg_muc_leave_bg_response out;
+    xmp_persistence *store;
+    xmp_status ret;
+    xmp_status pack_rc;
+    int gate_ok = 1;
+    int txn_ok = 0;
+    size_t need;
+    size_t plen = 0;
+    void *dst;
+
+    memset(&rq, 0, sizeof rq);
+    memset(&out, 0, sizeof out);
+    if (!req || !tx || !resp || req->op != XMP_ASYNC_OP_WRITE ||
+        !req->payload || req->payload_len == 0 ||
+        req->payload_len > MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP) {
+        set_err(err, XMP_INVALID_ARGUMENT);
+        return XMP_INVALID_ARGUMENT;
+    }
+    if (mdg_muc_leave_bg_request_unpack(req->payload, req->payload_len,
+                                        &rq) != 0) {
+        set_err(err, XMP_INVALID_ARGUMENT);
+        return XMP_INVALID_ARGUMENT;
+    }
+    (void)exec_ctx;
+    store = mdg_async_store((mdg_async *)exec_ctx);
+    if (!store) {
+        set_err(err, XMP_UNAVAILABLE);
+        mdg_muc_leave_bg_request_free(&rq);
+        return XMP_UNAVAILABLE;
+    }
+#ifdef MDG_TEST_HOOKS
+    if (mdg_async_test_gate_op("muc_leave_bg") != 0) {
+        gate_ok = 0;
+        set_err(err, XMP_UNAVAILABLE);
+    }
+#endif
+    out.outcome = MDG_MUC_OP_STORE_FAILURE;
+    if (gate_ok &&
+        mdg_muc_leave_destroy_txn(tx, rq.room, err) == 0) {
+        out.outcome = MDG_MUC_OP_OK;
+        out.flags |= MDG_MUC_LEAVE_BG_RESP_FLAG_DESTROYED;
+        txn_ok = 1;
+    }
+    mdg_muc_leave_bg_request_free(&rq);
+    if (txn_ok) {
+        ret = XMP_OK;
+    } else {
+        out.outcome = MDG_MUC_OP_STORE_FAILURE;
+        out.flags = 0;
+        set_err(err, XMP_UNAVAILABLE);
+        ret = XMP_UNAVAILABLE;
+    }
+    need = mdg_muc_leave_bg_response_size(&out);
+    if (need == 0 || need > req->response_cap ||
+        need > MDG_ASYNC_MUC_LEAVE_BG_RESPONSE_CAP) {
+        set_err(err, XMP_UNAVAILABLE);
+        return XMP_UNAVAILABLE;
+    }
+    dst = xmp_async_response_alloc_payload(resp, need);
+    if (!dst) {
+        set_err(err, XMP_NO_MEMORY);
+        return XMP_NO_MEMORY;
+    }
+    if (mdg_muc_leave_bg_response_pack(dst, need, &out, &plen) != 0 ||
+        plen != need) {
+        set_err(err, XMP_UNAVAILABLE);
+        return XMP_UNAVAILABLE;
+    }
+    pack_rc = XMP_OK;
+    (void)pack_rc;
+    return ret;
+}
+
+static int leave_bg_continue(mdg_async *a,
+                             const mdg_async_pending_view *p,
+                             xmp_status status, const xmp_error *err,
+                             const void *payload, size_t len,
+                             int reply_allowed)
+{
+    mdg_muc_leave_bg_request *ctx =
+        (mdg_muc_leave_bg_request *)p->op_ctx;
+    mdg_muc_leave_bg_response resp;
+    mdg_muc *m;
+    mdg_session *live;
+    mdg_session snap;
+    mdg_out out;
+    int decoded = 0;
+    int apply_rc;
+
+    (void)err;
+    memset(&resp, 0, sizeof resp);
+    if (payload && len > 0 &&
+        mdg_muc_leave_bg_response_unpack(payload, len, &resp) == 0)
+        decoded = 1;
+    if (!ctx) {
+        mdg_muc_leave_bg_response_free(&resp);
+        return 0;
+    }
+    if (ctx->mode == MDG_MUC_LEAVE_COMPENSATE) {
+        if (status != XMP_OK || !decoded ||
+            resp.outcome != MDG_MUC_OP_OK) {
+            mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                    "compensation destroy failed for %s", ctx->room);
+        } else {
+            mdg_log(MDG_LOG_DEBUG, MDG_MUC_ASYNC_COMPONENT,
+                    "compensation destroy completed for %s", ctx->room);
+        }
+        mdg_muc_leave_bg_response_free(&resp);
+        return 0;
+    }
+    m = mdg_async_muc(a);
+    live = mdg_async_session_current(a, p->conn, p->session_serial,
+                                     p->full);
+    memset(&snap, 0, sizeof snap);
+    snap.conn = (mdg_conn_token)(uintptr_t)p->conn;
+    copy_str(snap.bare, sizeof snap.bare, ctx->leaver_bare);
+    copy_str(snap.full, sizeof snap.full, ctx->leaver_full);
+    snap.serial = p->session_serial;
+    snap.active = 1;
+    if (status != XMP_OK || !decoded || resp.outcome != MDG_MUC_OP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc empty room destroy failed for %s", ctx->room);
+    }
+    if (!m) {
+        mdg_muc_leave_bg_response_free(&resp);
+        return 0;
+    }
+    memset(&out, 0, sizeof out);
+    apply_rc = mdg_muc_leave_empty_apply_async(m, ctx, &resp, live, &snap,
+                                               &out);
+    mdg_muc_leave_bg_response_free(&resp);
+    if (apply_rc <= 0) {
+        if (apply_rc == 0)
+            mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                    "stale room generation empty leave dropped for %s",
+                    ctx->room);
+        mdg_out_free(&out);
+        return 0;
+    }
+    if (!reply_allowed) {
+        filter_stale_token(&out, (mdg_conn_token)(uintptr_t)p->conn);
+    }
+    if (out.count > 0)
+        mdg_async_deliver_out(a, &out);
+    mdg_out_free(&out);
+    return 0;
+}
+
+const mdg_async_op_desc mdg_async_desc_muc_leave_bg = {
+    .kind = MDG_ASYNC_KIND_MUC_LEAVE_BG,
+    .service_op = XMP_ASYNC_OP_WRITE,
+    .timeout_enabled = 0,
+    .request_cap = MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP,
+    .response_cap = MDG_ASYNC_MUC_LEAVE_BG_RESPONSE_CAP,
+    .exec = leave_bg_exec,
+    .continue_completion = leave_bg_continue,
+    .on_timeout = NULL
+};
+
+static xmp_status archive_exec(void *exec_ctx,
+                               const xmp_async_request_view *req,
+                               xmp_txn *tx, xmp_async_response *resp,
+                               xmp_error *err)
+{
+    mdg_muc_archive_async_request rq;
+    mdg_muc_archive_async_response out;
+    mdg_muc_subject_req sreq;
+    mdg_muc_subject_resp sresp;
+    xmp_persistence *store;
+    xmp_status ret;
+    int gate_ok = 1;
+    int txn_ok = 0;
+    size_t need;
+    size_t plen = 0;
+    void *dst;
+
+    memset(&rq, 0, sizeof rq);
+    memset(&out, 0, sizeof out);
+    memset(&sreq, 0, sizeof sreq);
+    memset(&sresp, 0, sizeof sresp);
+    if (!req || !tx || !resp || req->op != XMP_ASYNC_OP_WRITE ||
+        !req->payload || req->payload_len == 0 ||
+        req->payload_len > MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) {
+        set_err(err, XMP_INVALID_ARGUMENT);
+        return XMP_INVALID_ARGUMENT;
+    }
+    if (mdg_muc_archive_async_request_unpack(req->payload,
+                                             req->payload_len, &rq) != 0) {
+        set_err(err, XMP_INVALID_ARGUMENT);
+        return XMP_INVALID_ARGUMENT;
+    }
+    store = mdg_async_store((mdg_async *)exec_ctx);
+    if (!store) {
+        set_err(err, XMP_UNAVAILABLE);
+        mdg_muc_archive_async_request_free(&rq);
+        return XMP_UNAVAILABLE;
+    }
+#ifdef MDG_TEST_HOOKS
+    if (mdg_async_test_gate_op("muc_subject") != 0) {
+        gate_ok = 0;
+        set_err(err, XMP_UNAVAILABLE);
+    }
+#endif
+    out.outcome = MDG_MUC_OP_STORE_FAILURE;
+    if (gate_ok) {
+        copy_str(sreq.room, sizeof sreq.room, rq.room);
+        copy_str(sreq.archive, sizeof sreq.archive, rq.archive);
+        copy_str(sreq.sender_bare, sizeof sreq.sender_bare, rq.sender_bare);
+        sreq.whois_anyone = rq.whois_anyone;
+        sreq.ts = rq.ts;
+        sreq.base_blob = rq.base_blob;
+        sreq.base_len = rq.base_len;
+        copy_str(sreq.subject, sizeof sreq.subject, rq.subject);
+        if (mdg_muc_subject_archive_txn(tx, store, &sreq, &sresp, err) ==
+            0) {
+            out.outcome = MDG_MUC_OP_OK;
+            copy_str(out.room_uid, sizeof out.room_uid, sresp.room_uid);
+            out.changed = sresp.changed ? 1 : 0;
+            txn_ok = 1;
+        }
+    }
+    mdg_muc_archive_async_request_free(&rq);
+    if (txn_ok) {
+        ret = XMP_OK;
+    } else {
+        out.outcome = MDG_MUC_OP_STORE_FAILURE;
+        out.room_uid[0] = '\0';
+        out.changed = 0;
+        set_err(err, XMP_UNAVAILABLE);
+        ret = XMP_UNAVAILABLE;
+    }
+    need = mdg_muc_archive_async_response_size(&out);
+    if (need == 0 || need > req->response_cap ||
+        need > MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP) {
+        set_err(err, XMP_UNAVAILABLE);
+        return XMP_UNAVAILABLE;
+    }
+    dst = xmp_async_response_alloc_payload(resp, need);
+    if (!dst) {
+        set_err(err, XMP_NO_MEMORY);
+        return XMP_NO_MEMORY;
+    }
+    if (mdg_muc_archive_async_response_pack(dst, need, &out, &plen) != 0 ||
+        plen != need) {
+        set_err(err, XMP_UNAVAILABLE);
+        return XMP_UNAVAILABLE;
+    }
+    return ret;
+}
+
+static int archive_continue(mdg_async *a,
+                            const mdg_async_pending_view *p,
+                            xmp_status status, const xmp_error *err,
+                            const void *payload, size_t len,
+                            int reply_allowed)
+{
+    mdg_muc_archive_async_request *ctx =
+        (mdg_muc_archive_async_request *)p->op_ctx;
+    mdg_muc_archive_async_response resp;
+    mdg_muc *m;
+    mdg_session *live;
+    mdg_out out;
+    int decoded = 0;
+    int initiator_ok;
+    int apply_rc;
+
+    (void)err;
+    memset(&resp, 0, sizeof resp);
+    if (payload && len > 0 &&
+        mdg_muc_archive_async_response_unpack(payload, len, &resp) == 0)
+        decoded = 1;
+    if (!ctx) {
+        mdg_muc_archive_async_response_free(&resp);
+        return 0;
+    }
+    m = mdg_async_muc(a);
+    live = mdg_async_session_current(a, p->conn, p->session_serial,
+                                     p->full);
+    initiator_ok = reply_allowed && live != NULL;
+    if (status != XMP_OK || !decoded ||
+        resp.outcome != MDG_MUC_OP_OK) {
+        if (initiator_ok) {
+            emit_async_message_error(a, p, ctx->room, "wait",
+                                     "internal-server-error",
+                                     "muc store failure");
+        }
+        mdg_muc_archive_async_response_free(&resp);
+        return 0;
+    }
+    if (!m) {
+        mdg_muc_archive_async_response_free(&resp);
+        if (initiator_ok) {
+            emit_async_message_error(a, p, ctx->room, "wait",
+                                     "internal-server-error",
+                                     "muc state unavailable");
+        }
+        return 0;
+    }
+    memset(&out, 0, sizeof out);
+    apply_rc = mdg_muc_archive_apply_subject_async(m, ctx, &resp, &out);
+    mdg_muc_archive_async_response_free(&resp);
+    if (apply_rc == 0) {
+        mdg_out_free(&out);
+        if (initiator_ok) {
+            emit_async_message_error(a, p, ctx->room, "cancel",
+                                     "not-acceptable", "no such room");
+        }
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "stale room generation subject dropped for %s", ctx->room);
+        return 0;
+    }
+    if (apply_rc < 0) {
+        mdg_out_free(&out);
+        if (initiator_ok) {
+            emit_async_message_error(a, p, ctx->room, "wait",
+                                     "internal-server-error",
+                                     "muc subject apply failed");
+        }
+        return 0;
+    }
+    if (!initiator_ok) {
+        filter_stale_token(&out, (mdg_conn_token)(uintptr_t)p->conn);
+    }
+    if (out.count > 0)
+        mdg_async_deliver_out(a, &out);
+    mdg_out_free(&out);
+    return 0;
+}
+
+static void archive_timeout(mdg_async *a,
+                            const mdg_async_pending_view *p)
+{
+    mdg_muc_archive_async_request *ctx =
+        (mdg_muc_archive_async_request *)p->op_ctx;
+
+    if (!ctx)
+        return;
+    if (p->detached) {
+        mdg_log(MDG_LOG_DEBUG, MDG_MUC_ASYNC_COMPONENT,
+                "muc subject timeout suppressed for detached %s", p->full);
+        return;
+    }
+    if (!mdg_async_session_current(a, p->conn, p->session_serial, p->full)) {
+        mdg_log(MDG_LOG_DEBUG, MDG_MUC_ASYNC_COMPONENT,
+                "muc subject timeout suppressed for stale %s", p->full);
+        return;
+    }
+    mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+            "async muc subject timed out for %s", p->full);
+    emit_async_message_error(a, p, ctx->room, "wait",
+                             "internal-server-error",
+                             "muc request timed out");
+}
+
+const mdg_async_op_desc mdg_async_desc_muc_archive = {
+    .kind = MDG_ASYNC_KIND_MUC_ARCHIVE,
+    .service_op = XMP_ASYNC_OP_WRITE,
+    .timeout_enabled = 1,
+    .request_cap = MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP,
+    .response_cap = MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP,
+    .exec = archive_exec,
+    .continue_completion = archive_continue,
+    .on_timeout = archive_timeout
 };
 
 /* ---- worker-mode IQ wrapper -------------------------------------------- */
@@ -1287,6 +2666,174 @@ int mdg_muc_async_handle_iq(mdg_async *a, mdg_muc *m, mdg_conn_id conn,
         if (emit_sync_iq_error(sync_out, sender, root, room, "wait",
                                "internal-server-error",
                                "muc write failed") != 0)
+            return -1;
+    }
+    return 1;
+}
+
+int mdg_muc_async_handle_presence(mdg_async *a, mdg_muc *m,
+                                  mdg_conn_id conn,
+                                  const mdg_session *sender,
+                                  const sp_node *root, mdg_out *sync_out,
+                                  int *submitted)
+{
+    mdg_muc_presence_plan plan;
+    int pr;
+
+    if (!sync_out || !submitted)
+        return -1;
+    memset(sync_out, 0, sizeof *sync_out);
+    *submitted = 0;
+    if (!a || !m || conn == MDG_WM_CONN_NONE || !sender || !root)
+        return 0;
+    memset(&plan, 0, sizeof plan);
+    pr = mdg_muc_prepare_presence(m, sender, root, &plan, sync_out);
+    if (pr < 0)
+        return -1;
+    if (pr == 0 || plan.kind == MDG_MUC_PLAN_SYNC)
+        return 0;
+    if (plan.kind == MDG_MUC_PLAN_ERROR)
+        return 1;
+    if (plan.kind == MDG_MUC_PLAN_JOIN_CREATE) {
+        mdg_muc_cfg_request req;
+        mdg_async_submit_rc rc;
+
+        memset(&req, 0, sizeof req);
+        req.subop = MDG_MUC_SUB_JOIN_CREATE;
+        copy_str(req.room, sizeof req.room, plan.room);
+        copy_str(req.archive, sizeof req.archive, plan.archive);
+        req.room_gen = plan.room_gen;
+        req.now_ms = plan.now_ms;
+        req.lock_timeout_ms = plan.lock_timeout_ms;
+        copy_str(req.actor_bare, sizeof req.actor_bare, sender->bare);
+        copy_str(req.actor_full, sizeof req.actor_full, sender->full);
+        copy_str(req.actor_nick, sizeof req.actor_nick, plan.nick);
+        req.actor_aff = plan.actor_aff;
+        req.actor_role = plan.actor_role;
+        req.cfg = plan.cfg;
+        req.destroy = 0;
+        req.send_self = 0;
+        rc = submit_cfg_write_req(a, conn, sender, root, &req);
+        if (rc == MDG_ASYNC_SUBMIT_OK) {
+            *submitted = 1;
+            return 1;
+        }
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc join async submit failed for %s (status %d)",
+                sender->bare, (int)rc);
+        if (emit_sync_presence_error(sync_out, sender, root, plan.to_full,
+                                     "wait", "internal-server-error",
+                                     "muc store failure") != 0)
+            return -1;
+        return 1;
+    }
+    if (plan.kind == MDG_MUC_PLAN_LEAVE_LOCKED) {
+        mdg_muc_cfg_request req;
+        mdg_async_submit_rc rc;
+
+        memset(&req, 0, sizeof req);
+        req.subop = MDG_MUC_SUB_CLIENT_LEAVE;
+        copy_str(req.room, sizeof req.room, plan.room);
+        copy_str(req.archive, sizeof req.archive, plan.archive);
+        req.room_gen = plan.room_gen;
+        copy_str(req.actor_bare, sizeof req.actor_bare, sender->bare);
+        copy_str(req.actor_full, sizeof req.actor_full, sender->full);
+        copy_str(req.actor_nick, sizeof req.actor_nick, plan.nick);
+        req.actor_aff = plan.actor_aff;
+        req.actor_role = plan.actor_role;
+        req.cfg = plan.cfg;
+        req.destroy = 1;
+        req.send_self = 1;
+        rc = submit_cfg_write_req(a, conn, sender, root, &req);
+        if (rc == MDG_ASYNC_SUBMIT_OK) {
+            *submitted = 1;
+            return 1;
+        }
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc leave async submit failed for %s (status %d)",
+                sender->bare, (int)rc);
+        if (emit_sync_presence_error(sync_out, sender, root, sender->full,
+                                     "wait", "internal-server-error",
+                                     "muc store failure") != 0)
+            return -1;
+        return 1;
+    }
+    if (plan.kind == MDG_MUC_PLAN_LEAVE_EMPTY) {
+        mdg_muc_leave_bg_request rq;
+        mdg_muc_leave_bg_response fake_resp;
+        mdg_async_submit_rc rc;
+
+        memset(&rq, 0, sizeof rq);
+        rq.mode = MDG_MUC_LEAVE_CLIENT_EMPTY;
+        rq.send_self = 1;
+        copy_str(rq.room, sizeof rq.room, plan.room);
+        copy_str(rq.archive, sizeof rq.archive, plan.archive);
+        rq.room_gen = plan.room_gen;
+        copy_str(rq.leaver_bare, sizeof rq.leaver_bare, sender->bare);
+        copy_str(rq.leaver_full, sizeof rq.leaver_full, sender->full);
+        copy_str(rq.nick, sizeof rq.nick, plan.nick);
+        rq.aff = plan.actor_aff;
+        rq.role = plan.actor_role;
+        rq.chain_flags = 0;
+        rc = submit_leave_bg_write_req(a, conn, sender->serial, sender->bare,
+                                       sender->full, root, &rq);
+        if (rc == MDG_ASYNC_SUBMIT_OK) {
+            *submitted = 1;
+            return 1;
+        }
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc empty leave submit failed for %s; fail-safe sync leave",
+                sender->bare);
+        memset(&fake_resp, 0, sizeof fake_resp);
+        fake_resp.outcome = MDG_MUC_OP_STORE_FAILURE;
+        if (mdg_muc_leave_empty_apply_async(m, &rq, &fake_resp, sender,
+                                            sender, sync_out) < 0)
+            return -1;
+        return 1;
+    }
+    return 0;
+}
+
+int mdg_muc_async_handle_message(mdg_async *a, mdg_muc *m,
+                                 mdg_conn_id conn,
+                                 const mdg_session *sender,
+                                 const sp_node *root, mdg_out *sync_out,
+                                 int *submitted)
+{
+    mdg_muc_archive_async_request req;
+    int pr;
+    mdg_async_submit_rc rc;
+
+    if (!sync_out || !submitted)
+        return -1;
+    memset(sync_out, 0, sizeof *sync_out);
+    *submitted = 0;
+    if (!a || !m || conn == MDG_WM_CONN_NONE || !sender || !root)
+        return 0;
+    memset(&req, 0, sizeof req);
+    pr = mdg_muc_prepare_subject_async(m, sender, root, &req);
+    if (pr < 0) {
+        mdg_muc_archive_async_request_free(&req);
+        return -1;
+    }
+    if (pr == 0)
+        return 0;
+    rc = submit_archive_write_req(a, conn, sender, root, &req);
+    if (rc == MDG_ASYNC_SUBMIT_OK) {
+        *submitted = 1;
+        return 1;
+    }
+    mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+            "muc subject async submit failed for %s (status %d)",
+            sender->bare, (int)rc);
+    {
+        char room[MDG_JID_MAX];
+
+        copy_str(room, sizeof room, req.room);
+        mdg_muc_archive_async_request_free(&req);
+        if (emit_sync_message_error(sync_out, sender, root, room, "wait",
+                                    "internal-server-error",
+                                    "muc subject write failed") != 0)
             return -1;
     }
     return 1;

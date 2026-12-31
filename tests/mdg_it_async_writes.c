@@ -534,6 +534,15 @@ static void muc_owner_send(mdg_tc *tc, const char *id, const char *room,
 static int wait_db_muc_text(const char *kind, const char *room,
                             const char *arg, const char *want,
                             int timeout_ms);
+static void muc_subject_send(mdg_tc *tc, const char *id, const char *room,
+                             const char *subject);
+static void expect_muc_subject_broadcast(mdg_tc *tc, const char *label,
+                                         const char *subject,
+                                         const char *from_prefix);
+static void expect_muc_leave_presence(mdg_tc *tc, const char *label,
+                                      int want_110, int want_destroy);
+static void send_presence_msg(mdg_tc *tc, const char *id, const char *type,
+                              const char *to, const char *status);
 
 static void test_direct_mode_not_gated(void)
 {
@@ -582,6 +591,14 @@ static void test_direct_mode_not_gated(void)
                                      NULL);
                     CHECK(wait_db_muc_text("state", room, NULL, "active",
                                            3000) == 1);
+                    muc_subject_send(a, "d5", room, "Direct");
+                    expect_muc_subject_broadcast(
+                        a, "direct muc subject", "Direct",
+                        "directmuc@conference.example.test");
+                    send_presence_msg(a, "d6", "unavailable",
+                                      "directmuc@conference.example.test/n1",
+                                      NULL);
+                    expect_muc_leave_presence(a, "direct muc leave", 1, 0);
                 }
                 CHECK(!file_exists(gate_suffix(gate, "reached")));
                 CHECK(child.running != 0);
@@ -4090,6 +4107,8 @@ static int db_muc_get_text(const char *sql_kind, const char *room,
     } else if (strcmp(sql_kind, "aff") == 0) {
         sql = "SELECT affiliation FROM room_affiliations "
               "WHERE room=?1 AND jid=?2";
+    } else if (strcmp(sql_kind, "subject") == 0) {
+        sql = "SELECT subject FROM rooms WHERE jid=?1";
     } else {
         return -1;
     }
@@ -4105,7 +4124,8 @@ static int db_muc_get_text(const char *sql_kind, const char *room,
         return -1;
     }
     sqlite3_bind_text(st, 1, room, -1, SQLITE_TRANSIENT);
-    if (strcmp(sql_kind, "state") != 0)
+    if (strcmp(sql_kind, "config") == 0 ||
+        strcmp(sql_kind, "aff") == 0)
         sqlite3_bind_text(st, 2, arg, -1, SQLITE_TRANSIENT);
     rc = sqlite3_step(st);
     if (rc == SQLITE_ROW) {
@@ -5003,6 +5023,555 @@ static void test_muc_config_timeout_late_and_closed(void)
     }
 }
 
+/* ---- M3 MUC join/leave/subject mailbox scenarios ---------------------- */
+
+static int db_muc_message_count(const char *room)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int count = -1;
+
+    if (sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT COUNT(*) FROM messages WHERE archive IN "
+            "(SELECT jid || '#' || generation FROM rooms WHERE jid=?1)",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, room, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW)
+            count = sqlite3_column_int(st, 0);
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return count;
+}
+
+static int wait_db_muc_gone(const char *room, int timeout_ms)
+{
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        int exists = db_muc_room_exists(room);
+
+        if (exists == 0)
+            return 1;
+        if (xp_wall_ms() >= deadline)
+            return 0;
+        mdg_thread_sleep_ms(10);
+    }
+}
+
+static void muc_subject_send(mdg_tc *tc, const char *id, const char *room,
+                             const char *subject)
+{
+    char xml[2048];
+
+    snprintf(xml, sizeof xml,
+             "<message type='groupchat' id='%s' to='%s'>"
+             "<subject>%s</subject></message>",
+             id, room, subject);
+    send_muc_xml(tc, xml);
+}
+
+static void expect_muc_join_presence(mdg_tc *tc, const char *label,
+                                     const char *code1, const char *code2,
+                                     const char *id)
+{
+    sp_node *s = collect_stanza(tc, label, 4000);
+    const char *type;
+
+    if (!s)
+        return;
+    CHECK(s->local && strcmp(s->local, "presence") == 0);
+    type = mdg_sp_attr(s, "type");
+    CHECK(type == NULL || strcmp(type, "available") == 0);
+    if (id)
+        CHECK_STR(mdg_sp_attr(s, "id"), id);
+    if (code1)
+        CHECK(sp_tree_has_text(s, code1));
+    if (code2)
+        CHECK(sp_tree_has_text(s, code2));
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_muc_leave_presence(mdg_tc *tc, const char *label,
+                                      int want_110, int want_destroy)
+{
+    sp_node *s = collect_stanza(tc, label, 4000);
+
+    if (!s)
+        return;
+    CHECK(s->local && strcmp(s->local, "presence") == 0);
+    CHECK_STR(mdg_sp_attr(s, "type"), "unavailable");
+    if (want_110)
+        CHECK(sp_tree_has_text(s, "110"));
+    if (want_destroy)
+        CHECK(sp_tree_has_local_name(s, "destroy"));
+    mdg_tc_stanza_free(s);
+}
+
+static int sp_attr_starts_with(const sp_node *n, const char *local,
+                               const char *prefix)
+{
+    const char *v = mdg_sp_attr(n, local);
+
+    return v && strncmp(v, prefix, strlen(prefix)) == 0;
+}
+
+static void expect_muc_stanza_error(mdg_tc *tc, const char *label,
+                                    const char *local, const char *id,
+                                    const char *err_type, const char *cond,
+                                    const char *from_prefix)
+{
+    sp_node *s = collect_stanza(tc, label, 4000);
+    const sp_node *err = NULL;
+    size_t i;
+
+    if (!s)
+        return;
+    CHECK(s->local && strcmp(s->local, local) == 0);
+    CHECK_STR(mdg_sp_attr(s, "type"), "error");
+    if (id)
+        CHECK_STR(mdg_sp_attr(s, "id"), id);
+    if (from_prefix)
+        CHECK(sp_attr_starts_with(s, "from", from_prefix));
+    for (i = 0; i < s->child_count; i++) {
+        if (s->children[i].local &&
+            strcmp(s->children[i].local, "error") == 0) {
+            err = &s->children[i];
+            break;
+        }
+    }
+    CHECK(err != NULL);
+    if (err) {
+        CHECK_STR(mdg_sp_attr(err, "type"), err_type);
+        CHECK(sp_tree_has_local_name(err, cond));
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_muc_subject_broadcast(mdg_tc *tc, const char *label,
+                                         const char *subject,
+                                         const char *from_prefix)
+{
+    sp_node *s = collect_stanza(tc, label, 4000);
+
+    if (!s)
+        return;
+    CHECK(s->local && strcmp(s->local, "message") == 0);
+    CHECK_STR(mdg_sp_attr(s, "type"), "groupchat");
+    CHECK(sp_attr_starts_with(s, "from", from_prefix));
+    CHECK(sp_tree_has_text(s, subject));
+    CHECK(sp_tree_has_local_name(s, "stanza-id"));
+    mdg_tc_stanza_free(s);
+}
+
+static void drain_fast(mdg_tc *tc)
+{
+    sp_node *s = NULL;
+
+    if (!tc)
+        return;
+    while (mdg_tc_collect_stanza(tc, 15, &s) == 1) {
+        mdg_tc_stanza_free(s);
+        s = NULL;
+    }
+}
+
+static void gate_remove_files(const char *gate)
+{
+    remove(gate_suffix(gate, "release"));
+    remove(gate_suffix(gate, "fail"));
+    remove(gate_suffix(gate, "reached"));
+}
+
+static void test_muc_join_leave_subject_mailbox(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, NULL, NULL, "200") == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                const char *jroom = "jcreatew@conference.example.test";
+                const char *jbad = "jfailw@conference.example.test";
+                const char *jtroom = "jtimeoutw@conference.example.test";
+                const char *closed = "jclosedw@conference.example.test";
+                const char *lroom = "lvlockw@conference.example.test";
+                const char *lbad = "lvfailw@conference.example.test";
+                const char *ltroom = "lvtimeoutw@conference.example.test";
+                const char *eroom = "emptyw@conference.example.test";
+                const char *ebad = "emptyfailw@conference.example.test";
+                const char *rroom = "remw@conference.example.test";
+                const char *sroom = "subjw@conference.example.test";
+                char xml[2048];
+                char got[64];
+
+                /* Join create commit-before-emit, resync, rollback. */
+                snprintf(xml, sizeof xml,
+                         "<presence id='j1' to='%s/n1'>"
+                         "<x xmlns='http://jabber.org/protocol/muc'/>"
+                         "</presence>",
+                         jroom);
+                send_muc_xml(a, xml);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_no_stanza(a, "muc join held no presence", 15);
+                CHECK(db_muc_room_exists(jroom) == 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_muc_join_presence(a, "muc join created", "110",
+                                         "201", "j1");
+                CHECK(wait_db_muc_text("state", jroom, NULL, "locked",
+                                       3000) == 1);
+                CHECK(db_muc_get_text("aff", jroom, "alice@example.test",
+                                      got, sizeof got) == 1);
+                CHECK_STR(got, "owner");
+                snprintf(xml, sizeof xml,
+                         "<presence id='j2' to='%s/n1'>"
+                         "<x xmlns='http://jabber.org/protocol/muc'/>"
+                         "</presence>",
+                         jroom);
+                send_muc_xml(a, xml);
+                expect_muc_join_presence(a, "muc join resync", "110", NULL,
+                                         "j2");
+                expect_no_stanza(a, "muc join resync single", 15);
+                remove(gate_suffix(gate, "reached"));
+                CHECK(mdg_test_write_file(gate_suffix(gate, "fail"), "1") ==
+                      0);
+                snprintf(xml, sizeof xml,
+                         "<presence id='jf' to='%s/n1'>"
+                         "<x xmlns='http://jabber.org/protocol/muc'/>"
+                         "</presence>",
+                         jbad);
+                send_muc_xml(a, xml);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_muc_stanza_error(a, "muc join rollback error",
+                                        "presence", "jf", "wait",
+                                        "internal-server-error", jbad);
+                expect_no_stanza(a, "muc join rollback extra", 15);
+                CHECK(db_muc_room_exists(jbad) == 0);
+
+                /* Join timeout once; late commit applies without self. */
+                gate_remove_files(gate);
+                snprintf(xml, sizeof xml,
+                         "<presence id='jt1' to='%s/n1'>"
+                         "<x xmlns='http://jabber.org/protocol/muc'/>"
+                         "</presence>",
+                         jtroom);
+                send_muc_xml(a, xml);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_muc_stanza_error(a, "muc join timeout error",
+                                        "presence", "jt1", "wait",
+                                        "internal-server-error", jtroom);
+                expect_no_stanza(a, "muc join timeout single", 15);
+                CHECK(log_count("async muc config timed out") == 1);
+                CHECK(db_muc_room_exists(jtroom) == 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(wait_db_muc_text("state", jtroom, NULL, "locked",
+                                       3000) == 1);
+                expect_no_stanza(a, "muc join timeout late no self", 15);
+                muc_owner_send(a, "act1", jtroom, NULL);
+                expect_result_id(a, "muc join late activate", "act1", NULL);
+                CHECK(wait_db_muc_text("state", jtroom, NULL, "active",
+                                       3000) == 1);
+                CHECK(log_count("async muc config timed out") == 1);
+
+                /* Locked client leave: commit, rollback, timeout late. */
+                gate_remove_files(gate);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                muc_join_creator(a, lroom, "n1");
+                remove(gate_suffix(gate, "release"));
+                remove(gate_suffix(gate, "reached"));
+                send_presence_msg(a, "lv1", "unavailable",
+                                  "lvlockw@conference.example.test/n1",
+                                  NULL);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_no_stanza(a, "locked leave held no presence", 15);
+                CHECK(db_muc_room_exists(lroom) == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_muc_leave_presence(a, "locked leave destroy", 0, 1);
+                CHECK(wait_db_muc_gone(lroom, 3000) == 1);
+                muc_join_creator(a, lbad, "n1");
+                remove(gate_suffix(gate, "reached"));
+                CHECK(mdg_test_write_file(gate_suffix(gate, "fail"), "1") ==
+                      0);
+                send_presence_msg(a, "lvf", "unavailable",
+                                  "lvfailw@conference.example.test/n1",
+                                  NULL);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_muc_stanza_error(a, "locked leave rollback error",
+                                        "presence", "lvf", "wait",
+                                        "internal-server-error",
+                                        "alice@example.test/r1");
+                expect_no_stanza(a, "locked leave rollback extra", 15);
+                CHECK(db_muc_room_exists(lbad) == 1);
+                gate_remove_files(gate);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                muc_join_creator(a, ltroom, "n1");
+                remove(gate_suffix(gate, "release"));
+                remove(gate_suffix(gate, "reached"));
+                send_presence_msg(a, "lvt", "unavailable",
+                                  "lvtimeoutw@conference.example.test/n1",
+                                  NULL);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_muc_stanza_error(a, "locked leave timeout error",
+                                        "presence", "lvt", "wait",
+                                        "internal-server-error",
+                                        "alice@example.test/r1");
+                expect_no_stanza(a, "locked leave timeout single", 15);
+                CHECK(log_count("async muc config timed out") == 2);
+                CHECK(db_muc_room_exists(ltroom) == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(wait_db_muc_gone(ltroom, 3000) == 1);
+                expect_no_stanza(a, "locked leave timeout late no presence",
+                                 60);
+
+                /* Active-empty leave is timeout-disabled; failure drops RAM. */
+                gate_remove_files(gate);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                muc_join_creator(a, eroom, "n1");
+                muc_owner_send(a, "eact", eroom, NULL);
+                expect_result_id(a, "empty leave setup activate", "eact",
+                                 NULL);
+                drain_fast(a);
+                remove(gate_suffix(gate, "release"));
+                remove(gate_suffix(gate, "reached"));
+                send_presence_msg(a, "el1", "unavailable",
+                                  "emptyw@conference.example.test/n1",
+                                  NULL);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_no_stanza(a, "active empty held past timeout", 250);
+                CHECK(log_count("async muc config timed out") == 2);
+                CHECK(db_muc_room_exists(eroom) == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_muc_leave_presence(a, "active empty leave", 1, 0);
+                CHECK(wait_db_muc_gone(eroom, 3000) == 1);
+                muc_join_creator(a, ebad, "n1");
+                muc_owner_send(a, "eact2", ebad, NULL);
+                expect_result_id(a, "empty fail setup activate", "eact2",
+                                 NULL);
+                drain_fast(a);
+                remove(gate_suffix(gate, "reached"));
+                CHECK(mdg_test_write_file(gate_suffix(gate, "fail"), "1") ==
+                      0);
+                send_presence_msg(a, "el2", "unavailable",
+                                  "emptyfailw@conference.example.test/n1",
+                                  NULL);
+                expect_muc_leave_presence(a, "active empty failure leave", 1,
+                                          0);
+                expect_no_stanza(a, "active empty failure extra", 15);
+                CHECK(db_muc_room_exists(ebad) == 1);
+                CHECK(log_count("muc empty room destroy failed") == 1);
+
+                /* Active room with remaining occupant stays RAM-only sync. */
+                gate_remove_files(gate);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                muc_join_creator(a, rroom, "n1");
+                muc_owner_send(a, "ract", rroom, NULL);
+                expect_result_id(a, "remaining leave setup activate", "ract",
+                                 NULL);
+                muc_join_active(b, rroom, "n2");
+                drain_fast(a);
+                drain_fast(b);
+                gate_remove_files(gate);
+                send_presence_msg(b, "rel2", "unavailable",
+                                  "remw@conference.example.test/n2", NULL);
+                expect_muc_leave_presence(b, "remaining leave self", 1, 0);
+                expect_muc_leave_presence(a, "remaining leave other", 0, 0);
+                CHECK(!file_exists(gate_suffix(gate, "reached")));
+                CHECK(db_muc_room_exists(rroom) == 1);
+
+                /* Subject commit, two-connection order, rollback, timeout. */
+                gate_remove_files(gate);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                muc_join_creator(a, sroom, "n1");
+                muc_owner_send(a, "sact", sroom,
+                               MUC_ROOMCONF_FORM
+                               "<field var='muc#roomconfig_persistentroom'>"
+                               "<value>1</value></field>"
+                               "<field var='muc#roomconfig_changesubject'>"
+                               "<value>1</value></field>");
+                expect_result_id(a, "subject setup activate", "sact", NULL);
+                muc_join_active(b, sroom, "n2");
+                drain_fast(a);
+                drain_fast(b);
+                CHECK(db_muc_get_text("subject", sroom, NULL, got,
+                                      sizeof got) == 1);
+                CHECK_STR(got, "");
+                CHECK(db_muc_message_count(sroom) == 0);
+                remove(gate_suffix(gate, "release"));
+                remove(gate_suffix(gate, "reached"));
+                muc_subject_send(a, "s1", sroom, "Hello");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_no_stanza(a, "subject held alice", 15);
+                expect_no_stanza(b, "subject held bob", 15);
+                CHECK(db_muc_get_text("subject", sroom, NULL, got,
+                                      sizeof got) == 1);
+                CHECK_STR(got, "");
+                CHECK(db_muc_message_count(sroom) == 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_muc_subject_broadcast(
+                    a, "subject alice broadcast", "Hello",
+                    "subjw@conference.example.test");
+                expect_muc_subject_broadcast(
+                    b, "subject bob broadcast", "Hello",
+                    "subjw@conference.example.test");
+                CHECK(wait_db_muc_text("subject", sroom, NULL, "Hello",
+                                       3000) == 1);
+                CHECK(db_muc_message_count(sroom) == 1);
+
+                remove(gate_suffix(gate, "release"));
+                remove(gate_suffix(gate, "reached"));
+                muc_subject_send(a, "oa", sroom, "AliceTwo");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                muc_subject_send(b, "ob", sroom, "BobTwo");
+                expect_no_stanza(a, "ordering held alice", 15);
+                expect_no_stanza(b, "ordering held bob", 15);
+                CHECK(db_muc_message_count(sroom) == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_muc_subject_broadcast(
+                    a, "ordering alice first", "AliceTwo",
+                    "subjw@conference.example.test/n1");
+                expect_muc_subject_broadcast(
+                    b, "ordering bob first", "AliceTwo",
+                    "subjw@conference.example.test/n1");
+                expect_muc_subject_broadcast(
+                    a, "ordering alice second", "BobTwo",
+                    "subjw@conference.example.test/n2");
+                expect_muc_subject_broadcast(
+                    b, "ordering bob second", "BobTwo",
+                    "subjw@conference.example.test/n2");
+                CHECK(wait_db_muc_text("subject", sroom, NULL, "BobTwo",
+                                       3000) == 1);
+                CHECK(db_muc_message_count(sroom) == 3);
+
+                remove(gate_suffix(gate, "reached"));
+                CHECK(mdg_test_write_file(gate_suffix(gate, "fail"), "1") ==
+                      0);
+                muc_subject_send(a, "s2", sroom, "Rejected");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_muc_stanza_error(a, "subject rollback error",
+                                        "message", "s2", "wait",
+                                        "internal-server-error",
+                                        "subjw@conference.example.test");
+                expect_no_stanza(a, "subject rollback extra", 15);
+                expect_no_stanza(b, "subject rollback no broadcast", 15);
+                CHECK(db_muc_get_text("subject", sroom, NULL, got,
+                                      sizeof got) == 1);
+                CHECK_STR(got, "BobTwo");
+                CHECK(db_muc_message_count(sroom) == 3);
+
+                remove(gate_suffix(gate, "fail"));
+                remove(gate_suffix(gate, "release"));
+                remove(gate_suffix(gate, "reached"));
+                muc_subject_send(a, "new1", sroom, "New");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_muc_stanza_error(a, "subject timeout error",
+                                        "message", "new1", "wait",
+                                        "internal-server-error",
+                                        "subjw@conference.example.test");
+                expect_no_stanza(a, "subject timeout single", 15);
+                expect_no_stanza(b, "subject timeout no early", 15);
+                CHECK(db_muc_get_text("subject", sroom, NULL, got,
+                                      sizeof got) == 1);
+                CHECK_STR(got, "BobTwo");
+                CHECK(db_muc_message_count(sroom) == 3);
+                CHECK(log_count("async muc subject timed out") == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(wait_db_muc_text("subject", sroom, NULL, "New",
+                                       3000) == 1);
+                expect_muc_subject_broadcast(
+                    b, "subject timeout late bob", "New",
+                    "subjw@conference.example.test");
+                expect_no_stanza(
+                    a, "subject timeout late no duplicate sender", 40);
+                CHECK(db_muc_message_count(sroom) == 4);
+                CHECK(log_count("async muc subject timed out") == 1);
+
+                /* Closed join initiator last: deferred close cleans room. */
+                gate_remove_files(gate);
+                snprintf(xml, sizeof xml,
+                         "<presence id='jc1' to='%s/n1'>"
+                         "<x xmlns='http://jabber.org/protocol/muc'/>"
+                         "</presence>",
+                         closed);
+                send_muc_xml(a, xml);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                CHECK(mdg_tc_close(a) == 0);
+                (void)mdg_tc_pump(a, 100);
+                CHECK(mdg_test_wait_log(
+                          g_log, "write gate deferred event kind 3",
+                          3000) == 1);
+                CHECK(db_muc_room_exists(closed) == 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(wait_db_muc_gone(closed, 5000) == 1);
+                CHECK(mdg_test_wait_log(
+                          g_log, "write gate replay event kind 3", 3000) == 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "muc join leave subject mailbox");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -5040,6 +5609,7 @@ int main(void)
     test_muc_owner_destroy_and_cancel_commit_before_emit();
     test_muc_admin_commit_before_emit_rollback();
     test_muc_config_timeout_late_and_closed();
+    test_muc_join_leave_subject_mailbox();
     test_direct_mode_not_gated();
     xp_io_global_cleanup();
     if (g_failures) {
