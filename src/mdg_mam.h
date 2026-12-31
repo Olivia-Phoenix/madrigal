@@ -21,6 +21,41 @@ typedef struct mdg_mam {
     xmp_persistence *store;
 } mdg_mam;
 
+/* Canonical parsed XEP-0441 preferences (heap-owned JID strings). Shared by
+ * the synchronous handler precheck and the async codec/exec path. */
+typedef struct mdg_mam_prefs_spec {
+    xmp_mam_default default_pref;
+    char *always[MDG_MAM_PREFS_MAX_JIDS];
+    size_t always_count;
+    char *never[MDG_MAM_PREFS_MAX_JIDS];
+    size_t never_count;
+} mdg_mam_prefs_spec;
+
+enum {
+    MDG_MAM_PREFS_PARSE_OK = 0,
+    MDG_MAM_PREFS_PARSE_BAD = 1,
+    MDG_MAM_PREFS_PARSE_OVERLAP = 2,
+    MDG_MAM_PREFS_PARSE_ALLOC = -1
+};
+
+void mdg_mam_prefs_spec_free(mdg_mam_prefs_spec *s);
+/* Parses, canonicalizes (dedupes/sorts) and checks overlaps in one step. */
+int mdg_mam_prefs_parse_set(const sp_node *prefs, mdg_mam_prefs_spec *out);
+void mdg_mam_prefs_to_xmp(mdg_mam_prefs_spec *s, xmp_mam_prefs *p);
+/* Shared persistence transaction step: returns the xmp_status as int. */
+int mdg_mam_prefs_set_txn(xmp_txn *tx, const char *owner,
+                          const xmp_mam_prefs *prefs, xmp_error *err);
+/* Canonical <prefs> serialization budget: 1 fits, 0 over, -1 error. */
+int mdg_mam_prefs_measure(const xmp_mam_prefs *p);
+/* Arena-backed canonical builders shared by sync and async responses. */
+sg_node *mdg_mam_prefs_node_a(struct rq_arena *a, const xmp_mam_prefs *p);
+sg_node *mdg_mam_prefs_result_a(struct rq_arena *a, const sp_node *root,
+                                const char *bare, const char *full,
+                                const xmp_mam_prefs *p);
+/* True only for an IQ with exactly one <prefs/> child in MDG_MAM_NS and
+ * type='set'. */
+int mdg_mam_is_prefs_set_request(const sp_node *root);
+
 void mdg_mam_init(mdg_mam *m, xmp_persistence *store);
 
 /* 1 when iq has a direct child query, metadata or prefs in MDG_MAM_NS; else

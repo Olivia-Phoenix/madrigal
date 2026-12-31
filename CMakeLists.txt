@@ -93,6 +93,7 @@ add_library(madrigal_core STATIC
     src/mdg_state_owner.c
     src/mdg_async.c
     src/mdg_async_wire.c
+    src/mdg_mam_async.c
     src/mdg_write_gate.c
     src/mdg_roster_async.c
     src/mdg_acceptor.c
@@ -363,8 +364,8 @@ if(MDG_BUILD_TESTS)
         tests/mdg_test_client.c tests/mdg_test_support.c
         tests/mdg_test_template.c)
     target_link_libraries(test_mdg_async_writes_it PRIVATE madrigal_core
-        xmpp_persistence xmppconnection xmpp_auth xmpp_platform xmpp_i18n
-        op_hashtable)
+        xmpp_persistence xmpp_sqlite xmppconnection xmpp_auth xmpp_platform
+        xmpp_i18n op_hashtable)
     target_compile_definitions(test_mdg_async_writes_it PRIVATE
         MDG_BINARY="$<TARGET_FILE:madrigald>"
         MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")

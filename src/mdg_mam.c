@@ -1280,20 +1280,17 @@ static int handle_metadata_get(rq_arena *a, mdg_mam *m,
 
 /* ---- MAM preferences (XEP-0441) ----------------------------------------- */
 
-typedef struct {
-    xmp_mam_default default_pref;
-    char *always[MDG_MAM_PREFS_MAX_JIDS];
-    size_t always_count;
-    char *never[MDG_MAM_PREFS_MAX_JIDS];
-    size_t never_count;
-} prefs_spec;
+typedef mdg_mam_prefs_spec prefs_spec;
 
 enum { PREFS_PARSE_OK = 0, PREFS_PARSE_BAD = 1, PREFS_PARSE_ALLOC = -1 };
 
-static void prefs_spec_free(prefs_spec *s)
+void mdg_mam_prefs_spec_free(mdg_mam_prefs_spec *s)
 {
     size_t i;
 
+    if (!s) {
+        return;
+    }
     for (i = 0; i < s->always_count; i++) {
         free(s->always[i]);
     }
@@ -1470,14 +1467,48 @@ static int prefs_spec_overlap(const prefs_spec *s)
     return 0;
 }
 
-static void prefs_spec_to_xmp(prefs_spec *s, xmp_mam_prefs *p)
+int mdg_mam_prefs_parse_set(const sp_node *prefs, mdg_mam_prefs_spec *out)
 {
+    int rc;
+
+    if (!prefs || !out) {
+        return MDG_MAM_PREFS_PARSE_BAD;
+    }
+    memset(out, 0, sizeof *out);
+    rc = prefs_parse_set(prefs, out);
+    if (rc != PREFS_PARSE_OK) {
+        mdg_mam_prefs_spec_free(out);
+        return rc == PREFS_PARSE_ALLOC ? MDG_MAM_PREFS_PARSE_ALLOC
+                                       : MDG_MAM_PREFS_PARSE_BAD;
+    }
+    prefs_spec_sort(out);
+    if (prefs_spec_overlap(out)) {
+        mdg_mam_prefs_spec_free(out);
+        return MDG_MAM_PREFS_PARSE_OVERLAP;
+    }
+    return MDG_MAM_PREFS_PARSE_OK;
+}
+
+void mdg_mam_prefs_to_xmp(mdg_mam_prefs_spec *s, xmp_mam_prefs *p)
+{
+    if (!p) {
+        return;
+    }
     memset(p, 0, sizeof *p);
+    if (!s) {
+        return;
+    }
     p->default_pref = s->default_pref;
     p->always.items = s->always;
     p->always.count = s->always_count;
     p->never.items = s->never;
     p->never.count = s->never_count;
+}
+
+int mdg_mam_prefs_set_txn(xmp_txn *tx, const char *owner,
+                          const xmp_mam_prefs *prefs, xmp_error *err)
+{
+    return (int)xmp_mam_prefs_set(tx, owner, prefs, err);
 }
 
 static const char *prefs_default_str(xmp_mam_default d)
@@ -1513,11 +1544,11 @@ static int add_prefs_jid_list(rq_arena *a, sg_node *prefs, const char *name,
     return 0;
 }
 
-static sg_node *build_prefs_node(rq_arena *a, const xmp_mam_prefs *p)
+sg_node *mdg_mam_prefs_node_a(rq_arena *a, const xmp_mam_prefs *p)
 {
     sg_node *prefs = node_new(a, MDG_MAM_NS, "prefs");
 
-    if (!prefs) {
+    if (!prefs || !p) {
         return NULL;
     }
     if (node_add_attr(a, prefs, "default",
@@ -1545,6 +1576,51 @@ static sg_node *build_prefs_result_iq(rq_arena *a, const sp_node *root,
         return NULL;
     }
     return iq;
+}
+
+sg_node *mdg_mam_prefs_result_a(rq_arena *a, const sp_node *root,
+                                const char *bare, const char *full,
+                                const xmp_mam_prefs *p)
+{
+    sg_node *prefs = mdg_mam_prefs_node_a(a, p);
+    sg_node *iq;
+
+    if (!prefs || !bare || !full) {
+        return NULL;
+    }
+    iq = iq_new(a, "result", error_id(root), bare, full);
+    if (!iq) {
+        return NULL;
+    }
+    if (node_add_child(a, iq, prefs) != 0) {
+        return NULL;
+    }
+    return iq;
+}
+
+int mdg_mam_prefs_measure(const xmp_mam_prefs *p)
+{
+    rq_arena *a;
+    sg_node *node;
+    int measure;
+
+    if (!p) {
+        return -1;
+    }
+    a = rq_arena_new(MDG_MAM_PREFS_MAX_JIDS * 2u *
+                         (MDG_JID_MAX + 128u) +
+                     16384u);
+    if (!a) {
+        return -1;
+    }
+    node = mdg_mam_prefs_node_a(a, p);
+    if (!node) {
+        rq_arena_destroy(a);
+        return -1;
+    }
+    measure = mdg_sg_measure(node, MDG_MAM_PREFS_XML_MAX);
+    rq_arena_destroy(a);
+    return measure;
 }
 
 static int handle_prefs_get(rq_arena *a, mdg_mam *m,
@@ -1584,7 +1660,7 @@ static int handle_prefs_get(rq_arena *a, mdg_mam *m,
         return fail_with_error(a, out, sender, root, sender->bare, "wait",
                                "internal-server-error", "mam prefs get failed");
     }
-    prefs_node = build_prefs_node(a, &pref);
+    prefs_node = mdg_mam_prefs_node_a(a, &pref);
     xmp_mam_prefs_free(&pref);
     if (!prefs_node) {
         return -1;
@@ -1629,81 +1705,79 @@ static int handle_prefs_set(rq_arena *a, mdg_mam *m,
     int measure;
 
     memset(&spec, 0, sizeof spec);
-    rc = prefs_parse_set(prefs, &spec);
-    if (rc != PREFS_PARSE_OK) {
-        prefs_spec_free(&spec);
-        if (rc == PREFS_PARSE_ALLOC) {
+    rc = mdg_mam_prefs_parse_set(prefs, &spec);
+    if (rc != MDG_MAM_PREFS_PARSE_OK) {
+        mdg_mam_prefs_spec_free(&spec);
+        if (rc == MDG_MAM_PREFS_PARSE_ALLOC) {
             mdg_log(MDG_LOG_ERROR, MDG_MAM_COMPONENT,
                     "mam prefs parse allocation failed for %s", sender->bare);
             return fail_with_error(a, out, sender, root, sender->bare, "wait",
                                    "internal-server-error",
                                    "mam prefs parse failed");
         }
+        if (rc == MDG_MAM_PREFS_PARSE_OVERLAP) {
+            return fail_with_error(a, out, sender, root, sender->bare,
+                                   "modify", "bad-request",
+                                   "mam prefs jid overlap");
+        }
         return fail_with_error(a, out, sender, root, sender->bare, "modify",
                                "bad-request", "mam prefs malformed");
     }
-    prefs_spec_sort(&spec);
-    if (prefs_spec_overlap(&spec)) {
-        prefs_spec_free(&spec);
-        return fail_with_error(a, out, sender, root, sender->bare, "modify",
-                               "bad-request", "mam prefs jid overlap");
-    }
-    prefs_spec_to_xmp(&spec, &store_prefs);
-    xmp_error_clear(&err);
-    st = xmp_write_begin(m->store, &tx, &err);
-    if (st != XMP_OK || !tx) {
-        prefs_spec_free(&spec);
-        log_store_error("prefs write begin", st);
-        return fail_with_error(a, out, sender, root, sender->bare, "wait",
-                               "internal-server-error",
-                               "mam prefs write failed");
-    }
-    st = xmp_mam_prefs_set(tx, sender->bare, &store_prefs, &err);
-    if (st != XMP_OK) {
-        xmp_rollback(tx);
-        prefs_spec_free(&spec);
-        log_store_error("prefs set", st);
-        return fail_with_error(a, out, sender, root, sender->bare, "wait",
-                               "internal-server-error", "mam prefs set failed");
-    }
-    prefs_node = build_prefs_node(a, &store_prefs);
+    mdg_mam_prefs_to_xmp(&spec, &store_prefs);
+    prefs_node = mdg_mam_prefs_node_a(a, &store_prefs);
     if (!prefs_node) {
-        xmp_rollback(tx);
-        prefs_spec_free(&spec);
+        mdg_mam_prefs_spec_free(&spec);
         return -1;
     }
     measure = mdg_sg_measure(prefs_node, MDG_MAM_PREFS_XML_MAX);
     if (measure == 0) {
         mdg_log(MDG_LOG_ERROR, MDG_MAM_COMPONENT,
                 "mam prefs response for %s exceeds budget", sender->bare);
-        xmp_rollback(tx);
-        prefs_spec_free(&spec);
+        mdg_mam_prefs_spec_free(&spec);
         rq_reset(a);
         return fail_with_error(a, out, sender, root, sender->bare, "cancel",
                                "resource-constraint", "mam prefs too large");
     }
     if (measure < 0) {
-        xmp_rollback(tx);
-        prefs_spec_free(&spec);
+        mdg_mam_prefs_spec_free(&spec);
         return -1;
     }
     iq = build_prefs_result_iq(a, root, sender, prefs_node);
     if (!iq) {
-        xmp_rollback(tx);
-        prefs_spec_free(&spec);
+        mdg_mam_prefs_spec_free(&spec);
         return -1;
+    }
+    xmp_error_clear(&err);
+    st = xmp_write_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        mdg_mam_prefs_spec_free(&spec);
+        log_store_error("prefs write begin", st);
+        rq_reset(a);
+        return fail_with_error(a, out, sender, root, sender->bare, "wait",
+                               "internal-server-error",
+                               "mam prefs write failed");
+    }
+    st = (xmp_status)mdg_mam_prefs_set_txn(tx, sender->bare, &store_prefs,
+                                           &err);
+    if (st != XMP_OK) {
+        xmp_rollback(tx);
+        mdg_mam_prefs_spec_free(&spec);
+        log_store_error("prefs set", st);
+        rq_reset(a);
+        return fail_with_error(a, out, sender, root, sender->bare, "wait",
+                               "internal-server-error", "mam prefs set failed");
     }
     xmp_error_clear(&err);
     st = xmp_commit(tx, &err);
     if (st != XMP_OK) {
-        prefs_spec_free(&spec);
+        mdg_mam_prefs_spec_free(&spec);
         log_store_error("prefs commit", st);
         rq_reset(a);
         return fail_with_error(a, out, sender, root, sender->bare, "wait",
                                "internal-server-error",
                                "mam prefs commit failed");
     }
-    prefs_spec_free(&spec);
+    mdg_mam_prefs_spec_free(&spec);
     if (mdg_out_add(out, sender->conn, iq) != 0) {
         mdg_out_free(out);
         return -1;
@@ -1755,6 +1829,21 @@ int mdg_mam_is_request(const sp_node *iq)
         }
     }
     return 0;
+}
+
+int mdg_mam_is_prefs_set_request(const sp_node *root)
+{
+    const sp_node *child;
+    const char *type;
+
+    if (!root || root->child_count != 1 || !root->children)
+        return 0;
+    child = &root->children[0];
+    if (!child->ns || strcmp(child->ns, MDG_MAM_NS) != 0 || !child->local ||
+        strcmp(child->local, "prefs") != 0)
+        return 0;
+    type = mdg_sp_attr(root, "type");
+    return type && strcmp(type, "set") == 0;
 }
 
 static int mam_out_begin(mdg_out *out, rq_arena **arena)

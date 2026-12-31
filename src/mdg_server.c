@@ -19,6 +19,7 @@
 #include "mdg_jid.h"
 #include "mdg_log.h"
 #include "mdg_mam.h"
+#include "mdg_mam_async.h"
 #include "mdg_message.h"
 #include "mdg_muc.h"
 #include "mdg_presence.h"
@@ -1827,10 +1828,26 @@ static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
                         "disco handling failed");
             }
         } else if (mdg_mam_is_request(root)) {
-            rc = mdg_mam_handle(&srv->mam, session, root, &rr);
-            if (rc != 0) {
-                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                        "mam handling failed");
+            if (srv->worker_mode && srv->async &&
+                be->sender_conn != MDG_WM_CONN_NONE &&
+                mdg_mam_is_prefs_set_request(root)) {
+                int submitted = 0;
+
+                rc = mdg_mam_async_prefs_set(
+                    srv->async, be->sender_conn, session, root, &rr,
+                    &submitted);
+                if (submitted)
+                    async_submitted = 1;
+                if (rc != 0) {
+                    mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                            "mam handling failed");
+                }
+            } else {
+                rc = mdg_mam_handle(&srv->mam, session, root, &rr);
+                if (rc != 0) {
+                    mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                            "mam handling failed");
+                }
             }
         } else {
             int submitted = 0;
@@ -2147,6 +2164,43 @@ static void mdg_server_worker_event_dispatch(mdg_server *srv,
     }
 }
 
+static void mdg_server_gate_detach_supersede(mdg_server *srv,
+                                              const mdg_wm *msg)
+{
+    const char *authcid = mdg_wm_bind_req_authcid(msg);
+    const char *resource = mdg_wm_bind_req_resource(msg);
+    char resource_prep[MDG_RESOURCE_MAX];
+    char bare[MDG_JID_MAX];
+    char full[MDG_JID_MAX];
+    mdg_session *old;
+    mdg_conn_id old_conn;
+    int bn;
+    int fn;
+
+    if (!srv || !srv->async || !srv->registry || !authcid || !authcid[0] ||
+        !resource || !resource[0])
+        return;
+    if (mdg_resource_prepare(resource, resource_prep, sizeof resource_prep) !=
+        MDG_JID_OK)
+        return;
+    bn = snprintf(bare, sizeof bare, "%s@%s", authcid, srv->cfg.domain);
+    if (bn < 0 || (size_t)bn >= sizeof bare)
+        return;
+    fn = snprintf(full, sizeof full, "%s/%s", bare, resource_prep);
+    if (fn < 0 || (size_t)fn >= sizeof full)
+        return;
+    old = mdg_registry_find_active(srv->registry, full);
+    if (!old)
+        return;
+    old_conn = mdg_server_worker_conn_id(old->conn);
+    if (old_conn == MDG_WM_CONN_NONE)
+        return;
+    mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+            "write gate detaching superseded connection %llu for %s",
+            (unsigned long long)old_conn, full);
+    mdg_async_conn_dropped(srv->async, old_conn);
+}
+
 static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
                                     uint32_t worker_index,
                                     const mdg_wm *msg)
@@ -2181,6 +2235,17 @@ static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
             mdg_server_gate_event *ev;
             size_t bytes;
             int rc;
+
+            if (msg->hdr.kind == (uint32_t)MDG_WM_CONN_CLOSE) {
+                mdg_async_conn_dropped(srv->async, msg->hdr.conn);
+            } else if (msg->hdr.kind == (uint32_t)MDG_WM_BIND_REQ) {
+                mdg_server_gate_detach_supersede(srv, msg);
+            }
+            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                    "write gate deferred event kind %u conn %llu worker %u",
+                    (unsigned)msg->hdr.kind,
+                    (unsigned long long)msg->hdr.conn,
+                    (unsigned)worker_index);
 
             if (!arena) {
                 mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,

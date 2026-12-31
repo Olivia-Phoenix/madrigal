@@ -1120,7 +1120,7 @@ static void test_generic_pending_roundtrip(void)
 
         memset(&fail_ctx, 0, sizeof fail_ctx);
         CHECK(mdg_async_submit_write(
-                  f.async, MDG_ASYNC_KIND_MAM_PREFS_SET, (mdg_conn_id)0x52,
+                  f.async, MDG_ASYNC_KIND_ROSTER_SET, (mdg_conn_id)0x52,
                   7, "alice@example.test", "alice@example.test/r1", root,
                   keys, 1, &fail_ctx, test_free_op_ctx, small,
                   sizeof small) == MDG_ASYNC_SUBMIT_ERROR);

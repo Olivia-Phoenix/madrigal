@@ -104,9 +104,17 @@ and `regionq` are linked PRIVATE.
   wrappers, 128 KiB cap, over-budget marker); bounded per-connection
   deferred-stanza FIFO (64 stanzas / 512 KiB) preserves exact per-connection
   response order; shutdown/destroy drops pending/deferred state and frees
-  op_ctx without emitting replies. Production worker mode still submits only
-  roster get reads; writer thread remains idle until handler tasks),
-  `mdg_write_gate.[ch]` (Phase 4.3 Task 2 state-owner write-ordering gate:
+  op_ctx without emitting replies. Production worker mode submits roster get
+  reads and MAM prefs set writes; remaining write handlers are still sync until
+  their tasks), `mdg_mam_async.[ch]` (Phase 4.3 Task 3 MAM prefs set async
+  descriptor + bounded mdg_aw codec: 16-byte request/response headers, owner
+  JID, sorted/deduped always/never lists <=64 each, response cap
+  `MDG_ASYNC_MAM_PREFS_RESPONSE_CAP` 128 KiB; exec is a write txn via shared
+  `mdg_mam_prefs_set_txn`, continuation builds byte-identical result IQ/error
+  via shared prefs builders; timeout/late/detached suppression; submit failure
+  maps `wait`/`internal-server-error`; state-owner precheck validates/parses
+  and measures canonical prefs synchronously without DB before submit with
+  `acct` account key), `mdg_write_gate.[ch]` (Phase 4.3 Task 2 state-owner write-ordering gate:
   global transitional mode blocks new worker events while
   `mdg_async_writes_pending() > 0` including expired pending writes; keyed-mode
   foundation uses `mdg_async_keys_blocked` for account/room keys from
@@ -141,10 +149,13 @@ and `regionq` are linked PRIVATE.
   discovery and archive-metadata `get`s, `<result>`/`<forwarded>`/`<delay>`
   messages and `<fin>`, 48 KiB response cap with paging-aware truncation;
   responses build in an arena sized from `MDG_MAM_RESPONSE_XML_MAX` + overhead;
-  XEP-0441 `<prefs/>` get/set backed by `xmp_mam_prefs_get/set`; dispatched
-  before roster for `urn:xmpp:mam:2` `query`/`metadata`/`prefs` children;
-  user-archive form includes `include-groupchat`; room-archive entry
-  `mdg_mam_handle_archive` takes the archive id, wire `from` and room mode),
+  XEP-0441 `<prefs/>` get/set backed by `xmp_mam_prefs_get/set`; exported
+  canonical prefs spec/parse/measure/result helpers and shared
+  `mdg_mam_prefs_set_txn` used by sync and async paths (`mdg_mam_is_prefs_set_request`
+  identifies worker-mode set requests); dispatched before roster for
+  `urn:xmpp:mam:2` `query`/`metadata`/`prefs` children; user-archive form
+  includes `include-groupchat`; room-archive entry `mdg_mam_handle_archive`
+  takes the archive id, wire `from` and room mode),
   `mdg_disco.[ch]` (XEP-0030 service discovery: `mdg_disco_is_query`,
   `mdg_disco_handle_server` for the configured local server domain and the
   requester's own bare account with exact identity/feature/item sets,
@@ -224,9 +235,12 @@ and `regionq` are linked PRIVATE.
   replay, overflow fail-closed conn close/selective drop, stale action skip,
   stop-on-submit, key extraction) and `mdg_async_writes_it` (workers=2
   mailbox synthetic held write blocks conn B stanza and conn C close until
-  release then ordered replay with continuation output before replay; direct
-  workers=1 synthetic write completes synchronously with no gate), and
-  `mdg_async` / `mdg_async_it` (Phase 4.2/4.3 Task 1 async DB service: wire
+  release then ordered replay with continuation output before replay; MAM
+  prefs set gate scenarios cover no result/DB change before release, rollback
+  error/no change, timeout once + late commit with suppressed duplicate reply,
+  closed/superseded requester suppression, and direct workers=1 synchronous
+  prefs set with no gate), and `mdg_async` / `mdg_async_it` (Phase 4.2/4.3
+  Task 1 async DB service: wire
   primitive bounds, codec round-trip/corrupt payload bounds, generic pending
   roundtrip with keys/op_ctx/root, write timeout keeps entry/keys until late
   completion with reply suppression, detach/duplicate/unknown tokens, error/
@@ -234,11 +248,14 @@ and `regionq` are linked PRIVATE.
   replay order, timeout and destroy cleanup; mailbox integration with
   `MDG_TEST_HOOKS`-only gate/timeout env hooks `MDG_TEST_ASYNC_GATE` file
   (`<gate>.reached`/`.release`/`.fail`), `MDG_TEST_ASYNC_GATE_OP` op selector
-  (`roster_get`/`test_write`), `MDG_TEST_ASYNC_SYNTHETIC_WRITE` synthetic
+  (`roster_get`/`test_write`/`mam_prefs_set`), `MDG_TEST_ASYNC_SYNTHETIC_WRITE` synthetic
   write stanza trigger and `MDG_TEST_ASYNC_TIMEOUT_MS` proving
   no roster-get response before completion, strict pipelined request ordering
   plus other-connection responsiveness, error/timeout mapping with late
-  completion drop, and closed/superseded session safety).
+  completion drop, and closed/superseded session safety). `mdg_mam` also
+  covers async prefs codec roundtrip/corrupt/oversize, gate rollback, budget
+  precheck without a transaction, sync-vs-async byte-identical result,
+  late-after-timeout/detach/duplicate/outcome mapping and op_ctx free once.
   Unit tests include arena ownership/round-trip, `mdg_out` heap/arena/shared
   mode separation, router arena cap/failure, worker message round-trip/corrupt
   bounds/arena failure/ASan poison checks, direct delivery-sink token mapping
@@ -576,12 +593,23 @@ and `regionq` are linked PRIVATE.
   duplicates within a list collapse; > 64 distinct per list
   (`MDG_MAM_PREFS_MAX_JIDS`) and the same canonical JID in both lists ->
   `bad-request`; non-whitespace text at prefs/always/never level or any other
-  child/namespace/duplicate list/attr -> `bad-request`. One write txn calls
-  `xmp_mam_prefs_set`, builds the canonical response `<prefs>` and measures it
-  against `MDG_MAM_PREFS_XML_MAX` (32768) inside the transaction (over ->
-  rollback + `cancel`/`resource-constraint`), commits, then emits the result;
-  a get whose stored prefs exceed the budget answers `wait`/
-  `internal-server-error` with an error log, never a partial result. Parse
+  child/namespace/duplicate list/attr -> `bad-request`. Valid `set` builds the
+  canonical response `<prefs>` and measures it against
+  `MDG_MAM_PREFS_XML_MAX` (32768) before starting the write transaction (over
+  -> `cancel`/`resource-constraint` without starting a tx), then one write txn
+  calls shared `mdg_mam_prefs_set_txn`/`xmp_mam_prefs_set`, commits, then emits
+  the result; a get whose stored prefs exceed the budget answers `wait`/
+  `internal-server-error` with an error log, never a partial result. In worker
+  mode prefs `set` dispatches to `mdg_mam_async_prefs_set` (state-owner parse
+  + budget precheck then async WRITE with account key and op_ctx ownership);
+  exec calls the same txn helper and encodes the canonical response, the
+  continuation emits the exact result IQ only after commit/with reply_allowed
+  or maps non-OK/budget to `wait`/`internal-server-error` or
+  `cancel`/`resource-constraint`; timeout emits the mapped error once and late
+  completion suppresses the duplicate reply, close/supersede detaches and
+  suppresses old-connection output; submit failure maps `wait`/
+  `internal-server-error` without DB/output. Direct `workers=1` keeps the sync
+  handler byte-identical. Parse
   attrs/children rules also apply to `get`; malformed -> `modify`/`bad-request`,
   store/allocation failures -> `wait`/`internal-server-error`, with `from` =
   sender bare, `to` = sender full, id and payload echoed; successes log at
@@ -724,12 +752,13 @@ and `regionq` are linked PRIVATE.
   connections continue immediately); bounded defer queue overflow closes the
   offending connection. Service/consumer destruction is ordered before state
   owner destruction and after workers join so no wake uses a dead loop.
-  Transitional write invariant (until Phase 4.3): the service writer thread is
-  never given any request and stays idle; synchronous writes from the state
-  owner continue to use the borrowed persistence handle under its existing
-  impl mutex. Never submit an async WRITE concurrently with synchronous writes
-  on that handle; Phase 4.3 removes the synchronous writes when handlers move
-  to async writes.
+  Transitional write invariant (Phase 4.3 Tasks 2-7): the service writer thread
+  now handles converted writes (first MAM prefs set) while the global write
+  gate blocks worker dispatch until pending writes complete; unconverted
+  synchronous writes still run on the state owner only in quiescent gate
+  intervals under the borrowed persistence handle's impl mutex. Never submit
+  an async WRITE concurrently with synchronous writes on that handle; later
+  tasks remove the remaining synchronous writes.
 - **Roadmap/reference:** `../Research/2026-12-26-madrigal-skeleton-design.md`
   (base behavior spec and §11 roadmap); `../Research/2026-12-26-madrigal-roster-design.md`
   (roster store + roster IQ slice);

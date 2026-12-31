@@ -1,12 +1,22 @@
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
 #include "mdg_mam.h"
 
+#include "mdg_async.h"
+#include "mdg_async_wire.h"
+#include "mdg_mam_async.h"
 #include "mdg_registry.h"
 #include "mdg_stanza.h"
 #include "mdg_test_support.h"
 #include "mdg_test_template.h"
+#include "mdg_thread.h"
 #include "stanza_parser.h"
+#include "xmpp_io.h"
 #include "xmpp_persistence.h"
 #include "xmpp_persistence_sqlite.h"
+#include "xmpp_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -2361,8 +2371,867 @@ static void test_arena_ownership_and_failure(void)
     fixture_destroy(&f);
 }
 
+/* ---- MAM preferences async (Task 4.3 Task 3) --------------------------- */
+
+static int serialize_sg_alloc(const sg_node *node, char **out, size_t *out_len)
+{
+    size_t cap = 1024;
+
+    if (!node || !out)
+        return -1;
+    *out = NULL;
+    if (out_len)
+        *out_len = 0;
+    for (;;) {
+        char *buf = (char *)malloc(cap);
+        sg_buffer b;
+        sg_status st;
+
+        if (!buf)
+            return -1;
+        b.data = buf;
+        b.len = 0;
+        b.cap = cap;
+        st = sg_other_top(&b, node);
+        if (st == SG_OK && b.len < cap) {
+            buf[b.len] = '\0';
+            *out = buf;
+            if (out_len)
+                *out_len = b.len;
+            return 0;
+        }
+        free(buf);
+        if (st != SG_ENOSPC || cap > ((size_t)1 << 20))
+            return -1;
+        cap *= 2;
+    }
+}
+
+static int prefs_set_env(const char *name, const char *value)
+{
+#ifdef _WIN32
+    return _putenv_s(name, value ? value : "") == 0 ? 0 : -1;
+#else
+    if (!value)
+        return unsetenv(name) == 0 ? 0 : -1;
+    return setenv(name, value, 1) == 0 ? 0 : -1;
+#endif
+}
+
+static int prefs_file_exists(const char *path)
+{
+    FILE *f;
+
+    if (!path || !path[0])
+        return 0;
+    f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    fclose(f);
+    return 1;
+}
+
+typedef struct {
+    char dir[MDG_TEST_PATH_MAX];
+    char db_path[MDG_TEST_PATH_MAX];
+    xmp_persistence *store;
+    mdg_mam mam;
+    mdg_session alice_r1;
+    xp_io *loop;
+    mdg_async *async;
+    mdg_async_callbacks cb;
+    int conn_current;
+    size_t deliver_count;
+    char *last_xml;
+    size_t last_xml_len;
+} async_fixture;
+
+static int async_cb_conn_current(void *ctx, mdg_conn_id conn,
+                                 uint64_t session_serial, const char *full)
+{
+    async_fixture *f = (async_fixture *)ctx;
+
+    (void)conn;
+    (void)session_serial;
+    (void)full;
+    return f->conn_current;
+}
+
+static int async_cb_replay(void *ctx, mdg_conn_id conn, const sp_node *root)
+{
+    (void)ctx;
+    (void)conn;
+    (void)root;
+    return 0;
+}
+
+static void async_cb_deliver_out(void *ctx, const mdg_out *out)
+{
+    async_fixture *f = (async_fixture *)ctx;
+
+    f->deliver_count++;
+    free(f->last_xml);
+    f->last_xml = NULL;
+    f->last_xml_len = 0;
+    if (out && out->count > 0 && out->items && out->items[0].stanza)
+        (void)serialize_sg_alloc(out->items[0].stanza, &f->last_xml,
+                                 &f->last_xml_len);
+}
+
+static int async_fixture_init(async_fixture *f)
+{
+    xmp_error err;
+
+    memset(f, 0, sizeof *f);
+    f->conn_current = 1;
+    if (mdg_test_make_temp_dir(f->dir, sizeof f->dir) != 0) {
+        CHECK(0);
+        return -1;
+    }
+    if (mdg_test_path_join(f->db_path, sizeof f->db_path, f->dir,
+                           "madrigal.sqlite") != 0) {
+        CHECK(0);
+        return -1;
+    }
+    if (mdg_test_template_persistence_copy("madrigal-async-mam", f->db_path) !=
+        0) {
+        CHECK(0);
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_sqlite_open(f->db_path, &f->store, &err) != XMP_OK || !f->store) {
+        CHECK(0);
+        return -1;
+    }
+    make_session(&f->alice_r1, "alice", "example.test", "r1",
+                 (void *)(uintptr_t)0x51);
+    mdg_mam_init(&f->mam, f->store);
+    f->loop = xp_io_create();
+    if (!f->loop) {
+        CHECK(0);
+        return -1;
+    }
+    f->cb.ctx = f;
+    f->cb.conn_current = async_cb_conn_current;
+    f->cb.replay_stanza = async_cb_replay;
+    f->cb.deliver_out = async_cb_deliver_out;
+    f->async = mdg_async_create(f->loop, f->store, &f->cb);
+    CHECK(f->async != NULL);
+    return f->async ? 0 : -1;
+}
+
+static void async_fixture_destroy(async_fixture *f)
+{
+    if (!f)
+        return;
+    if (f->async) {
+        mdg_async_destroy(f->async);
+        f->async = NULL;
+    }
+    if (f->loop) {
+        xp_io_destroy(f->loop);
+        f->loop = NULL;
+    }
+    if (f->store) {
+        xmp_close(f->store);
+        f->store = NULL;
+    }
+    free(f->last_xml);
+    f->last_xml = NULL;
+    f->last_xml_len = 0;
+    if (f->dir[0])
+        mdg_test_remove_dir(f->dir);
+    memset(f->dir, 0, sizeof f->dir);
+}
+
+static int async_fixture_wait_clear(async_fixture *f, int timeout_ms)
+{
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        mdg_async_poll(f->async);
+        if (mdg_async_pending_count(f->async) == 0)
+            return 1;
+        if (xp_wall_ms() >= deadline)
+            return 0;
+        mdg_thread_sleep_ms(5);
+    }
+}
+
+static int read_prefs_store(xmp_persistence *store, const char *owner,
+                            xmp_mam_prefs *out, bool *found)
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_status st;
+
+    memset(out, 0, sizeof *out);
+    if (found)
+        *found = false;
+    xmp_error_clear(&err);
+    st = xmp_read_begin(store, &tx, &err);
+    if (st != XMP_OK || !tx)
+        return -1;
+    st = xmp_mam_prefs_get(tx, owner, out, found, &err);
+    xmp_rollback(tx);
+    if (st != XMP_OK) {
+        xmp_mam_prefs_free(out);
+        return -1;
+    }
+    return 0;
+}
+
+static void expect_parsed_iq_error(const char *xml, const char *err_type,
+                                   const char *condition, const char *id,
+                                   const char *from, const char *to,
+                                   size_t payload_children)
+{
+    sp_node *root = NULL;
+    const sp_node *err;
+    const sp_node *cond;
+    const char *type;
+    const char *gid;
+    const char *gfrom;
+    const char *gto;
+
+    if (!xml) {
+        CHECK(0);
+        return;
+    }
+    if (parse_sp(xml, &root) != 0 || !root) {
+        CHECK(0);
+        return;
+    }
+    type = mdg_sp_attr(root, "type");
+    gid = mdg_sp_attr(root, "id");
+    gfrom = mdg_sp_attr(root, "from");
+    gto = mdg_sp_attr(root, "to");
+    CHECK_STR(type, "error");
+    CHECK_STR(gid, id);
+    CHECK_STR(gfrom, from);
+    CHECK_STR(gto, to);
+    CHECK(root->child_count == payload_children + 1);
+    err = mdg_sp_child(root, "jabber:client", "error");
+    CHECK(err != NULL);
+    if (err) {
+        CHECK_STR(mdg_sp_attr(err, "type"), err_type);
+        cond = mdg_sp_child(err, STANZAS_NS, condition);
+        CHECK(cond != NULL);
+    }
+    if (payload_children > 0)
+        CHECK(mdg_sp_child(root, MDG_MAM_NS, "prefs") != NULL);
+    mdg_sp_free(root);
+}
+
+static void make_prefs_view(xmp_mam_prefs *p, xmp_mam_default def,
+                            char **always, size_t always_n, char **never,
+                            size_t never_n)
+{
+    memset(p, 0, sizeof *p);
+    p->default_pref = def;
+    p->always.items = always;
+    p->always.count = always_n;
+    p->never.items = never;
+    p->never.count = never_n;
+}
+
+static void test_async_prefs_codec_roundtrip(void)
+{
+    char *always[] = { (char *)"z@example.test", (char *)"a@example.test",
+                       (char *)"romeo@example.test/R2",
+                       (char *)"a@example.test" };
+    char *never[] = { (char *)"b@example.test", (char *)"b@example.test" };
+    const char *owner = "alice@example.test";
+    xmp_mam_prefs p;
+    char owner_out[MDG_JID_MAX];
+    mdg_mam_prefs_spec req;
+    mdg_mam_prefs_spec resp;
+    unsigned char *buf;
+    size_t need;
+    size_t out_len = 0;
+    uint32_t outcome = 99;
+
+    make_prefs_view(&p, XMP_MAM_DEFAULT_ROSTER, always, 4, never, 2);
+    need = mdg_mam_async_prefs_request_size(owner, &p);
+    CHECK(need > 16 && need <= MDG_ASYNC_MAM_PREFS_REQUEST_CAP);
+    buf = (unsigned char *)malloc(need ? need : 1);
+    CHECK(buf != NULL);
+    if (!buf)
+        return;
+    CHECK(mdg_mam_async_prefs_request_pack(buf, need, owner, &p, &out_len) ==
+          0);
+    CHECK(out_len == need);
+    CHECK(mdg_mam_async_prefs_request_pack(buf, need - 1, owner, &p,
+                                           &out_len) != 0);
+    memset(&req, 0, sizeof req);
+    CHECK(mdg_mam_async_prefs_request_unpack(buf, need, owner_out,
+                                             sizeof owner_out, &req) == 0);
+    CHECK_STR(owner_out, "alice@example.test");
+    CHECK(req.default_pref == XMP_MAM_DEFAULT_ROSTER);
+    CHECK(req.always_count == 3);
+    if (req.always_count == 3) {
+        CHECK_STR(req.always[0], "a@example.test");
+        CHECK_STR(req.always[1], "romeo@example.test/R2");
+        CHECK_STR(req.always[2], "z@example.test");
+    }
+    CHECK(req.never_count == 1);
+    if (req.never_count == 1)
+        CHECK_STR(req.never[0], "b@example.test");
+    mdg_mam_prefs_spec_free(&req);
+
+    need = mdg_mam_async_prefs_response_size(0, &p);
+    CHECK(need > 16 && need <= MDG_ASYNC_MAM_PREFS_RESPONSE_CAP);
+    CHECK(mdg_mam_async_prefs_response_pack(buf, need, 0, &p, &out_len) == 0);
+    CHECK(out_len == need);
+    memset(&resp, 0, sizeof resp);
+    CHECK(mdg_mam_async_prefs_response_unpack(buf, need, &outcome, &resp) ==
+          0);
+    CHECK(outcome == 0);
+    CHECK(resp.default_pref == XMP_MAM_DEFAULT_ROSTER);
+    CHECK(resp.always_count == 3);
+    CHECK(resp.never_count == 1);
+    mdg_mam_prefs_spec_free(&resp);
+
+    /* Empty lists and never default round-trip. */
+    make_prefs_view(&p, XMP_MAM_DEFAULT_NEVER, NULL, 0, NULL, 0);
+    need = mdg_mam_async_prefs_response_size(1, &p);
+    CHECK(need == 16);
+    CHECK(mdg_mam_async_prefs_response_pack(buf, need, 1, &p, &out_len) == 0);
+    outcome = 99;
+    memset(&resp, 0, sizeof resp);
+    CHECK(mdg_mam_async_prefs_response_unpack(buf, need, &outcome, &resp) ==
+          0);
+    CHECK(outcome == 1);
+    CHECK(resp.default_pref == XMP_MAM_DEFAULT_NEVER);
+    CHECK(resp.always_count == 0 && resp.never_count == 0);
+    mdg_mam_prefs_spec_free(&resp);
+    free(buf);
+}
+
+static void put_u32_le(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)((v >> 8) & 0xffu);
+    p[2] = (unsigned char)((v >> 16) & 0xffu);
+    p[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+
+static size_t build_wire_owner_lists(unsigned char *buf, size_t cap,
+                                     const char *owner,
+                                     const char *const *always, size_t an,
+                                     const char *const *never, size_t nn)
+{
+    mdg_aw_writer w;
+
+    mdg_aw_writer_init(&w, buf, cap);
+    CHECK(mdg_aw_put_u32(&w, 1) == 0);
+    CHECK(mdg_aw_put_u32(&w, (uint32_t)XMP_MAM_DEFAULT_ALWAYS) == 0);
+    CHECK(mdg_aw_put_u32(&w, (uint32_t)an) == 0);
+    CHECK(mdg_aw_put_u32(&w, (uint32_t)nn) == 0);
+    CHECK(mdg_aw_put_str(&w, owner) == 0);
+    for (size_t i = 0; i < an; i++)
+        CHECK(mdg_aw_put_str(&w, always[i]) == 0);
+    for (size_t i = 0; i < nn; i++)
+        CHECK(mdg_aw_put_str(&w, never[i]) == 0);
+    return mdg_aw_writer_len(&w);
+}
+
+static void test_async_prefs_codec_corrupt(void)
+{
+    char *always[] = { (char *)"a@example.test" };
+    char *never[] = { (char *)"b@example.test" };
+    const char *owner = "alice@example.test";
+    xmp_mam_prefs p;
+    unsigned char *req;
+    unsigned char *resp;
+    unsigned char scratch[1024];
+    size_t req_len;
+    size_t resp_len;
+    size_t need;
+    size_t out_len = 0;
+    char owner_out[MDG_JID_MAX];
+    mdg_mam_prefs_spec spec;
+    uint32_t outcome = 0;
+
+    make_prefs_view(&p, XMP_MAM_DEFAULT_ALWAYS, always, 1, never, 1);
+    need = mdg_mam_async_prefs_request_size(owner, &p);
+    req = (unsigned char *)malloc(need ? need : 1);
+    resp = (unsigned char *)malloc(MDG_ASYNC_MAM_PREFS_RESPONSE_CAP);
+    CHECK(req != NULL && resp != NULL);
+    if (!req || !resp) {
+        free(req);
+        free(resp);
+        return;
+    }
+    CHECK(mdg_mam_async_prefs_request_pack(req, need, owner, &p, &out_len) ==
+          0);
+    req_len = out_len;
+    CHECK(mdg_mam_async_prefs_response_pack(resp, need,
+                                            MDG_MAM_PREFS_OUTCOME_OK, &p,
+                                            &out_len) == 0);
+    resp_len = out_len;
+
+    CHECK(mdg_mam_async_prefs_request_unpack(NULL, 0, owner_out,
+                                             sizeof owner_out, &spec) != 0);
+    CHECK(mdg_mam_async_prefs_response_unpack(NULL, 0, &outcome, &spec) != 0);
+    for (size_t cut = 0; cut < req_len; cut++) {
+        memset(&spec, 0, sizeof spec);
+        CHECK(mdg_mam_async_prefs_request_unpack(req, cut, owner_out,
+                                                 sizeof owner_out,
+                                                 &spec) != 0);
+        mdg_mam_prefs_spec_free(&spec);
+    }
+    for (size_t cut = 0; cut < resp_len; cut++) {
+        memset(&spec, 0, sizeof spec);
+        CHECK(mdg_mam_async_prefs_response_unpack(resp, cut, &outcome,
+                                                  &spec) != 0);
+        mdg_mam_prefs_spec_free(&spec);
+    }
+
+    memcpy(scratch, req, req_len);
+    put_u32_le(scratch + 0, 2);
+    CHECK(mdg_mam_async_prefs_request_unpack(scratch, req_len, owner_out,
+                                             sizeof owner_out, &spec) != 0);
+    memcpy(scratch, req, req_len);
+    put_u32_le(scratch + 4, 99);
+    CHECK(mdg_mam_async_prefs_request_unpack(scratch, req_len, owner_out,
+                                             sizeof owner_out, &spec) != 0);
+    memcpy(scratch, req, req_len);
+    put_u32_le(scratch + 8, 65);
+    CHECK(mdg_mam_async_prefs_request_unpack(scratch, req_len, owner_out,
+                                             sizeof owner_out, &spec) != 0);
+    memcpy(scratch, req, req_len);
+    put_u32_le(scratch + 12, 65);
+    CHECK(mdg_mam_async_prefs_request_unpack(scratch, req_len, owner_out,
+                                             sizeof owner_out, &spec) != 0);
+    /* Trailing byte rejected. */
+    memcpy(scratch, req, req_len);
+    scratch[req_len] = 0;
+    CHECK(mdg_mam_async_prefs_request_unpack(scratch, req_len + 1, owner_out,
+                                             sizeof owner_out, &spec) != 0);
+    /* Truncated owner output buffer rejected. */
+    CHECK(mdg_mam_async_prefs_request_unpack(req, req_len, owner_out, 5,
+                                             &spec) != 0);
+
+    memcpy(scratch, resp, resp_len);
+    put_u32_le(scratch + 0, 99);
+    CHECK(mdg_mam_async_prefs_response_unpack(scratch, resp_len, &outcome,
+                                              &spec) != 0);
+    memcpy(scratch, resp, resp_len);
+    put_u32_le(scratch + 4, 99);
+    CHECK(mdg_mam_async_prefs_response_unpack(scratch, resp_len, &outcome,
+                                              &spec) != 0);
+    memcpy(scratch, resp, resp_len);
+    put_u32_le(scratch + 8, 65);
+    CHECK(mdg_mam_async_prefs_response_unpack(scratch, resp_len, &outcome,
+                                              &spec) != 0);
+    memcpy(scratch, resp, resp_len);
+    put_u32_le(scratch + 12, 65);
+    CHECK(mdg_mam_async_prefs_response_unpack(scratch, resp_len, &outcome,
+                                              &spec) != 0);
+    memcpy(scratch, resp, resp_len);
+    scratch[resp_len] = 0;
+    CHECK(mdg_mam_async_prefs_response_unpack(scratch, resp_len + 1, &outcome,
+                                              &spec) != 0);
+
+    /* Unsorted, duplicate and malformed JID strings rejected. */
+    {
+        const char *dup[] = { "a@example.test", "a@example.test" };
+        const char *unsorted[] = { "b@example.test", "a@example.test" };
+        const char *bad[] = { "not a jid" };
+        size_t n;
+
+        n = build_wire_owner_lists(scratch, sizeof scratch, owner, dup, 2,
+                                   NULL, 0);
+        CHECK(mdg_mam_async_prefs_request_unpack(scratch, n, owner_out,
+                                                 sizeof owner_out, &spec) !=
+              0);
+        n = build_wire_owner_lists(scratch, sizeof scratch, owner, unsorted,
+                                   2, NULL, 0);
+        CHECK(mdg_mam_async_prefs_request_unpack(scratch, n, owner_out,
+                                                 sizeof owner_out, &spec) !=
+              0);
+        n = build_wire_owner_lists(scratch, sizeof scratch, owner, bad, 1,
+                                   NULL, 0);
+        CHECK(mdg_mam_async_prefs_request_unpack(scratch, n, owner_out,
+                                                 sizeof owner_out, &spec) !=
+              0);
+    }
+
+    /* Oversize counts / JID length rejected by pack and size. */
+    {
+        char *many[65];
+        char longjid[MDG_JID_MAX + 1];
+        char *longlist[1];
+
+        for (size_t i = 0; i < 65; i++)
+            many[i] = always[0];
+        make_prefs_view(&p, XMP_MAM_DEFAULT_ALWAYS, many, 65, NULL, 0);
+        CHECK(mdg_mam_async_prefs_request_size(owner, &p) == 0);
+        CHECK(mdg_mam_async_prefs_request_pack(req, 256, owner, &p,
+                                               &out_len) != 0);
+        CHECK(mdg_mam_async_prefs_response_size(0, &p) == 0);
+        CHECK(mdg_mam_async_prefs_response_pack(resp, 256, 0, &p,
+                                                &out_len) != 0);
+        memset(longjid, 'a', MDG_JID_MAX);
+        longjid[MDG_JID_MAX] = '\0';
+        longlist[0] = longjid;
+        make_prefs_view(&p, XMP_MAM_DEFAULT_ALWAYS, longlist, 1, NULL, 0);
+        CHECK(mdg_mam_async_prefs_request_size(owner, &p) == 0);
+        CHECK(mdg_mam_async_prefs_request_pack(req, 8192, owner, &p,
+                                               &out_len) != 0);
+    }
+    free(req);
+    free(resp);
+}
+
+static void test_async_prefs_exec_rollback(void)
+{
+    async_fixture f;
+    sp_node *root = NULL;
+    mdg_out sync_out;
+    int submitted = -1;
+    char gate[MDG_TEST_PATH_MAX + 32];
+    char path[MDG_TEST_PATH_MAX + 64];
+    xmp_mam_prefs dbprefs;
+    bool found = true;
+
+    if (async_fixture_init(&f) != 0) {
+        async_fixture_destroy(&f);
+        return;
+    }
+    snprintf(gate, sizeof gate, "%s/prefs_gate", f.dir);
+    snprintf(path, sizeof path, "%s.release", gate);
+    CHECK(mdg_test_write_file(path, "1") == 0);
+    snprintf(path, sizeof path, "%s.fail", gate);
+    CHECK(mdg_test_write_file(path, "1") == 0);
+    CHECK(prefs_set_env("MDG_TEST_ASYNC_GATE", gate) == 0);
+    CHECK(prefs_set_env("MDG_TEST_ASYNC_GATE_OP", "mam_prefs_set") == 0);
+
+    CHECK(parse_sp("<iq type='set' id='ar1'>"
+                   "<prefs xmlns='urn:xmpp:mam:2' default='roster'>"
+                   "<always><jid>bob@example.test</jid></always>"
+                   "</prefs></iq>",
+                   &root) == 0);
+    memset(&sync_out, 0, sizeof sync_out);
+    CHECK(mdg_mam_async_prefs_set(f.async, (mdg_conn_id)0x51,
+                                  &f.alice_r1, root, &sync_out,
+                                  &submitted) == 0);
+    CHECK(submitted == 1);
+    CHECK(sync_out.count == 0 && sync_out.arena == NULL);
+    mdg_out_free(&sync_out);
+    CHECK(async_fixture_wait_clear(&f, 3000) == 1);
+    CHECK(prefs_set_env("MDG_TEST_ASYNC_GATE", NULL) == 0);
+    CHECK(prefs_set_env("MDG_TEST_ASYNC_GATE_OP", NULL) == 0);
+
+    CHECK(f.deliver_count == 1);
+    expect_parsed_iq_error(f.last_xml, "wait", "internal-server-error",
+                           "ar1", "alice@example.test",
+                           "alice@example.test/r1", 1);
+    CHECK(mdg_async_pending_count(f.async) == 0);
+    CHECK(mdg_async_writes_pending(f.async) == 0);
+    CHECK(read_prefs_store(f.store, "alice@example.test", &dbprefs,
+                           &found) == 0);
+    CHECK(!found);
+    xmp_mam_prefs_free(&dbprefs);
+    mdg_sp_free(root);
+    async_fixture_destroy(&f);
+}
+
+static void test_async_prefs_budget_precheck_no_tx(void)
+{
+    async_fixture f;
+    sp_node *root = NULL;
+    mdg_out sync_out;
+    int submitted = -1;
+    char gate[MDG_TEST_PATH_MAX + 32];
+    char path[MDG_TEST_PATH_MAX + 64];
+    static char prefs[49152];
+    static char xml[50176];
+    size_t off;
+    int k;
+    xmp_mam_prefs dbprefs;
+    bool found = true;
+
+    if (async_fixture_init(&f) != 0) {
+        async_fixture_destroy(&f);
+        return;
+    }
+    snprintf(gate, sizeof gate, "%s/prefs_budget_gate", f.dir);
+    snprintf(path, sizeof path, "%s.release", gate);
+    CHECK(mdg_test_write_file(path, "1") == 0);
+    snprintf(path, sizeof path, "%s.fail", gate);
+    CHECK(mdg_test_write_file(path, "1") == 0);
+    CHECK(prefs_set_env("MDG_TEST_ASYNC_GATE", gate) == 0);
+    CHECK(prefs_set_env("MDG_TEST_ASYNC_GATE_OP", "mam_prefs_set") == 0);
+
+    off = (size_t)snprintf(prefs, sizeof prefs,
+                           "<prefs xmlns='urn:xmpp:mam:2' "
+                           "default='always'><always>");
+    for (k = 0; k < 40; k++) {
+        char a[901];
+        int j;
+
+        a[0] = 'u';
+        a[1] = (char)('0' + (k / 10));
+        a[2] = (char)('0' + (k % 10));
+        for (j = 3; j < 900; j++)
+            a[j] = 'a';
+        a[900] = '\0';
+        off += (size_t)snprintf(prefs + off, sizeof prefs - off,
+                                "<jid>%s@example.test</jid>", a);
+    }
+    snprintf(prefs + off, sizeof prefs - off, "</always></prefs>");
+    snprintf(xml, sizeof xml, "<iq type='set' id='abg'>%s</iq>", prefs);
+    CHECK(parse_sp(xml, &root) == 0);
+    memset(&sync_out, 0, sizeof sync_out);
+    CHECK(mdg_mam_async_prefs_set(f.async, (mdg_conn_id)0x51,
+                                  &f.alice_r1, root, &sync_out,
+                                  &submitted) == 0);
+    CHECK(submitted == 0);
+    CHECK(sync_out.count == 1);
+    if (sync_out.count == 1) {
+        expect_iq_error(&sync_out, &f.alice_r1, "cancel",
+                        "resource-constraint", "abg", 1);
+    }
+    mdg_out_free(&sync_out);
+    CHECK(mdg_async_pending_count(f.async) == 0);
+    CHECK(mdg_async_writes_pending(f.async) == 0);
+    snprintf(path, sizeof path, "%s.reached", gate);
+    CHECK(!prefs_file_exists(path));
+    CHECK(prefs_set_env("MDG_TEST_ASYNC_GATE", NULL) == 0);
+    CHECK(prefs_set_env("MDG_TEST_ASYNC_GATE_OP", NULL) == 0);
+    CHECK(read_prefs_store(f.store, "alice@example.test", &dbprefs,
+                           &found) == 0);
+    CHECK(!found);
+    xmp_mam_prefs_free(&dbprefs);
+    mdg_sp_free(root);
+    async_fixture_destroy(&f);
+}
+
+static void test_async_prefs_continuation_matches_sync(void)
+{
+    fixture sync_f;
+    async_fixture af;
+    sp_node *async_root = NULL;
+    mdg_out out;
+    char *sync_xml = NULL;
+    size_t sync_len = 0;
+    int submitted = -1;
+    xmp_mam_prefs dbprefs;
+    bool found = false;
+    const char *req_xml =
+        "<iq type='set' id='eq1'>"
+        "<prefs xmlns='urn:xmpp:mam:2' default='roster'>"
+        "<always><jid>z@example.test</jid>"
+        "<jid>romeo@example.test/R2</jid>"
+        "<jid>a@example.test</jid>"
+        "<jid>a@example.test</jid></always>"
+        "<never><jid>montague@example.test</jid></never>"
+        "</prefs></iq>";
+
+    if (fixture_init(&sync_f) != 0)
+        return;
+    CHECK(handle_xml(&sync_f.mam, &sync_f.alice_r1, req_xml, &out) == 0);
+    CHECK(out.count == 1);
+    if (out.count == 1)
+        CHECK(serialize_sg_alloc(out.items[0].stanza, &sync_xml, &sync_len) ==
+              0);
+    mdg_out_free(&out);
+    fixture_destroy(&sync_f);
+    CHECK(sync_xml != NULL);
+
+    if (async_fixture_init(&af) != 0) {
+        free(sync_xml);
+        async_fixture_destroy(&af);
+        return;
+    }
+    CHECK(parse_sp(req_xml, &async_root) == 0);
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_mam_async_prefs_set(af.async, (mdg_conn_id)0x52, &af.alice_r1,
+                                  async_root, &out, &submitted) == 0);
+    CHECK(submitted == 1);
+    CHECK(out.count == 0);
+    mdg_out_free(&out);
+    CHECK(async_fixture_wait_clear(&af, 5000) == 1);
+    CHECK(af.deliver_count == 1);
+    if (af.last_xml && sync_xml) {
+        CHECK(af.last_xml_len == sync_len);
+        CHECK(strcmp(af.last_xml, sync_xml) == 0);
+    } else {
+        CHECK(0);
+    }
+    CHECK(read_prefs_store(af.store, "alice@example.test", &dbprefs,
+                           &found) == 0);
+    CHECK(found);
+    CHECK(dbprefs.default_pref == XMP_MAM_DEFAULT_ROSTER);
+    CHECK(dbprefs.always.count == 3);
+    CHECK(dbprefs.never.count == 1);
+    xmp_mam_prefs_free(&dbprefs);
+    mdg_sp_free(async_root);
+    free(sync_xml);
+    async_fixture_destroy(&af);
+}
+
+typedef struct {
+    int free_calls;
+} async_prefs_track;
+
+static void async_prefs_track_free(void *op_ctx)
+{
+    async_prefs_track *t = (async_prefs_track *)op_ctx;
+
+    if (t)
+        t->free_calls++;
+}
+
+static void test_async_prefs_late_after_timeout(void)
+{
+    async_fixture f;
+    sp_node *root = NULL;
+    xmp_mam_prefs p;
+    char *always[] = { (char *)"bob@example.test" };
+    char *never[] = { (char *)"carol@example.test" };
+    unsigned char *resp = NULL;
+    size_t resp_len = 0;
+    mdg_async_key key;
+    async_prefs_track track;
+    uint64_t token;
+
+    if (async_fixture_init(&f) != 0) {
+        async_fixture_destroy(&f);
+        return;
+    }
+    CHECK(parse_sp("<iq type='set' id='lt1'>"
+                   "<prefs xmlns='urn:xmpp:mam:2' default='roster'>"
+                   "<always><jid>bob@example.test</jid></always>"
+                   "</prefs></iq>",
+                   &root) == 0);
+    make_prefs_view(&p, XMP_MAM_DEFAULT_ROSTER, always, 1, never, 1);
+    resp_len = mdg_mam_async_prefs_response_size(MDG_MAM_PREFS_OUTCOME_OK,
+                                                 &p);
+    resp = (unsigned char *)malloc(resp_len ? resp_len : 1);
+    CHECK(resp != NULL && root != NULL);
+    if (!resp || !root) {
+        free(resp);
+        mdg_sp_free(root);
+        async_fixture_destroy(&f);
+        return;
+    }
+    {
+        size_t out_len = 0;
+
+        CHECK(mdg_mam_async_prefs_response_pack(
+                  resp, resp_len, MDG_MAM_PREFS_OUTCOME_OK, &p,
+                  &out_len) == 0);
+        CHECK(out_len == resp_len);
+    }
+    memset(&key, 0, sizeof key);
+    key.kind = MDG_ASYNC_KEY_ACCOUNT;
+    key.len = (uint16_t)strlen("alice@example.test");
+    memcpy(key.value, "alice@example.test", key.len + 1u);
+    memset(&track, 0, sizeof track);
+    mdg_async_test_set_timeout_ms(f.async, 5000);
+    token = mdg_async_test_add_pending(
+        f.async, &mdg_async_desc_mam_prefs_set, (mdg_conn_id)0x61, 77,
+        "alice@example.test", "alice@example.test/r1", root, &key, 1,
+        &track, async_prefs_track_free);
+    CHECK(token != 0);
+    CHECK(mdg_async_writes_pending(f.async) == 1);
+    mdg_async_test_expire_pending(f.async);
+    mdg_async_poll(f.async);
+    CHECK(f.deliver_count == 1);
+    expect_parsed_iq_error(f.last_xml, "wait", "internal-server-error",
+                           "lt1", "alice@example.test",
+                           "alice@example.test/r1", 1);
+    CHECK(track.free_calls == 0);
+    CHECK(mdg_async_pending_count(f.async) == 1);
+    CHECK(mdg_async_writes_pending(f.async) == 1);
+
+    /* Late completion commits/continues but suppresses the duplicate reply. */
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, resp, resp_len);
+    CHECK(f.deliver_count == 1);
+    CHECK(track.free_calls == 1);
+    CHECK(mdg_async_pending_count(f.async) == 0);
+    CHECK(mdg_async_writes_pending(f.async) == 0);
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, resp, resp_len);
+    CHECK(f.deliver_count == 1);
+    CHECK(track.free_calls == 1);
+
+    /* Detached write suppresses reply and frees op_ctx once. */
+    memset(&track, 0, sizeof track);
+    token = mdg_async_test_add_pending(
+        f.async, &mdg_async_desc_mam_prefs_set, (mdg_conn_id)0x62, 78,
+        "alice@example.test", "alice@example.test/r2", root, &key, 1,
+        &track, async_prefs_track_free);
+    CHECK(token != 0);
+    mdg_async_conn_dropped(f.async, (mdg_conn_id)0x62);
+    CHECK(mdg_async_pending_count(f.async) == 1);
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, resp, resp_len);
+    CHECK(f.deliver_count == 1);
+    CHECK(track.free_calls == 1);
+    CHECK(mdg_async_pending_count(f.async) == 0);
+
+    /* Non-OK completion without response payload maps wait/internal. */
+    memset(&track, 0, sizeof track);
+    token = mdg_async_test_add_pending(
+        f.async, &mdg_async_desc_mam_prefs_set, (mdg_conn_id)0x63, 79,
+        "alice@example.test", "alice@example.test/r3", root, &key, 1,
+        &track, async_prefs_track_free);
+    CHECK(token != 0);
+    mdg_async_test_complete(f.async, token, XMP_UNAVAILABLE, NULL, NULL, 0);
+    CHECK(f.deliver_count == 2);
+    expect_parsed_iq_error(f.last_xml, "wait", "internal-server-error",
+                           "lt1", "alice@example.test",
+                           "alice@example.test/r3", 1);
+    CHECK(track.free_calls == 1);
+    CHECK(mdg_async_pending_count(f.async) == 0);
+
+    /* Outcome budget maps cancel/resource-constraint. */
+    {
+        xmp_mam_prefs empty;
+        unsigned char *bresp;
+        size_t blen;
+
+        make_prefs_view(&empty, XMP_MAM_DEFAULT_ALWAYS, NULL, 0, NULL, 0);
+        blen = mdg_mam_async_prefs_response_size(
+            MDG_MAM_PREFS_OUTCOME_BUDGET, &empty);
+        bresp = (unsigned char *)malloc(blen ? blen : 1);
+        CHECK(bresp != NULL);
+        if (bresp) {
+            size_t out_len = 0;
+
+            CHECK(mdg_mam_async_prefs_response_pack(
+                      bresp, blen, MDG_MAM_PREFS_OUTCOME_BUDGET, &empty,
+                      &out_len) == 0);
+            memset(&track, 0, sizeof track);
+            token = mdg_async_test_add_pending(
+                f.async, &mdg_async_desc_mam_prefs_set, (mdg_conn_id)0x64, 80,
+                "alice@example.test", "alice@example.test/r4", root, &key, 1,
+                &track, async_prefs_track_free);
+            CHECK(token != 0);
+            mdg_async_test_complete(f.async, token, XMP_OK, NULL, bresp,
+                                    blen);
+            CHECK(f.deliver_count == 3);
+            expect_parsed_iq_error(f.last_xml, "cancel",
+                                   "resource-constraint", "lt1",
+                                   "alice@example.test",
+                                   "alice@example.test/r4", 1);
+            CHECK(track.free_calls == 1);
+            free(bresp);
+        }
+    }
+    free(resp);
+    mdg_sp_free(root);
+    async_fixture_destroy(&f);
+}
+
 int main(void)
 {
+    if (xp_io_global_init() != 0) {
+        fprintf(stderr, "mdg_mam: platform init failed\n");
+        return 1;
+    }
     test_is_request_and_dispatch_validation();
     test_form_filters();
     test_filters_errors();
@@ -2382,6 +3251,13 @@ int main(void)
     test_prefs_budget();
     test_prefs_mixed_children();
     test_arena_ownership_and_failure();
+    test_async_prefs_codec_roundtrip();
+    test_async_prefs_codec_corrupt();
+    test_async_prefs_exec_rollback();
+    test_async_prefs_budget_precheck_no_tx();
+    test_async_prefs_continuation_matches_sync();
+    test_async_prefs_late_after_timeout();
+    xp_io_global_cleanup();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

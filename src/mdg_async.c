@@ -1,6 +1,7 @@
 #include "mdg_async.h"
 
 #include "mdg_log.h"
+#include "mdg_mam_async.h"
 #include "mdg_settings.h"
 #include "mdg_stanza.h"
 #include "mdg_thread.h"
@@ -266,6 +267,8 @@ const mdg_async_op_desc *mdg_async_op_desc_for(mdg_async_kind kind)
     switch ((int)kind) {
     case MDG_ASYNC_KIND_ROSTER_GET:
         return &mdg_async_desc_roster_get;
+    case MDG_ASYNC_KIND_MAM_PREFS_SET:
+        return &mdg_async_desc_mam_prefs_set;
 #ifdef MDG_TEST_HOOKS
     case MDG_ASYNC_KIND_TEST_WRITE:
         return &g_test_write_desc;

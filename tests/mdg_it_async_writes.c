@@ -8,6 +8,7 @@
 #include "mdg_test_support.h"
 #include "mdg_test_template.h"
 #include "mdg_thread.h"
+#include "sqlite3.h"
 #include "stanza_generator.h"
 #include "stanza_parser.h"
 #include "xmpp_auth_sqlite.h"
@@ -31,8 +32,22 @@ static int g_failures = 0;
         }                                                                     \
     } while (0)
 
+#define CHECK_STR(actual, expected)                                           \
+    do {                                                                      \
+        const char *a_ = (actual);                                            \
+        const char *e_ = (expected);                                          \
+        if (!a_ || strcmp(a_, e_) != 0) {                                     \
+            fprintf(stderr,                                                   \
+                    "FAIL %s:%d: %s == \"%s\", expected \"%s\"\n", __FILE__,  \
+                    __LINE__, #actual, a_ ? a_ : "(null)", e_);               \
+            g_failures++;                                                     \
+        }                                                                     \
+    } while (0)
+
 #define DISCO_NS "http://jabber.org/protocol/disco#info"
 #define TEST_WRITE_NS "urn:mdg:test-write"
+#define MAM_NS "urn:xmpp:mam:2"
+#define STANZAS_NS "urn:ietf:params:xml:ns:xmpp-stanzas"
 
 static char g_dir[MDG_TEST_PATH_MAX];
 static char g_cfg[MDG_TEST_PATH_MAX];
@@ -126,31 +141,35 @@ static int parse_port_after(const char *text, const char *marker,
     return 0;
 }
 
-static int start_server(mdg_test_child *child, unsigned *port,
-                        const char *gate)
+static void clear_server_env(void)
+{
+    set_env("MDG_TEST_ASYNC_GATE", NULL);
+    set_env("MDG_TEST_ASYNC_GATE_OP", NULL);
+    set_env("MDG_TEST_ASYNC_SYNTHETIC_WRITE", NULL);
+    set_env("MDG_TEST_ASYNC_TIMEOUT_MS", NULL);
+}
+
+static int start_server_ex(mdg_test_child *child, unsigned *port,
+                           const char *gate, const char *gate_op,
+                           const char *synthetic, const char *timeout_ms)
 {
     const char *argv[] = { MDG_BINARY, "run", "--config", g_cfg, NULL };
     char *log = NULL;
     int rc = -1;
 
     set_env("MDG_TEST_ASYNC_GATE", gate);
-    set_env("MDG_TEST_ASYNC_GATE_OP", "test_write");
-    set_env("MDG_TEST_ASYNC_SYNTHETIC_WRITE", "1");
+    set_env("MDG_TEST_ASYNC_GATE_OP", gate_op);
+    set_env("MDG_TEST_ASYNC_SYNTHETIC_WRITE", synthetic);
+    set_env("MDG_TEST_ASYNC_TIMEOUT_MS", timeout_ms);
     if (mdg_test_write_file(g_log, "") != 0) {
-        set_env("MDG_TEST_ASYNC_GATE", NULL);
-        set_env("MDG_TEST_ASYNC_GATE_OP", NULL);
-        set_env("MDG_TEST_ASYNC_SYNTHETIC_WRITE", NULL);
+        clear_server_env();
         return -1;
     }
     if (mdg_test_spawn_bg(argv, g_log, child) != 0) {
-        set_env("MDG_TEST_ASYNC_GATE", NULL);
-        set_env("MDG_TEST_ASYNC_GATE_OP", NULL);
-        set_env("MDG_TEST_ASYNC_SYNTHETIC_WRITE", NULL);
+        clear_server_env();
         return -1;
     }
-    set_env("MDG_TEST_ASYNC_GATE", NULL);
-    set_env("MDG_TEST_ASYNC_GATE_OP", NULL);
-    set_env("MDG_TEST_ASYNC_SYNTHETIC_WRITE", NULL);
+    clear_server_env();
     if (mdg_test_wait_log(g_log, "listening on 127.0.0.1:", 10000) != 1)
         goto done;
     if (mdg_test_read_log(g_log, &log) != 0 || !log ||
@@ -160,6 +179,12 @@ static int start_server(mdg_test_child *child, unsigned *port,
 done:
     free(log);
     return rc;
+}
+
+static int start_server(mdg_test_child *child, unsigned *port,
+                        const char *gate)
+{
+    return start_server_ex(child, port, gate, "test_write", "1", NULL);
 }
 
 static void stop_server(mdg_test_child *child, const char *label)
@@ -470,6 +495,14 @@ static void test_mailbox_gate_blocks_and_replays(void)
     mdg_test_remove_dir(g_dir);
 }
 
+static void send_prefs_set(mdg_tc *tc, const char *id, const char *def,
+                           const char *always_jid, const char *never_jid);
+static void expect_prefs_result(mdg_tc *tc, const char *label, const char *id,
+                                const char *resource, const char *def,
+                                const char *always_jid, const char *never_jid);
+static void check_db_prefs(const char *owner, const char *def,
+                           int always_n, int never_n);
+
 static void test_direct_mode_not_gated(void)
 {
     int before = g_failures;
@@ -501,6 +534,13 @@ static void test_direct_mode_not_gated(void)
 
                 send_disco_get(b, "d2");
                 expect_result_id(b, "direct B disco result", "d2", DISCO_NS);
+                send_prefs_set(b, "d3", "roster", "bob@example.test",
+                               "carol@example.test");
+                expect_prefs_result(b, "direct prefs set result", "d3", "r2",
+                                    "roster", "bob@example.test",
+                                    "carol@example.test");
+                check_db_prefs("admin@example.test", "roster", 1, 1);
+                CHECK(!file_exists(gate_suffix(gate, "reached")));
                 CHECK(child.running != 0);
             }
         }
@@ -520,6 +560,608 @@ static void test_direct_mode_not_gated(void)
     mdg_test_remove_dir(g_dir);
 }
 
+static int log_count(const char *needle)
+{
+    char *log = NULL;
+    const char *p;
+    int count = 0;
+    size_t nlen;
+
+    if (mdg_test_read_log(g_log, &log) != 0 || !log)
+        return -1;
+    nlen = strlen(needle);
+    p = log;
+    while ((p = strstr(p, needle)) != NULL) {
+        count++;
+        p += nlen;
+    }
+    free(log);
+    return count;
+}
+
+static int db_prefs_snapshot(const char *owner, char *def, size_t def_cap,
+                             int *always_n, int *never_n)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int rc;
+
+    if (def && def_cap > 0)
+        def[0] = '\0';
+    if (always_n)
+        *always_n = 0;
+    if (never_n)
+        *never_n = 0;
+    rc = sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL);
+    if (rc != SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    rc = sqlite3_prepare_v2(db,
+                            "SELECT default_pref FROM mam_prefs "
+                            "WHERE owner=?1",
+                            -1, &st, NULL);
+    if (rc != SQLITE_OK) {
+        sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, owner, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        const unsigned char *txt = sqlite3_column_text(st, 0);
+
+        if (def && def_cap > 0)
+            snprintf(def, def_cap, "%s", txt ? (const char *)txt : "");
+    } else if (rc != SQLITE_DONE) {
+        sqlite3_finalize(st);
+        sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_finalize(st);
+    st = NULL;
+    rc = sqlite3_prepare_v2(db,
+                            "SELECT COUNT(*) FROM mam_pref_jids "
+                            "WHERE owner=?1 AND list='always'",
+                            -1, &st, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, owner, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW && always_n)
+            *always_n = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+        st = NULL;
+    }
+    rc = sqlite3_prepare_v2(db,
+                            "SELECT COUNT(*) FROM mam_pref_jids "
+                            "WHERE owner=?1 AND list='never'",
+                            -1, &st, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, owner, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW && never_n)
+            *never_n = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return 0;
+}
+
+static int wait_db_default(const char *owner, const char *want,
+                           int timeout_ms)
+{
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        char def[64];
+
+        if (db_prefs_snapshot(owner, def, sizeof def, NULL, NULL) == 0 &&
+            strcmp(def, want) == 0)
+            return 1;
+        if (xp_wall_ms() >= deadline)
+            return 0;
+        mdg_thread_sleep_ms(10);
+    }
+}
+
+static void check_db_prefs(const char *owner, const char *def,
+                           int always_n, int never_n)
+{
+    char got_def[64];
+    int got_always = -1;
+    int got_never = -1;
+
+    CHECK(db_prefs_snapshot(owner, got_def, sizeof got_def, &got_always,
+                            &got_never) == 0);
+    CHECK_STR(got_def, def);
+    CHECK(got_always == always_n);
+    CHECK(got_never == never_n);
+}
+
+static void send_prefs_set(mdg_tc *tc, const char *id, const char *def,
+                           const char *always_jid, const char *never_jid)
+{
+    sg_attr iq_attrs[2];
+    sg_attr def_attr;
+    sg_node always_list;
+    sg_node never_list;
+    sg_node always_jid_node;
+    sg_node never_jid_node;
+    sg_node prefs;
+    sg_node prefs_children[2];
+    sg_node iq;
+
+    memset(&always_list, 0, sizeof always_list);
+    always_list.ns = MAM_NS;
+    always_list.local = "always";
+    if (always_jid) {
+        memset(&always_jid_node, 0, sizeof always_jid_node);
+        always_jid_node.ns = MAM_NS;
+        always_jid_node.local = "jid";
+        always_jid_node.text = always_jid;
+        always_list.children = &always_jid_node;
+        always_list.child_count = 1;
+    }
+    memset(&never_list, 0, sizeof never_list);
+    never_list.ns = MAM_NS;
+    never_list.local = "never";
+    if (never_jid) {
+        memset(&never_jid_node, 0, sizeof never_jid_node);
+        never_jid_node.ns = MAM_NS;
+        never_jid_node.local = "jid";
+        never_jid_node.text = never_jid;
+        never_list.children = &never_jid_node;
+        never_list.child_count = 1;
+    }
+    memset(&def_attr, 0, sizeof def_attr);
+    def_attr.local = "default";
+    def_attr.value = def;
+    memset(&prefs, 0, sizeof prefs);
+    prefs.ns = MAM_NS;
+    prefs.local = "prefs";
+    prefs.attrs = &def_attr;
+    prefs.attr_count = 1;
+    prefs_children[0] = always_list;
+    prefs_children[1] = never_list;
+    prefs.children = prefs_children;
+    prefs.child_count = 2;
+    memset(iq_attrs, 0, sizeof iq_attrs);
+    iq_attrs[0].local = "type";
+    iq_attrs[0].value = "set";
+    iq_attrs[1].local = "id";
+    iq_attrs[1].value = (char *)id;
+    memset(&iq, 0, sizeof iq);
+    iq.ns = "jabber:client";
+    iq.local = "iq";
+    iq.attrs = iq_attrs;
+    iq.attr_count = 2;
+    iq.children = &prefs;
+    iq.child_count = 1;
+    CHECK(mdg_tc_send_stanza(tc, &iq) == 0);
+}
+
+static void send_prefs_get(mdg_tc *tc, const char *id)
+{
+    sg_attr iq_attrs[2];
+    sg_node prefs;
+    sg_node iq;
+
+    memset(&prefs, 0, sizeof prefs);
+    prefs.ns = MAM_NS;
+    prefs.local = "prefs";
+    memset(iq_attrs, 0, sizeof iq_attrs);
+    iq_attrs[0].local = "type";
+    iq_attrs[0].value = "get";
+    iq_attrs[1].local = "id";
+    iq_attrs[1].value = (char *)id;
+    memset(&iq, 0, sizeof iq);
+    iq.ns = "jabber:client";
+    iq.local = "iq";
+    iq.attrs = iq_attrs;
+    iq.attr_count = 2;
+    iq.children = &prefs;
+    iq.child_count = 1;
+    CHECK(mdg_tc_send_stanza(tc, &iq) == 0);
+}
+
+static void check_prefs_list(const char *label, const sp_node *prefs,
+                             const char *name, const char *jid)
+{
+    const sp_node *list = mdg_sp_child(prefs, MAM_NS, name);
+
+    if (!jid) {
+        CHECK(list != NULL);
+        if (list)
+            CHECK(list->child_count == 0);
+        return;
+    }
+    if (!list) {
+        fprintf(stderr, "FAIL [%s]: missing %s list\n", label, name);
+        g_failures++;
+        return;
+    }
+    CHECK(list->child_count == 1);
+    if (list->child_count == 1) {
+        const sp_node *j = &list->children[0];
+
+        CHECK(j->ns && strcmp(j->ns, MAM_NS) == 0);
+        CHECK(j->local && strcmp(j->local, "jid") == 0);
+        CHECK_STR(j->text, jid);
+    }
+}
+
+static void expect_prefs_result(mdg_tc *tc, const char *label, const char *id,
+                                const char *resource, const char *def,
+                                const char *always_jid, const char *never_jid)
+{
+    sp_node *s = collect_stanza(tc, label, 5000);
+    const sp_node *prefs;
+    char want_to[128];
+
+    if (!s)
+        return;
+    snprintf(want_to, sizeof want_to, "admin@example.test/%s", resource);
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "result") == 0);
+    CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    CHECK(mdg_sp_attr(s, "from") &&
+          strcmp(mdg_sp_attr(s, "from"), "admin@example.test") == 0);
+    CHECK(mdg_sp_attr(s, "to") &&
+          strcmp(mdg_sp_attr(s, "to"), want_to) == 0);
+    prefs = mdg_sp_child(s, MAM_NS, "prefs");
+    CHECK(prefs != NULL);
+    if (prefs) {
+        CHECK(mdg_sp_attr(prefs, "default") &&
+              strcmp(mdg_sp_attr(prefs, "default"), def) == 0);
+        check_prefs_list(label, prefs, "always", always_jid);
+        check_prefs_list(label, prefs, "never", never_jid);
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_prefs_error(mdg_tc *tc, const char *label, const char *id,
+                               const char *resource, const char *err_type,
+                               const char *condition)
+{
+    sp_node *s = collect_stanza(tc, label, 5000);
+    const sp_node *err;
+    const sp_node *cond;
+    char want_to[128];
+
+    if (!s)
+        return;
+    snprintf(want_to, sizeof want_to, "admin@example.test/%s", resource);
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "error") == 0);
+    CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    CHECK(mdg_sp_attr(s, "from") &&
+          strcmp(mdg_sp_attr(s, "from"), "admin@example.test") == 0);
+    CHECK(mdg_sp_attr(s, "to") &&
+          strcmp(mdg_sp_attr(s, "to"), want_to) == 0);
+    err = mdg_sp_child(s, "jabber:client", "error");
+    CHECK(err != NULL);
+    if (err) {
+        CHECK(mdg_sp_attr(err, "type") &&
+              strcmp(mdg_sp_attr(err, "type"), err_type) == 0);
+        cond = mdg_sp_child(err, STANZAS_NS, condition);
+        CHECK(cond != NULL);
+    }
+    CHECK(mdg_sp_child(s, MAM_NS, "prefs") != NULL);
+    mdg_tc_stanza_free(s);
+}
+
+static void test_prefs_set_commit_before_emit(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "mam_prefs_set", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            if (a && connect_login(a, port, "r1") == 0) {
+                send_prefs_set(a, "pc1", "roster", "bob@example.test",
+                               "carol@example.test");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                expect_no_stanza(a, "prefs result held by gate", 150);
+                check_db_prefs("admin@example.test", "", 0, 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_prefs_result(a, "prefs result after release", "pc1",
+                                    "r1", "roster", "bob@example.test",
+                                    "carol@example.test");
+                check_db_prefs("admin@example.test", "roster", 1, 1);
+                send_prefs_get(a, "pg1");
+                expect_prefs_result(a, "prefs get after commit", "pg1", "r1",
+                                    "roster", "bob@example.test",
+                                    "carol@example.test");
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "prefs commit before emit");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_prefs_set_rollback(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char *p = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "mam_prefs_set", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            if (a && connect_login(a, port, "r1") == 0) {
+                p = gate_suffix(gate, "release");
+                CHECK(p && mdg_test_write_file(p, "1") == 0);
+                p = gate_suffix(gate, "fail");
+                CHECK(p && mdg_test_write_file(p, "1") == 0);
+                send_prefs_set(a, "pr1", "never", "bob@example.test", NULL);
+                expect_prefs_error(a, "prefs rollback error", "pr1", "r1",
+                                   "wait", "internal-server-error");
+                expect_no_stanza(a, "prefs rollback no duplicate", 150);
+                check_db_prefs("admin@example.test", "", 0, 0);
+                send_prefs_get(a, "pr2");
+                expect_prefs_result(a, "prefs unchanged after rollback",
+                                    "pr2", "r1", "always", NULL, NULL);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "prefs rollback");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_prefs_set_timeout_late(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "mam_prefs_set", NULL, "500") ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            if (a && connect_login(a, port, "r1") == 0) {
+                send_prefs_set(a, "pt1", "never", "bob@example.test",
+                               "carol@example.test");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                expect_prefs_error(a, "prefs timeout error", "pt1", "r1",
+                                   "wait", "internal-server-error");
+                expect_no_stanza(a, "prefs timeout single error", 150);
+                CHECK(log_count("async mam prefs set timed out") == 1);
+                check_db_prefs("admin@example.test", "", 0, 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(wait_db_default("admin@example.test", "never", 3000) ==
+                      1);
+                CHECK(mdg_test_wait_log(
+                          g_log, "mam prefs set completion suppressed",
+                          3000) == 1);
+                expect_no_stanza(a, "prefs timeout late no duplicate", 150);
+                check_db_prefs("admin@example.test", "never", 1, 1);
+                send_prefs_get(a, "pt2");
+                expect_prefs_result(a, "prefs committed after timeout",
+                                    "pt2", "r1", "never", "bob@example.test",
+                                    "carol@example.test");
+                CHECK(log_count("async mam prefs set timed out") == 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "prefs timeout late");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_prefs_set_closed_drops_output(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "mam_prefs_set", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b && connect_login(a, port, "r1") == 0) {
+                send_prefs_set(a, "pcl1", "never", "bob@example.test", NULL);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                CHECK(mdg_tc_close(a) == 0);
+                (void)mdg_tc_pump(a, 100);
+                CHECK(mdg_test_wait_log(
+                          g_log, "write gate deferred event kind 3 conn 1",
+                          3000) == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(wait_db_default("admin@example.test", "never", 3000) ==
+                      1);
+                CHECK(mdg_test_wait_log(
+                          g_log, "mam prefs set completion suppressed",
+                          3000) == 1);
+                CHECK(!log_contains("updated mam prefs for "
+                                    "admin@example.test/r1"));
+                CHECK(connect_login(b, port, "r2") == 0);
+                send_prefs_get(b, "pcl2");
+                expect_prefs_result(b, "prefs get after closed requester",
+                                    "pcl2", "r2", "never",
+                                    "bob@example.test", NULL);
+                check_db_prefs("admin@example.test", "never", 1, 0);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "prefs closed requester");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_prefs_set_superseded_drops_output(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char err[256];
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "mam_prefs_set", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b && connect_login(a, port, "r1") == 0) {
+                uint64_t deadline;
+                int got_result = 0;
+                sp_node *s = NULL;
+
+                send_prefs_set(a, "psp1", "never", "bob@example.test", NULL);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                CHECK(mdg_tc_connect(b, "127.0.0.1", port, "example.test",
+                                     "admin", "adminpw", "r1", err,
+                                     sizeof err) == 0);
+                deadline = xp_wall_ms() + 3000u;
+                while (xp_wall_ms() < deadline &&
+                       !(log_contains(
+                             "write gate deferred event kind 4") &&
+                         log_contains(
+                             "write gate detaching superseded connection")))
+                    (void)mdg_tc_pump(b, 2);
+                CHECK(log_contains("write gate deferred event kind 4"));
+                CHECK(log_contains(
+                    "write gate detaching superseded connection"));
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(mdg_tc_wait_ready(b, 5000) == 1);
+                CHECK(mdg_tc_wait_closed(a, 5000) == 1);
+                CHECK(mdg_test_wait_log(
+                          g_log, "mam prefs set completion suppressed",
+                          3000) == 1);
+                check_db_prefs("admin@example.test", "never", 1, 0);
+                while (mdg_tc_collect_stanza(a, 10, &s) == 1) {
+                    if (mdg_sp_attr(s, "id") &&
+                        strcmp(mdg_sp_attr(s, "id"), "psp1") == 0 &&
+                        mdg_sp_attr(s, "type") &&
+                        strcmp(mdg_sp_attr(s, "type"), "result") == 0)
+                        got_result = 1;
+                    mdg_tc_stanza_free(s);
+                    s = NULL;
+                }
+                CHECK(!got_result);
+                send_prefs_get(b, "psp2");
+                expect_prefs_result(b, "prefs get after supersede", "psp2",
+                                    "r1", "never", "bob@example.test", NULL);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "prefs superseded requester");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -527,6 +1169,11 @@ int main(void)
         return 1;
     }
     test_mailbox_gate_blocks_and_replays();
+    test_prefs_set_commit_before_emit();
+    test_prefs_set_rollback();
+    test_prefs_set_timeout_late();
+    test_prefs_set_closed_drops_output();
+    test_prefs_set_superseded_drops_output();
     test_direct_mode_not_gated();
     xp_io_global_cleanup();
     if (g_failures) {
