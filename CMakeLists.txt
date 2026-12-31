@@ -296,6 +296,25 @@ if(MDG_BUILD_TESTS)
         MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
     mdg_enable_warnings(test_mdg_workers_it)
     add_test(NAME mdg_workers_it COMMAND test_mdg_workers_it)
+
+    # Duplicate the existing integration executables in mailbox mode through
+    # the MDG_TEST_HOOKS-only MDG_TEST_WORKERS override; direct-mode tests stay
+    # registered unchanged above.
+    function(mdg_add_mailbox_test ctest_name target envval)
+        add_test(NAME ${ctest_name} COMMAND ${target})
+        set_tests_properties(${ctest_name} PROPERTIES
+            ENVIRONMENT "MDG_TEST_WORKERS=${envval}")
+    endfunction()
+    mdg_add_mailbox_test(mdg_cli_it_mailbox test_mdg_cli_it 2)
+    mdg_add_mailbox_test(mdg_server_it_mailbox test_mdg_server_it 2)
+    mdg_add_mailbox_test(mdg_routing_it_mailbox test_mdg_it_routing 2)
+    mdg_add_mailbox_test(mdg_routing_it_mailbox1w test_mdg_it_routing 1)
+    mdg_add_mailbox_test(mdg_roster_it_mailbox test_mdg_roster_it 2)
+    mdg_add_mailbox_test(mdg_presence_it_mailbox test_mdg_presence_it 2)
+    mdg_add_mailbox_test(mdg_message_it_mailbox test_mdg_message_it 2)
+    mdg_add_mailbox_test(mdg_mam_it_mailbox test_mdg_mam_it 2)
+    mdg_add_mailbox_test(mdg_muc_it_mailbox test_mdg_muc_it 2)
+    mdg_add_mailbox_test(mdg_disco_it_mailbox test_mdg_disco_it 2)
 endif()
 
 if(MDG_BUILD_BENCHMARKS)

@@ -38,6 +38,8 @@ typedef struct mdg_worker_stats {
     uint64_t bind_requests;
     uint64_t bind_timeouts;
     uint64_t bind_stale_replies;
+    uint64_t stanzas_forwarded;
+    uint64_t stanza_errors;
 } mdg_worker_stats;
 
 /* Creates a worker with its own xp_io loop and plain SPSC mailbox rings:
@@ -106,5 +108,11 @@ mdg_wm_bind_status mdg_worker_bind_request(mdg_worker *w, mdg_conn_id conn_id,
 rq_arena *mdg_worker_take_state_arena(mdg_worker *w);
 
 void mdg_worker_get_stats(mdg_worker *w, mdg_worker_stats *out);
+
+/* Test-only consumer pause: while paused the worker thread sleeps in its loop
+ * without draining mailboxes or driving its xp_io loop. Used by backpressure
+ * tests; defined by madrigal_core only when built with MDG_TEST_HOOKS and
+ * absent from production builds. */
+void mdg_worker_test_set_paused(mdg_worker *w, int paused);
 
 #endif

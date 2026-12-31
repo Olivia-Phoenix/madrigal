@@ -15,6 +15,7 @@ typedef struct mdg_state_owner mdg_state_owner;
  * the callback returns. */
 typedef void (*mdg_state_event_fn)(void *ctx, mdg_state_owner *owner,
                                    uint32_t worker_index, const mdg_wm *msg);
+typedef void (*mdg_state_tick_fn)(void *ctx, mdg_state_owner *owner);
 
 /* Creates the state owner/control loop and worker slot table. worker_count
  * must be 1..MDG_DELIVERY_MAX_WORKERS. xp_io_global_init/rq_global_init must
@@ -68,6 +69,22 @@ int mdg_state_owner_broadcast_stop(mdg_state_owner *owner,
 int mdg_state_owner_queue_out(mdg_state_owner *owner, const mdg_out *out,
                               mdg_delivery_route_fn route, void *ctx);
 
+/* Pending delivery queue: mdg_state_owner_queue_out never blocks or drops a
+ * slice on a full worker ring. Slices that cannot be posted immediately are
+ * retained in a per-worker FIFO pending queue (with a retained shared ref) and
+ * retried by mdg_state_owner_flush_pending, on every state-loop iteration and
+ * with a bounded state-loop timeout while anything is pending. */
+int mdg_state_owner_flush_pending(mdg_state_owner *owner);
+size_t mdg_state_owner_pending_items(const mdg_state_owner *owner,
+                                     uint32_t worker_index);
+int mdg_state_owner_has_pending(const mdg_state_owner *owner);
+
+/* Optional per-iteration state-loop tick callback and bounded timeout (ms;
+ * 0 disables the tick timeout). */
+void mdg_state_owner_set_tick(mdg_state_owner *owner, mdg_state_tick_fn tick,
+                              void *ctx);
+void mdg_state_owner_set_tick_ms(mdg_state_owner *owner, unsigned tick_ms);
+
 /* State-owner connection ownership table (worker_index + opaque user pointer,
  * e.g. the state-owned mdg_session *). In worker mode the opaque session conn
  * token is the connection id cast to mdg_conn_token; route_token maps such
@@ -88,5 +105,9 @@ int mdg_state_owner_route_token(void *ctx, mdg_conn_token token,
 /* mdg_state_owner_queue_out using mdg_state_owner_route_token as the route. */
 int mdg_state_owner_queue_out_routed(mdg_state_owner *owner,
                                      const mdg_out *out);
+/* Routes a single non-owning stanza tree to the worker owning token. */
+int mdg_state_owner_queue_stanza_routed(mdg_state_owner *owner,
+                                        mdg_conn_token token,
+                                        const sg_node *stanza);
 
 #endif

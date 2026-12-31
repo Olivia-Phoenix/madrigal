@@ -21,9 +21,10 @@
  *                       and clears the field; dropping an untaken message
  *                       leaves the socket to the caller's cleanup policy.
  *   MDG_WM_CONN_READY   worker -> state owner: bind completed / stream ready.
- *   MDG_WM_STANZA       worker -> state owner: parsed stanza converted into an
- *                       arena-owned sg_node tree (built with
- *                       mdg_sg_from_sp_a from the same arena as the message).
+ *   MDG_WM_STANZA       worker -> state owner: parsed stanza copied into an
+ *                       arena-owned sp_node tree (MDG_WM_STANZA_F_SP_ONLY +
+ *                       sp_root) for the existing state handlers, or legacy
+ *                       arena sg_node root (flags == 0) for protocol tests.
  *   MDG_WM_CONN_CLOSE   worker -> state owner (closed/error) or state owner ->
  *                       worker (supersede/shutdown close request).
  *   MDG_WM_BIND_REQ     worker -> state owner: bound authcid and optional
@@ -36,7 +37,12 @@
  *                       bytes from rq_shared_root(shared). hdr.conn must be 0;
  *                       each item carries its own nonzero connection id.
  *                       Call mdg_wm_release() after consuming the batch.
- *   MDG_WM_DRAIN_START  state owner -> worker: start offline drain for conn.
+ *   MDG_WM_DRAIN_START  worker -> state owner: the worker's outbound queue is
+ *                       below low water and it can accept the next bounded
+ *                       offline-message batch for conn; the state owner claims
+ *                       and delivers the batch through MDG_WM_DELIVERY. The
+ *                       message also remains valid state owner -> worker as a
+ *                       drain/drive notification for older callers.
  *   MDG_WM_STOP         state owner/acceptor -> worker: shutdown request.
  *                       hdr.conn must be 0.
  *
@@ -133,8 +139,11 @@ typedef struct mdg_wm_conn_ready {
     uint32_t reserved;
 } mdg_wm_conn_ready;
 
+#define MDG_WM_STANZA_F_SP_ONLY 0x1u
+
 typedef struct mdg_wm_stanza {
-    const sg_node *root; /* arena-owned stanza tree */
+    const sg_node *root;       /* arena-owned sg tree (flags == 0 form) */
+    const struct sp_node *sp_root; /* arena-owned parsed sp tree (SP_ONLY) */
     uint32_t flags;
     uint32_t reserved;
 } mdg_wm_stanza;
@@ -212,6 +221,18 @@ mdg_wm_status mdg_wm_conn_ready_create(struct rq_arena *arena, uint32_t worker,
 mdg_wm_status mdg_wm_stanza_create(struct rq_arena *arena, uint32_t worker,
                                    mdg_conn_id conn, const struct sp_node *src,
                                    const char *override_from, mdg_wm **out);
+/* Arena-copies only the parsed sp_node tree (for existing state handlers) and
+ * sets the SP_ONLY form. Size the arena from mdg_wm_stanza_arena_bytes(); the
+ * clone is exact/bounded with overflow checks and fails with MDG_WM_ERR_NOMEM
+ * when the arena is too small (no truncation). */
+mdg_wm_status mdg_wm_stanza_create_sp(struct rq_arena *arena, uint32_t worker,
+                                      mdg_conn_id conn,
+                                      const struct sp_node *src,
+                                      mdg_wm **out);
+/* Computes the total arena bytes needed by mdg_wm_stanza_create_sp (message
+ * envelope + cloned sp_node/attr/child/string allocations, 8-byte rounded). */
+mdg_wm_status mdg_wm_stanza_arena_bytes(const struct sp_node *src,
+                                        size_t *out);
 mdg_wm_status mdg_wm_conn_close_create(struct rq_arena *arena, uint32_t worker,
                                        mdg_conn_id conn,
                                        mdg_wm_close_reason reason,
@@ -256,6 +277,7 @@ intptr_t mdg_wm_conn_open_sock(const mdg_wm *msg);
  * so a second call (or a dropped message) cannot adopt it twice. */
 intptr_t mdg_wm_conn_open_take_sock(mdg_wm *msg);
 const sg_node *mdg_wm_stanza_root(const mdg_wm *msg);
+const struct sp_node *mdg_wm_stanza_sp_root(const mdg_wm *msg);
 mdg_wm_close_reason mdg_wm_conn_close_reason(const mdg_wm *msg);
 const char *mdg_wm_bind_req_authcid(const mdg_wm *msg);
 const char *mdg_wm_bind_req_resource(const mdg_wm *msg);

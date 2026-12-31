@@ -156,6 +156,154 @@ static int delivery_view(const mdg_wm *msg,
     return 1;
 }
 
+static int sp_add_aligned(size_t *total, size_t bytes)
+{
+    size_t rounded;
+
+    if (bytes > SIZE_MAX - 7u)
+        return 0;
+    rounded = (bytes + 7u) & ~(size_t)7u;
+    if (rounded > SIZE_MAX - *total)
+        return 0;
+    *total += rounded;
+    return 1;
+}
+
+static int sp_add_string(size_t *total, const char *s)
+{
+    if (!s)
+        return 1;
+    return sp_add_aligned(total, strlen(s) + 1u);
+}
+
+static int sp_node_extra_need(const sp_node *n, size_t *total)
+{
+    size_t i;
+
+    if (!n || !n->local)
+        return 0;
+    if (!sp_add_string(total, n->local) || !sp_add_string(total, n->ns) ||
+        !sp_add_string(total, n->text))
+        return 0;
+    if (n->attr_count > 0) {
+        if (!n->attrs || n->attr_count > SIZE_MAX / sizeof(sp_attr))
+            return 0;
+        if (!sp_add_aligned(total, n->attr_count * sizeof(sp_attr)))
+            return 0;
+        for (i = 0; i < n->attr_count; i++) {
+            const sp_attr *a = &n->attrs[i];
+
+            if (!a->local || !a->value)
+                return 0;
+            if (!sp_add_string(total, a->name) ||
+                !sp_add_string(total, a->ns) ||
+                !sp_add_string(total, a->local) ||
+                !sp_add_string(total, a->value))
+                return 0;
+        }
+    }
+    if (n->child_count > 0) {
+        if (!n->children || n->child_count > SIZE_MAX / sizeof(sp_node))
+            return 0;
+        if (!sp_add_aligned(total, n->child_count * sizeof(sp_node)))
+            return 0;
+        for (i = 0; i < n->child_count; i++) {
+            if (!sp_node_extra_need(&n->children[i], total))
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static int sp_tree_need(const sp_node *root, size_t *total)
+{
+    if (!root || !sp_add_aligned(total, sizeof(sp_node)))
+        return 0;
+    return sp_node_extra_need(root, total);
+}
+
+static char *sp_arena_str(rq_arena *arena, const char *s)
+{
+    size_t n;
+    char *d;
+
+    if (!s)
+        return NULL;
+    n = strlen(s) + 1u;
+    d = (char *)rq_alloc(arena, n, 8);
+    if (d)
+        memcpy(d, s, n);
+    return d;
+}
+
+static int sp_clone_into(rq_arena *arena, const sp_node *src, sp_node *dst)
+{
+    size_t i;
+
+    memset(dst, 0, sizeof *dst);
+    dst->local = sp_arena_str(arena, src->local);
+    if (!dst->local)
+        return 0;
+    dst->ns = sp_arena_str(arena, src->ns);
+    dst->text = sp_arena_str(arena, src->text);
+    if ((src->ns && !dst->ns) || (src->text && !dst->text))
+        return 0;
+    if (src->attr_count > 0) {
+        sp_attr *attrs;
+
+        if (!src->attrs || src->attr_count > SIZE_MAX / sizeof *attrs)
+            return 0;
+        attrs = (sp_attr *)rq_alloc(arena, src->attr_count * sizeof *attrs, 8);
+        if (!attrs)
+            return 0;
+        memset(attrs, 0, src->attr_count * sizeof *attrs);
+        dst->attrs = attrs;
+        dst->attr_count = src->attr_count;
+        for (i = 0; i < src->attr_count; i++) {
+            const sp_attr *a = &src->attrs[i];
+
+            attrs[i].name = sp_arena_str(arena, a->name);
+            attrs[i].ns = sp_arena_str(arena, a->ns);
+            attrs[i].local = sp_arena_str(arena, a->local);
+            attrs[i].value = sp_arena_str(arena, a->value);
+            if ((a->name && !attrs[i].name) ||
+                (a->ns && !attrs[i].ns) || !attrs[i].local ||
+                !attrs[i].value)
+                return 0;
+        }
+    }
+    if (src->child_count > 0) {
+        sp_node *kids;
+
+        if (!src->children || src->child_count > SIZE_MAX / sizeof *kids)
+            return 0;
+        kids = (sp_node *)rq_alloc(arena, src->child_count * sizeof *kids, 8);
+        if (!kids)
+            return 0;
+        memset(kids, 0, src->child_count * sizeof *kids);
+        dst->children = kids;
+        dst->child_count = src->child_count;
+        for (i = 0; i < src->child_count; i++) {
+            if (!sp_clone_into(arena, &src->children[i], &kids[i]))
+                return 0;
+        }
+    }
+    return 1;
+}
+
+mdg_wm_status mdg_wm_stanza_arena_bytes(const struct sp_node *src, size_t *out)
+{
+    size_t need = sizeof(mdg_wm);
+
+    if (!out)
+        return MDG_WM_ERR_INVALID;
+    *out = 0;
+    if (!src || !sp_tree_need(src, &need))
+        return MDG_WM_ERR_INVALID;
+    *out = need;
+    return MDG_WM_OK;
+}
+
 mdg_wm_status mdg_wm_validate(const mdg_wm *msg, size_t avail)
 {
     uint32_t kind;
@@ -185,9 +333,17 @@ mdg_wm_status mdg_wm_validate(const mdg_wm *msg, size_t avail)
         return MDG_WM_OK;
     case MDG_WM_STANZA:
         if (size != sizeof(mdg_wm) || msg->hdr.conn == MDG_WM_CONN_NONE ||
-            msg->u.stanza.flags != 0 || msg->u.stanza.reserved != 0 ||
-            !msg->u.stanza.root)
+            msg->u.stanza.reserved != 0)
             return MDG_WM_ERR_INVALID;
+        if (msg->u.stanza.flags == 0) {
+            if (!msg->u.stanza.root)
+                return MDG_WM_ERR_INVALID;
+        } else if (msg->u.stanza.flags == MDG_WM_STANZA_F_SP_ONLY) {
+            if (msg->u.stanza.root || !msg->u.stanza.sp_root)
+                return MDG_WM_ERR_INVALID;
+        } else {
+            return MDG_WM_ERR_INVALID;
+        }
         return MDG_WM_OK;
     case MDG_WM_CONN_CLOSE:
         if (size != sizeof(mdg_wm) || msg->hdr.conn == MDG_WM_CONN_NONE ||
@@ -325,6 +481,34 @@ mdg_wm_status mdg_wm_stanza_create(rq_arena *arena, uint32_t worker,
                                         : MDG_WM_ERR_INVALID;
     }
     msg->u.stanza.root = root;
+    return finish_msg(msg, out);
+}
+
+mdg_wm_status mdg_wm_stanza_create_sp(struct rq_arena *arena, uint32_t worker,
+                                      mdg_conn_id conn,
+                                      const struct sp_node *src,
+                                      mdg_wm **out)
+{
+    mdg_wm *msg = NULL;
+    mdg_wm_status st;
+    sp_node *sp_root;
+
+    if (!out)
+        return MDG_WM_ERR_INVALID;
+    *out = NULL;
+    if (!arena || !src || conn == MDG_WM_CONN_NONE)
+        return MDG_WM_ERR_INVALID;
+    st = alloc_msg(arena, MDG_WM_STANZA, worker, conn, sizeof(mdg_wm), out,
+                   &msg);
+    if (st != MDG_WM_OK)
+        return st;
+    sp_root = (sp_node *)rq_alloc(arena, sizeof *sp_root, 8);
+    if (!sp_root)
+        return MDG_WM_ERR_NOMEM;
+    if (!sp_clone_into(arena, src, sp_root))
+        return MDG_WM_ERR_NOMEM;
+    msg->u.stanza.sp_root = sp_root;
+    msg->u.stanza.flags = MDG_WM_STANZA_F_SP_ONLY;
     return finish_msg(msg, out);
 }
 
@@ -543,6 +727,13 @@ const sg_node *mdg_wm_stanza_root(const mdg_wm *msg)
     if (!msg || msg->hdr.kind != MDG_WM_STANZA)
         return NULL;
     return msg->u.stanza.root;
+}
+
+const struct sp_node *mdg_wm_stanza_sp_root(const mdg_wm *msg)
+{
+    if (!msg || msg->hdr.kind != MDG_WM_STANZA)
+        return NULL;
+    return msg->u.stanza.sp_root;
 }
 
 mdg_wm_close_reason mdg_wm_conn_close_reason(const mdg_wm *msg)

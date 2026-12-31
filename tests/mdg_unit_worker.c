@@ -783,6 +783,242 @@ static void test_bind_wait_timeout_and_stale(void)
     xp_io_destroy(state_loop);
 }
 
+typedef struct {
+    xp_mutex mu;
+    int count;
+    char xml[128][128];
+} bp_cap;
+
+static void bp_delivery(void *ctx, uint32_t worker_index,
+                        mdg_conn_id conn_id, const unsigned char *xml,
+                        size_t len)
+{
+    bp_cap *cap = (bp_cap *)ctx;
+
+    (void)worker_index;
+    (void)conn_id;
+    if (!cap)
+        return;
+    xp_mutex_lock(&cap->mu);
+    if (cap->count < 128 && xml) {
+        size_t n = len < sizeof cap->xml[0] - 1 ? len : sizeof cap->xml[0] - 1;
+
+        memcpy(cap->xml[cap->count], xml, n);
+        cap->xml[cap->count][n] = '\0';
+        cap->count++;
+    }
+    xp_mutex_unlock(&cap->mu);
+}
+
+static void test_delivery_backpressure(void)
+{
+    mdg_worker *worker;
+    mdg_state_owner *owner;
+    owner_runner runner;
+    mdg_thread_handle owner_th;
+    mdg_worker_stats stats;
+    bp_cap cap;
+    intptr_t server_sock, client_sock;
+    mdg_conn_token tok = (mdg_conn_token)(uintptr_t)0x301;
+    route_entry routes[2];
+    mdg_out out;
+    sg_node *st = NULL;
+    int idx, tries;
+
+    memset(&cap, 0, sizeof cap);
+    xp_mutex_init(&cap.mu);
+    owner = mdg_state_owner_create(1, NULL, NULL);
+    CHECK(owner != NULL);
+    worker = owner ? mdg_worker_create(0, mdg_state_owner_loop(owner),
+                                       bp_delivery, &cap)
+                   : NULL;
+    CHECK(worker != NULL);
+    if (!owner || !worker) {
+        if (worker)
+            mdg_worker_destroy(worker);
+        mdg_state_owner_destroy(owner);
+        return;
+    }
+    CHECK(mdg_state_owner_add_worker(owner, 0, worker) == 0);
+    CHECK(mdg_worker_start(worker) == 0);
+    CHECK(make_tcp_pair(&server_sock, &client_sock) == 0);
+    if (server_sock == MDG_WM_SOCK_NONE) {
+        mdg_worker_post_stop(worker, MDG_WM_STOP_GRACEFUL);
+        mdg_worker_join(worker);
+        mdg_worker_destroy(worker);
+        mdg_state_owner_destroy(owner);
+        return;
+    }
+    CHECK(mdg_worker_post_open(worker, 42, server_sock) == 0);
+    for (tries = 0; tries < 400; tries++) {
+        mdg_worker_get_stats(worker, &stats);
+        if (stats.adopted >= 1)
+            break;
+        mdg_thread_sleep_ms(5);
+    }
+    mdg_worker_get_stats(worker, &stats);
+    CHECK(stats.adopted == 1);
+
+    memset(routes, 0, sizeof routes);
+    routes[0].token = tok;
+    routes[0].id = 42;
+    routes[0].worker = 0;
+    routes[0].mode = 1;
+
+    /* Pause the worker consumer, then keep producing 100 single-item batches:
+     * the first 64 fill the control ring, the rest must stay in the state
+     * owner's pending queue (no drops, refs retained). */
+    mdg_worker_test_set_paused(worker, 1);
+    mdg_thread_sleep_ms(30);
+    for (idx = 0; idx < 100; idx++) {
+        char id[24];
+
+        snprintf(id, sizeof id, "bp%u", (unsigned)idx);
+        st = NULL;
+        CHECK(mdg_sg_presence_new(NULL, id, "a@example.test/r",
+                                  "a@example.test", &st) == MDG_SG_OK);
+        memset(&out, 0, sizeof out);
+        CHECK(mdg_out_add(&out, tok, st) == 0);
+        CHECK(mdg_state_owner_queue_out(owner, &out, test_route,
+                                        routes) == 0);
+        mdg_out_free(&out);
+    }
+    CHECK(mdg_state_owner_pending_items(owner, 0) == 100 -
+                                                        MDG_WORKER_MAILBOX_CAP);
+    CHECK(mdg_state_owner_has_pending(owner) != 0);
+    xp_mutex_lock(&cap.mu);
+    CHECK(cap.count == 0);
+    xp_mutex_unlock(&cap.mu);
+
+    /* Resume worker and run the state loop: pending slices are flushed in
+     * order with a bounded retry timeout until all 100 arrive. */
+    mdg_worker_test_set_paused(worker, 0);
+    memset(&runner, 0, sizeof runner);
+    runner.owner = owner;
+    runner.rc = -1;
+    CHECK(mdg_thread_start(&owner_th, owner_thread_main, &runner) == 0);
+    for (tries = 0; tries < 1000; tries++) {
+        int got;
+
+        xp_mutex_lock(&cap.mu);
+        got = cap.count;
+        xp_mutex_unlock(&cap.mu);
+        if (got >= 100)
+            break;
+        mdg_thread_sleep_ms(5);
+    }
+    xp_mutex_lock(&cap.mu);
+    CHECK(cap.count == 100);
+    for (idx = 0; idx < cap.count; idx++) {
+        char want[32];
+        char got[128];
+
+        snprintf(want, sizeof want, "id=\"bp%u\"", (unsigned)idx);
+        snprintf(got, sizeof got, "%s", cap.xml[idx]);
+        if (!strstr(got, want)) {
+            fprintf(stderr, "FAIL order idx %d: %s missing %s\n", idx, got,
+                    want);
+            g_failures++;
+            break;
+        }
+    }
+    xp_mutex_unlock(&cap.mu);
+
+    TEST_SOCK_CLOSE((test_sock_t)client_sock);
+    for (tries = 0; tries < 400; tries++) {
+        mdg_worker_get_stats(worker, &stats);
+        if (stats.closed >= 1)
+            break;
+        mdg_thread_sleep_ms(5);
+    }
+    mdg_state_owner_request_stop(owner);
+    mdg_thread_join(owner_th);
+    CHECK(runner.rc == 0);
+    CHECK(!mdg_state_owner_has_pending(owner));
+    CHECK(mdg_state_owner_pending_items(owner, 0) == 0);
+    CHECK(mdg_worker_post_stop(worker, MDG_WM_STOP_GRACEFUL) == 0);
+    mdg_worker_join(worker);
+    mdg_state_owner_drain(owner);
+    mdg_worker_destroy(worker);
+    mdg_state_owner_destroy(owner);
+    xp_mutex_destroy(&cap.mu);
+}
+
+static void test_sp_stanza_protocol(void)
+{
+    static const char xmlns[] = "jabber:client";
+    static const char local[] = "message";
+    static const char text[] = "hi";
+    static const char attr_local[] = "id";
+    static const char attr_value[] = "m1";
+    static const char child_local[] = "body";
+    static const char child_text[] = "hello";
+    sp_attr attr;
+    sp_node child;
+    sp_node root;
+    rq_arena *arena;
+    mdg_wm *msg = NULL;
+    size_t need = 0;
+    const sp_node *got;
+
+    memset(&attr, 0, sizeof attr);
+    attr.name = attr_local;
+    attr.ns = "";
+    attr.local = attr_local;
+    attr.value = attr_value;
+    memset(&child, 0, sizeof child);
+    child.local = child_local;
+    child.ns = "";
+    child.text = child_text;
+    memset(&root, 0, sizeof root);
+    root.local = local;
+    root.ns = xmlns;
+    root.text = text;
+    root.attrs = &attr;
+    root.attr_count = 1;
+    root.children = &child;
+    root.child_count = 1;
+
+    CHECK(mdg_wm_stanza_arena_bytes(&root, &need) == MDG_WM_OK);
+    CHECK(need > sizeof(mdg_wm));
+    arena = rq_arena_new(need);
+    CHECK(arena != NULL);
+    if (arena) {
+        CHECK(mdg_wm_stanza_create_sp(arena, 2, 77, &root, &msg) ==
+              MDG_WM_OK);
+        CHECK(msg != NULL);
+        CHECK(msg && mdg_wm_validate(msg, rq_used(arena)) == MDG_WM_OK);
+        got = msg ? mdg_wm_stanza_sp_root(msg) : NULL;
+        CHECK(got != NULL);
+        if (got) {
+            CHECK(strcmp(got->local, "message") == 0);
+            CHECK(strcmp(got->ns, "jabber:client") == 0);
+            CHECK(strcmp(got->text, "hi") == 0);
+            CHECK(got->attr_count == 1);
+            CHECK(got->attrs && strcmp(got->attrs[0].local, "id") == 0);
+            CHECK(got->attrs && strcmp(got->attrs[0].value, "m1") == 0);
+            CHECK(got->child_count == 1);
+            CHECK(got->children &&
+                  strcmp(got->children[0].local, "body") == 0);
+            CHECK(got->children &&
+                  strcmp(got->children[0].text, "hello") == 0);
+        }
+        rq_arena_destroy(arena);
+    }
+    /* Too-small arena fails cleanly with NOMEM, no truncation. */
+    {
+        rq_arena *tiny = rq_arena_new(64);
+        CHECK(tiny != NULL);
+        if (tiny) {
+            msg = (mdg_wm *)&g_failures;
+            CHECK(mdg_wm_stanza_create_sp(tiny, 2, 77, &root, &msg) ==
+                  MDG_WM_ERR_NOMEM);
+            CHECK(msg == NULL);
+            rq_arena_destroy(tiny);
+        }
+    }
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0 || rq_global_init() != 0) {
@@ -794,6 +1030,8 @@ int main(void)
     test_worker_mailbox_lifecycle();
     test_mailbox_backpressure();
     test_bind_wait_timeout_and_stale();
+    test_delivery_backpressure();
+    test_sp_stanza_protocol();
     rq_global_cleanup();
     xp_io_global_cleanup();
     if (g_failures != 0) {

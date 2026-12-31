@@ -232,9 +232,9 @@ int main(void)
     c1 = IT_SOCK_INVALID;
     IT_SOCK_CLOSE(c2);
     c2 = IT_SOCK_INVALID;
-    if (mdg_test_wait_log(g_log, "worker 0 closed connection", 10000) != 1)
+    if (mdg_test_wait_log(g_log, "worker 0 connection closed", 10000) != 1)
         CHECK(0);
-    if (mdg_test_wait_log(g_log, "worker 1 closed connection", 10000) != 1)
+    if (mdg_test_wait_log(g_log, "worker 1 connection closed", 10000) != 1)
         CHECK(0);
 
     /* Real TLS/STARTTLS + SCRAM + bind login, supersede and cleanup. */

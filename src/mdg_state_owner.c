@@ -16,13 +16,27 @@ typedef struct mdg_state_conn_entry {
     void *user;
 } mdg_state_conn_entry;
 
+typedef struct mdg_state_pending_delivery {
+    rq_shared *shared;
+    uint32_t items_off;
+    uint32_t items_count;
+    struct mdg_state_pending_delivery *next;
+} mdg_state_pending_delivery;
+
 struct mdg_state_owner {
     uint32_t worker_count;
     mdg_worker *workers[MDG_DELIVERY_MAX_WORKERS];
     void *conn_table; /* conn_id bytes -> mdg_state_conn_entry */
+    mdg_state_pending_delivery *pending_head[MDG_DELIVERY_MAX_WORKERS];
+    mdg_state_pending_delivery *pending_tail[MDG_DELIVERY_MAX_WORKERS];
+    size_t pending_items[MDG_DELIVERY_MAX_WORKERS];
+    size_t pending_total;
     xp_io *loop;
     mdg_state_event_fn on_event;
     void *ctx;
+    mdg_state_tick_fn tick;
+    void *tick_ctx;
+    unsigned tick_ms;
     xp_mutex stop_mu;
     int stop_requested;
 };
@@ -76,8 +90,26 @@ mdg_state_owner *mdg_state_owner_create(uint32_t worker_count,
 
 void mdg_state_owner_destroy(mdg_state_owner *owner)
 {
+    uint32_t w;
+
     if (!owner)
         return;
+    for (w = 0; w < owner->worker_count; w++) {
+        mdg_state_pending_delivery *p = owner->pending_head[w];
+
+        while (p) {
+            mdg_state_pending_delivery *next = p->next;
+
+            if (p->shared)
+                rq_shared_release(p->shared);
+            free(p);
+            p = next;
+        }
+        owner->pending_head[w] = NULL;
+        owner->pending_tail[w] = NULL;
+        owner->pending_items[w] = 0;
+    }
+    owner->pending_total = 0;
     if (owner->conn_table)
         op_hashtable_destroy(owner->conn_table);
     if (owner->loop)
@@ -140,20 +172,31 @@ int mdg_state_owner_run(mdg_state_owner *owner)
     if (!owner || !owner->loop)
         return -1;
     for (;;) {
+        int timeout = -1;
+
         mdg_state_owner_drain(owner);
+        (void)mdg_state_owner_flush_pending(owner);
+        if (owner->tick)
+            owner->tick(owner->tick_ctx, owner);
         if (state_owner_stop_requested(owner)) {
             xp_io_stop(owner->loop);
             break;
         }
         if (xp_io_stopped(owner->loop))
             break;
-        if (xp_io_run(owner->loop, -1, state_owner_on_completion, owner) !=
-            0) {
+        if (owner->tick_ms > 0)
+            timeout = (int)owner->tick_ms;
+        if (mdg_state_owner_has_pending(owner) &&
+            (timeout < 0 || timeout > 2))
+            timeout = 2;
+        if (xp_io_run(owner->loop, timeout, state_owner_on_completion,
+                      owner) != 0) {
             rc = -1;
             break;
         }
     }
     mdg_state_owner_drain(owner);
+    (void)mdg_state_owner_flush_pending(owner);
     return rc;
 }
 
@@ -206,6 +249,112 @@ int mdg_state_owner_broadcast_stop(mdg_state_owner *owner,
     return rc;
 }
 
+static int pending_enqueue(mdg_state_owner *owner, uint32_t worker,
+                           rq_shared *shared, uint32_t items_off,
+                           uint32_t items_count)
+{
+    mdg_state_pending_delivery *node;
+
+    if (!owner || worker >= owner->worker_count || !owner->workers[worker] ||
+        !shared)
+        return -1;
+    node = (mdg_state_pending_delivery *)malloc(sizeof *node);
+    if (!node)
+        return -1;
+    node->shared = shared;
+    node->items_off = items_off;
+    node->items_count = items_count;
+    node->next = NULL;
+    rq_shared_retain(shared);
+    if (owner->pending_tail[worker])
+        owner->pending_tail[worker]->next = node;
+    else
+        owner->pending_head[worker] = node;
+    owner->pending_tail[worker] = node;
+    owner->pending_items[worker] += items_count;
+    owner->pending_total++;
+    return 0;
+}
+
+static void pending_pop(mdg_state_owner *owner, uint32_t worker)
+{
+    mdg_state_pending_delivery *head = owner->pending_head[worker];
+
+    if (!head)
+        return;
+    owner->pending_head[worker] = head->next;
+    if (!owner->pending_head[worker])
+        owner->pending_tail[worker] = NULL;
+    if (owner->pending_items[worker] >= head->items_count)
+        owner->pending_items[worker] -= head->items_count;
+    else
+        owner->pending_items[worker] = 0;
+    if (owner->pending_total > 0)
+        owner->pending_total--;
+    if (head->shared)
+        rq_shared_release(head->shared);
+    free(head);
+}
+
+static void state_owner_flush_worker(mdg_state_owner *owner, uint32_t worker)
+{
+    mdg_worker *w;
+
+    if (!owner || worker >= owner->worker_count)
+        return;
+    w = owner->workers[worker];
+    while (owner->pending_head[worker]) {
+        mdg_state_pending_delivery *head = owner->pending_head[worker];
+
+        if (!w)
+            break;
+        if (mdg_worker_post_delivery(w, head->shared, head->items_off,
+                                     head->items_count) != 0)
+            break;
+        pending_pop(owner, worker);
+    }
+}
+
+int mdg_state_owner_flush_pending(mdg_state_owner *owner)
+{
+    uint32_t w;
+
+    if (!owner)
+        return -1;
+    for (w = 0; w < owner->worker_count; w++)
+        state_owner_flush_worker(owner, w);
+    return owner->pending_total == 0 ? 0 : -1;
+}
+
+size_t mdg_state_owner_pending_items(const mdg_state_owner *owner,
+                                     uint32_t worker_index)
+{
+    if (!owner || worker_index >= owner->worker_count)
+        return 0;
+    return owner->pending_items[worker_index];
+}
+
+int mdg_state_owner_has_pending(const mdg_state_owner *owner)
+{
+    return owner && owner->pending_total != 0;
+}
+
+void mdg_state_owner_set_tick(mdg_state_owner *owner, mdg_state_tick_fn tick,
+                              void *ctx)
+{
+    if (!owner)
+        return;
+    owner->tick = tick;
+    owner->tick_ctx = ctx;
+}
+
+void mdg_state_owner_set_tick_ms(mdg_state_owner *owner, unsigned tick_ms)
+{
+    if (!owner)
+        return;
+    owner->tick_ms = tick_ms;
+}
+
 int mdg_state_owner_queue_out(mdg_state_owner *owner, const mdg_out *out,
                               mdg_delivery_route_fn route, void *ctx)
 {
@@ -222,11 +371,13 @@ int mdg_state_owner_queue_out(mdg_state_owner *owner, const mdg_out *out,
         for (w = 0; w < owner->worker_count; w++) {
             if (batch.slices[w].items_count == 0)
                 continue;
-            if (!owner->workers[w] ||
-                mdg_worker_post_delivery(owner->workers[w], batch.shared,
-                                         batch.slices[w].items_off,
-                                         batch.slices[w].items_count) != 0)
+            if (pending_enqueue(owner, w, batch.shared,
+                                batch.slices[w].items_off,
+                                batch.slices[w].items_count) != 0) {
                 rc = -1;
+                continue;
+            }
+            state_owner_flush_worker(owner, w);
         }
     }
     mdg_delivery_batch_release(&batch);
@@ -328,5 +479,27 @@ int mdg_state_owner_queue_out_routed(mdg_state_owner *owner,
                                      const mdg_out *out)
 {
     return mdg_state_owner_queue_out(owner, out,
+                                     mdg_state_owner_route_token, owner);
+}
+
+int mdg_state_owner_queue_stanza_routed(mdg_state_owner *owner,
+                                        mdg_conn_token token,
+                                        const sg_node *stanza)
+{
+    mdg_out_item item;
+    mdg_out view;
+
+    if (!owner || !token || !stanza)
+        return -1;
+    /* Single-item stack list; the batch builder deep-copies the tree, so the
+     * original tree stays caller-owned. */
+    item.conn = token;
+    item.stanza = (sg_node *)stanza;
+    memset(&view, 0, sizeof view);
+    view.items = &item;
+    view.count = 1;
+    view.cap = 1;
+    view.mode = MDG_OUT_HEAP;
+    return mdg_state_owner_queue_out(owner, &view,
                                      mdg_state_owner_route_token, owner);
 }

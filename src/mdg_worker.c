@@ -33,6 +33,7 @@
 #define MDG_WORKER_XM_OUT_INIT 4096u
 #define MDG_WORKER_WRITE_STALL_MS 5000u
 #define MDG_WORKER_SHUTDOWN_DRAIN_MS 500u
+#define MDG_WORKER_OFFLINE_LOW_WATER 16384u
 
 typedef struct mdg_worker_out_chunk {
     struct mdg_worker_out_chunk *next;
@@ -75,6 +76,8 @@ typedef struct mdg_worker_conn {
     int adopt_pending;
     int closing;
     int adopted;
+    int ready;
+    int want_drain_request;
     mdg_wm_close_reason close_reason;
     struct mdg_worker_conn *next;
 } mdg_worker_conn;
@@ -105,6 +108,10 @@ struct mdg_worker {
     unsigned bind_timeout_ms;
     xp_mutex stats_mu;
     mdg_worker_stats stats;
+#ifdef MDG_TEST_HOOKS
+    xp_mutex pause_mu;
+    int test_paused;
+#endif
 };
 
 static void worker_sock_close(intptr_t sock)
@@ -161,6 +168,28 @@ static void worker_send_ready_event(mdg_worker *w, mdg_conn_id id)
     if (!arena)
         return;
     if (mdg_wm_conn_ready_create(arena, w->index, id, &msg) != MDG_WM_OK) {
+        rq_arena_destroy(arena);
+        return;
+    }
+    rq_set_root(arena, msg);
+    if (rq_handoff(&w->state_ring, &arena) != 0) {
+        rq_arena_destroy(arena);
+        return;
+    }
+    xp_io_wake(w->state_loop);
+}
+
+static void worker_send_drain_request(mdg_worker *w, mdg_conn_id id)
+{
+    rq_arena *arena;
+    mdg_wm *msg = NULL;
+
+    if (!w || !w->state_loop || id == MDG_WM_CONN_NONE)
+        return;
+    arena = rq_arena_new(1024);
+    if (!arena)
+        return;
+    if (mdg_wm_drain_start_create(arena, w->index, id, &msg) != MDG_WM_OK) {
         rq_arena_destroy(arena);
         return;
     }
@@ -770,6 +799,49 @@ static xm_bind_result worker_conn_bind(void *ctx, const char *authcid,
     }
 }
 
+static void worker_forward_stanza(mdg_worker_conn *c, const sp_node *src)
+{
+    mdg_worker *w = c->worker;
+    rq_arena *arena;
+    mdg_wm *msg = NULL;
+    size_t need = 0;
+
+    if (!src || mdg_wm_stanza_arena_bytes(src, &need) != MDG_WM_OK) {
+        worker_stat_add(w, &w->stats.stanza_errors, 1);
+        mdg_log(MDG_LOG_ERROR, MDG_WORKER_COMPONENT,
+                "worker %u invalid stanza tree on connection %llu", w->index,
+                (unsigned long long)c->id);
+        return;
+    }
+    arena = rq_arena_new(need);
+    if (!arena) {
+        worker_stat_add(w, &w->stats.stanza_errors, 1);
+        mdg_log(MDG_LOG_ERROR, MDG_WORKER_COMPONENT,
+                "worker %u cannot allocate %zu-byte stanza arena",
+                w->index, need);
+        return;
+    }
+    if (mdg_wm_stanza_create_sp(arena, w->index, c->id, src, &msg) !=
+        MDG_WM_OK) {
+        rq_arena_destroy(arena);
+        worker_stat_add(w, &w->stats.stanza_errors, 1);
+        mdg_log(MDG_LOG_ERROR, MDG_WORKER_COMPONENT,
+                "worker %u cannot encode stanza on connection %llu",
+                w->index, (unsigned long long)c->id);
+        return;
+    }
+    rq_set_root(arena, msg);
+    if (rq_handoff(&w->state_ring, &arena) != 0) {
+        rq_arena_destroy(arena);
+        worker_stat_add(w, &w->stats.stanza_errors, 1);
+        mdg_log(MDG_LOG_ERROR, MDG_WORKER_COMPONENT,
+                "worker %u state mailbox full; dropping stanza", w->index);
+        return;
+    }
+    worker_stat_add(w, &w->stats.stanzas_forwarded, 1);
+    xp_io_wake(w->state_loop);
+}
+
 static void worker_conn_event(void *user, const xm_event *ev)
 {
     mdg_worker_conn *c = (mdg_worker_conn *)user;
@@ -777,16 +849,15 @@ static void worker_conn_event(void *user, const xm_event *ev)
 
     switch (ev->kind) {
     case XM_EV_READY:
+        c->ready = 1;
         mdg_log(MDG_LOG_DEBUG, MDG_WORKER_COMPONENT,
                 "worker %u connection %llu ready", w->index,
                 (unsigned long long)c->id);
         worker_send_ready_event(w, c->id);
         break;
     case XM_EV_STANZA:
-        /* Stanza handling moves to the state owner in Phase 3.5. */
-        mdg_log(MDG_LOG_DEBUG, MDG_WORKER_COMPONENT,
-                "worker %u dropping stanza on connection %llu (Phase 3.5)",
-                w->index, (unsigned long long)c->id);
+        if (ev->root)
+            worker_forward_stanza(c, ev->root);
         break;
     case XM_EV_OTHER_TOP:
         mdg_log(MDG_LOG_DEBUG, MDG_WORKER_COMPONENT,
@@ -848,7 +919,7 @@ static int worker_conn_send_stanza(mdg_worker_conn *c, const sg_node *stanza)
         if (worker_conn_xm_out_grow(c) != 0)
             break;
     }
-    mdg_log(MDG_LOG_ERROR, MDG_WORKER_COMPONENT,
+    mdg_log(MDG_LOG_ERROR, "mdg_server",
             "worker %u cannot send stanza (%d); dropping stanza",
             c->worker->index, (int)st);
     return -1;
@@ -888,6 +959,27 @@ static void worker_service_needs_drive(mdg_worker *w)
         }
         if (!any)
             break;
+    }
+}
+
+static void worker_service_drain_requests(mdg_worker *w)
+{
+    mdg_worker_conn *c;
+
+    if (!w->real_xm)
+        return;
+    for (c = w->conns; c; c = c->next) {
+        size_t pending;
+
+        if (!c->want_drain_request)
+            continue;
+        if (!c->ready || c->closing || !c->xm || c->xm_closed)
+            continue;
+        pending = xm_out_pending(c->xm) + c->out_len;
+        if (pending >= MDG_WORKER_OFFLINE_LOW_WATER)
+            continue;
+        c->want_drain_request = 0;
+        worker_send_drain_request(w, c->id);
     }
 }
 
@@ -1167,6 +1259,7 @@ static void worker_process_delivery(mdg_worker *w, mdg_wm *msg)
         if (w->real_xm) {
             if (worker_conn_send_stanza(conn, items[i].stanza) == 0) {
                 worker_stat_add(w, &w->stats.delivered, 1);
+                conn->want_drain_request = 1;
             } else {
                 worker_stat_add(w, &w->stats.delivery_errors, 1);
             }
@@ -1504,7 +1597,7 @@ static void worker_on_close(mdg_worker *w, mdg_worker_conn *conn)
     worker_conn_free(conn);
     worker_stat_add(w, &w->stats.closed, 1);
     mdg_log(MDG_LOG_DEBUG, MDG_WORKER_COMPONENT,
-            "worker %u closed connection %llu", w->index,
+            "worker %u connection closed %llu", w->index,
             (unsigned long long)id);
     worker_send_close_event(w, id, reason);
 }
@@ -1578,9 +1671,21 @@ static void worker_thread_main(void *arg)
 
     for (;;) {
         int rc;
+#ifdef MDG_TEST_HOOKS
+        int paused;
+
+        xp_mutex_lock(&w->pause_mu);
+        paused = w->test_paused;
+        xp_mutex_unlock(&w->pause_mu);
+        if (paused) {
+            mdg_thread_sleep_ms(1);
+            continue;
+        }
+#endif
 
         worker_drain_mailboxes(w);
         worker_service_needs_drive(w);
+        worker_service_drain_requests(w);
         if (w->stopping && w->conn_count == 0)
             break;
         rc = xp_io_run(w->loop, w->stopping ? 50 : -1, worker_on_completion,
@@ -1592,6 +1697,7 @@ static void worker_thread_main(void *arg)
         }
         worker_drain_mailboxes(w);
         worker_service_needs_drive(w);
+        worker_service_drain_requests(w);
         if (w->stopping && w->conn_count == 0)
             break;
     }
@@ -1615,6 +1721,9 @@ mdg_worker *mdg_worker_create(uint32_t index, xp_io *state_loop,
     w->deliver_ctx = delivery_ctx;
     w->bind_timeout_ms = MDG_WORKER_BIND_TIMEOUT_DEFAULT_MS;
     xp_mutex_init(&w->stats_mu);
+#ifdef MDG_TEST_HOOKS
+    xp_mutex_init(&w->pause_mu);
+#endif
     if (rq_ring_init(&w->open_ring, MDG_WORKER_MAILBOX_CAP) != 0)
         goto fail;
     w->rings_inited = 1;
@@ -1639,6 +1748,9 @@ fail:
         rq_ring_destroy(&w->open_ring);
     }
     xp_mutex_destroy(&w->stats_mu);
+#ifdef MDG_TEST_HOOKS
+    xp_mutex_destroy(&w->pause_mu);
+#endif
     free(w);
     return NULL;
 }
@@ -1675,6 +1787,9 @@ void mdg_worker_destroy(mdg_worker *w)
     rq_ring_destroy(&w->ctl_ring);
     rq_ring_destroy(&w->open_ring);
     xp_mutex_destroy(&w->stats_mu);
+#ifdef MDG_TEST_HOOKS
+    xp_mutex_destroy(&w->pause_mu);
+#endif
     free(w);
 }
 
@@ -1806,3 +1921,16 @@ void mdg_worker_get_stats(mdg_worker *w, mdg_worker_stats *out)
     *out = w->stats;
     xp_mutex_unlock(&w->stats_mu);
 }
+
+#ifdef MDG_TEST_HOOKS
+void mdg_worker_test_set_paused(mdg_worker *w, int paused)
+{
+    if (!w)
+        return;
+    xp_mutex_lock(&w->pause_mu);
+    w->test_paused = paused;
+    xp_mutex_unlock(&w->pause_mu);
+    if (w->loop)
+        xp_io_wake(w->loop);
+}
+#endif

@@ -25,6 +25,7 @@
 #include "mdg_router.h"
 #include "mdg_stanza.h"
 #include "mdg_state_owner.h"
+#include "mdg_thread.h"
 #include "mdg_worker.h"
 #include "regionq.h"
 #include "xmpp_conn.h"
@@ -134,6 +135,9 @@ struct mdg_server {
     mdg_acceptor *acceptor;
     mdg_worker **workers;
     uint32_t worker_count;
+    mdg_session **worker_drain_sessions;
+    size_t worker_drain_count;
+    size_t worker_drain_cap;
     xm_tls *tls;
     xm_rng *rng;
     xp_io *loop;
@@ -1123,6 +1127,9 @@ static void mdg_server_worker_delivery(void *ctx, uint32_t worker_index,
             len, (unsigned long long)conn_id);
 }
 
+static void mdg_server_worker_drain_remove(mdg_server *srv,
+                                           const mdg_session *session);
+
 /* State-owner-side session end for a worker connection: MUC leave / presence
  * session-end outputs are routed back through the frozen delivery batches
  * while this connection's routing entry still exists; then registry release
@@ -1134,6 +1141,7 @@ static void mdg_server_worker_session_end(mdg_server *srv,
 
     if (!srv || !session)
         return;
+    mdg_server_worker_drain_remove(srv, session);
     memset(&mout, 0, sizeof mout);
     if (mdg_muc_session_leave_all(&srv->muc, session, &mout) != 0) {
         mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
@@ -1154,24 +1162,160 @@ static void mdg_server_worker_session_end(mdg_server *srv,
     mdg_session_free(session);
 }
 
+static int mdg_server_worker_drain_contains(const mdg_server *srv,
+                                            const mdg_session *session)
+{
+    size_t i;
+
+    if (!srv || !session)
+        return 0;
+    for (i = 0; i < srv->worker_drain_count; i++) {
+        if (srv->worker_drain_sessions[i] == session)
+            return 1;
+    }
+    return 0;
+}
+
+static void mdg_server_worker_drain_remove(mdg_server *srv,
+                                           const mdg_session *session)
+{
+    size_t i;
+
+    if (!srv || !session)
+        return;
+    for (i = 0; i < srv->worker_drain_count; i++) {
+        if (srv->worker_drain_sessions[i] == session) {
+            srv->worker_drain_sessions[i] =
+                srv->worker_drain_sessions[srv->worker_drain_count - 1];
+            srv->worker_drain_count--;
+            return;
+        }
+    }
+}
+
+static int mdg_server_worker_drain_add(mdg_server *srv, mdg_session *session)
+{
+    size_t i;
+
+    for (i = 0; i < srv->worker_drain_count; i++) {
+        if (srv->worker_drain_sessions[i] == session)
+            return 0;
+    }
+    if (srv->worker_drain_count == srv->worker_drain_cap) {
+        size_t ncap = srv->worker_drain_cap ? srv->worker_drain_cap * 2 : 8;
+        mdg_session **grown;
+
+        if (ncap < srv->worker_drain_cap ||
+            ncap > SIZE_MAX / sizeof *grown)
+            return -1;
+        grown = (mdg_session **)realloc(srv->worker_drain_sessions,
+                                        ncap * sizeof *grown);
+        if (!grown)
+            return -1;
+        srv->worker_drain_sessions = grown;
+        srv->worker_drain_cap = ncap;
+    }
+    srv->worker_drain_sessions[srv->worker_drain_count++] = session;
+    return 0;
+}
+
+static int mdg_server_worker_session_current(mdg_server *srv,
+                                             const mdg_session *session)
+{
+    return srv && session && session->active &&
+           mdg_registry_find_active(srv->registry, session->full) == session;
+}
+
+static int mdg_server_worker_session_available(mdg_server *srv,
+                                               const mdg_session *session)
+{
+    int avail = 0, prio = 0;
+
+    if (!srv || !session)
+        return 0;
+    if (!mdg_presence_session_status(&srv->presence, session, &avail, &prio))
+        return 0;
+    return avail && prio >= 0;
+}
+
+/* One bounded offline message claim/delivery step on the state-owner thread,
+ * matching direct-mode batch limits; outputs go through frozen delivery
+ * batches. Returns 1 when more rows remain. The worker pulls further batches
+ * by sending MDG_WM_DRAIN_START when its outbound queue is below low water. */
+static int mdg_server_worker_offline_step_once(mdg_server *srv,
+                                               mdg_session *session)
+{
+    mdg_conn_id conn_id;
+    uint32_t worker = 0;
+    mdg_out out;
+    int has_more = 0;
+    int rc;
+
+    if (!srv || !session)
+        return 0;
+    if (!mdg_server_worker_session_current(srv, session) ||
+        !mdg_server_worker_session_available(srv, session))
+        return 0;
+    conn_id = mdg_server_worker_conn_id(session->conn);
+    if (mdg_state_owner_conn_lookup(srv->state_owner, conn_id, &worker,
+                                    NULL) != 0 ||
+        worker >= srv->worker_count || !srv->workers[worker])
+        return 0;
+    memset(&out, 0, sizeof out);
+    rc = mdg_message_offline_step(&srv->messages, session,
+                                  MDG_SRV_OFFLINE_BATCH_ITEMS,
+                                  MDG_SRV_OFFLINE_BATCH_BYTES, &out,
+                                  &has_more);
+    if (rc != 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                "offline message step failed");
+        mdg_out_free(&out);
+        return 0;
+    }
+    if (out.count > 0)
+        (void)mdg_state_owner_queue_out_routed(srv->state_owner, &out);
+    mdg_out_free(&out);
+    return has_more;
+}
+
 static void mdg_server_worker_trigger_drain(mdg_server *srv,
                                             mdg_session *session)
 {
-    int avail = 0, prio = 0;
-    mdg_conn_id conn_id;
-    uint32_t worker = 0;
-
     if (!srv || !session || !session->active)
         return;
-    if (!mdg_presence_session_status(&srv->presence, session, &avail, &prio) ||
-        !avail || prio < 0)
+    if (!mdg_server_worker_session_available(srv, session)) {
+        mdg_server_worker_drain_remove(srv, session);
         return;
-    conn_id = mdg_server_worker_conn_id(session->conn);
+    }
+    if (mdg_server_worker_offline_step_once(srv, session))
+        (void)mdg_server_worker_drain_add(srv, session);
+    else
+        mdg_server_worker_drain_remove(srv, session);
+}
+
+/* Worker -> state drain-pull request: the worker has drained its outbound
+ * queue below low water and is ready for the next bounded offline batch. */
+static void mdg_server_worker_drain_request(mdg_server *srv,
+                                            mdg_conn_id conn_id)
+{
+    uint32_t worker = 0;
+    void *user = NULL;
+    mdg_session *session;
+
+    if (!srv || conn_id == MDG_WM_CONN_NONE)
+        return;
     if (mdg_state_owner_conn_lookup(srv->state_owner, conn_id, &worker,
-                                    NULL) != 0)
+                                    &user) != 0 ||
+        !user) {
         return;
-    if (worker < srv->worker_count && srv->workers[worker])
-        (void)mdg_worker_post_drain_start(srv->workers[worker], conn_id);
+    }
+    session = (mdg_session *)user;
+    if (!mdg_server_worker_drain_contains(srv, session))
+        return;
+    if (mdg_server_worker_offline_step_once(srv, session))
+        (void)mdg_server_worker_drain_add(srv, session);
+    else
+        mdg_server_worker_drain_remove(srv, session);
 }
 
 static void mdg_server_worker_bind(mdg_server *srv, uint32_t worker_index,
@@ -1309,33 +1453,90 @@ static void mdg_server_worker_closed(mdg_server *srv, uint32_t worker_index,
             (unsigned)mdg_wm_conn_close_reason(msg));
 }
 
-static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
-                                    uint32_t worker_index,
-                                    const mdg_wm *msg)
-{
-    mdg_server *srv = (mdg_server *)ctx;
+/* ---- unified stanza dispatch (direct + state-owner worker mode) -------- */
 
-    (void)owner;
-    if (!srv || !msg)
-        return;
-    switch ((mdg_wm_kind)msg->hdr.kind) {
-    case MDG_WM_BIND_REQ:
-        mdg_server_worker_bind(srv, worker_index, msg);
-        break;
-    case MDG_WM_CONN_READY:
-        mdg_server_worker_ready(srv, worker_index, msg);
-        break;
-    case MDG_WM_CONN_CLOSE:
-        mdg_server_worker_closed(srv, worker_index, msg);
-        break;
-    default:
-        break;
+typedef struct mdg_dispatch_backend {
+    void *ctx;
+    mdg_conn_token sender_token; /* sender session's opaque conn token */
+    void (*deliver_token)(void *ctx, mdg_server *srv, mdg_conn_token token,
+                          const sg_node *stanza);
+    void (*deliver_out)(void *ctx, mdg_server *srv, const mdg_out *out);
+    void (*presence_available)(void *ctx, mdg_server *srv,
+                               mdg_session *session);
+    void (*presence_unavailable)(void *ctx, mdg_server *srv,
+                                 mdg_session *session);
+} mdg_dispatch_backend;
+
+static void mdg_dispatch_direct_token(void *ctx, mdg_server *srv,
+                                      mdg_conn_token token,
+                                      const sg_node *stanza)
+{
+    (void)ctx;
+    mdg_server_deliver_token(srv, token, stanza);
+}
+
+static void mdg_dispatch_direct_out(void *ctx, mdg_server *srv,
+                                    const mdg_out *out)
+{
+    (void)ctx;
+    mdg_server_deliver_out(srv, out);
+}
+
+static void mdg_dispatch_direct_available(void *ctx, mdg_server *srv,
+                                          mdg_session *session)
+{
+    mdg_conn *c = (mdg_conn *)ctx;
+
+    (void)srv;
+    (void)session;
+    if (c) {
+        c->offline_drain = 1;
+        c->needs_drive = 1;
     }
 }
 
-/* Returns 1 when the IQ was dropped or rejected (oversize or unmeasurable),
- * 0 when it fits and may proceed to IQ dispatch. */
-static int reject_oversize_iq(mdg_conn *c, const sp_node *root)
+static void mdg_dispatch_direct_unavailable(void *ctx, mdg_server *srv,
+                                            mdg_session *session)
+{
+    (void)ctx;
+    (void)srv;
+    (void)session;
+}
+
+static void mdg_dispatch_worker_token(void *ctx, mdg_server *srv,
+                                      mdg_conn_token token,
+                                      const sg_node *stanza)
+{
+    (void)ctx;
+    (void)mdg_state_owner_queue_stanza_routed(srv->state_owner, token,
+                                              stanza);
+}
+
+static void mdg_dispatch_worker_out(void *ctx, mdg_server *srv,
+                                    const mdg_out *out)
+{
+    (void)ctx;
+    (void)mdg_state_owner_queue_out_routed(srv->state_owner, out);
+}
+
+static void mdg_dispatch_worker_available(void *ctx, mdg_server *srv,
+                                          mdg_session *session)
+{
+    (void)ctx;
+    mdg_server_worker_trigger_drain(srv, session);
+}
+
+static void mdg_dispatch_worker_unavailable(void *ctx, mdg_server *srv,
+                                            mdg_session *session)
+{
+    (void)ctx;
+    mdg_server_worker_drain_remove(srv, session);
+}
+
+static int mdg_server_dispatch_oversize_iq(mdg_server *srv,
+                                           mdg_session *session,
+                                           const sp_node *root,
+                                           const mdg_dispatch_backend *be)
 {
     sg_node *clone = NULL;
     sg_node *err = NULL;
@@ -1351,25 +1552,22 @@ static int reject_oversize_iq(mdg_conn *c, const sp_node *root)
     }
     fits = mdg_sg_measure(clone, MDG_IQ_XML_MAX);
     mdg_sg_free(clone);
-    if (fits > 0) {
+    if (fits > 0)
         return 0;
-    }
     if (fits < 0) {
         mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                 "cannot measure inbound iq");
         return 1;
     }
     raw_to = mdg_sp_attr(root, "to");
-    if (raw_to && raw_to[0] == '\0') {
+    if (raw_to && raw_to[0] == '\0')
         raw_to = NULL;
-    }
     id = mdg_sp_attr(root, "id");
-    if (id && id[0] == '\0') {
+    if (id && id[0] == '\0')
         id = NULL;
-    }
-    if (mdg_sg_iq_error(id, raw_to ? raw_to : c->session->bare,
-                        c->session->full, "cancel", "resource-constraint",
-                        NULL, &err) != MDG_SG_OK ||
+    if (mdg_sg_iq_error(id, raw_to ? raw_to : session->bare, session->full,
+                        "cancel", "resource-constraint", NULL, &err) !=
+            MDG_SG_OK ||
         !err) {
         mdg_sg_free(err);
         mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
@@ -1378,9 +1576,250 @@ static int reject_oversize_iq(mdg_conn *c, const sp_node *root)
     }
     mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
             "sending error to sender: resource-constraint (iq too large)");
-    mdg_conn_deliver(c, err);
+    be->deliver_token(be->ctx, srv, be->sender_token, err);
     mdg_sg_free(err);
     return 1;
+}
+
+static void mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
+                                       const sp_node *root,
+                                       const mdg_dispatch_backend *be)
+{
+    mdg_route_result res;
+
+    if (!srv || !session || !session->active || !root || !be)
+        return;
+    if (root->ns && strcmp(root->ns, "jabber:client") == 0 && root->local &&
+        (strcmp(root->local, "presence") == 0 ||
+         strcmp(root->local, "message") == 0 ||
+         strcmp(root->local, "iq") == 0) &&
+        mdg_muc_is_target(&srv->muc, root)) {
+        mdg_out mout;
+        int rc;
+
+        memset(&mout, 0, sizeof mout);
+        if (strcmp(root->local, "presence") == 0) {
+            rc = mdg_muc_handle_presence(&srv->muc, session, root, &mout);
+        } else if (strcmp(root->local, "message") == 0) {
+            rc = mdg_muc_handle_message(&srv->muc, session, root, &mout);
+        } else {
+            rc = mdg_muc_handle_iq(&srv->muc, session, root, &mout);
+        }
+        if (rc != 0) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "muc handling failed");
+        } else {
+            be->deliver_out(be->ctx, srv, &mout);
+        }
+        mdg_out_free(&mout);
+        return;
+    }
+    if (root->ns && strcmp(root->ns, "jabber:client") == 0 && root->local &&
+        strcmp(root->local, "iq") == 0) {
+        if (mdg_server_dispatch_oversize_iq(srv, session, root, be) != 0)
+            return;
+    }
+    if (root->ns && strcmp(root->ns, "jabber:client") == 0 && root->local &&
+        strcmp(root->local, "presence") == 0) {
+        mdg_out out;
+        int was_avail = 0, was_prio = 0;
+
+        memset(&out, 0, sizeof out);
+        (void)mdg_presence_session_status(&srv->presence, session, &was_avail,
+                                          &was_prio);
+        (void)was_prio;
+        if (mdg_presence_handle(&srv->presence, session, root, &out) != 0) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "presence handling failed");
+        } else {
+            int now_avail = 0, now_prio = 0;
+
+            be->deliver_out(be->ctx, srv, &out);
+            if (mdg_presence_session_status(&srv->presence, session,
+                                            &now_avail, &now_prio)) {
+                if (!was_avail && now_avail && now_prio >= 0)
+                    be->presence_available(be->ctx, srv, session);
+                if (was_avail && !now_avail) {
+                    mdg_out mout;
+
+                    memset(&mout, 0, sizeof mout);
+                    if (mdg_muc_session_leave_all(&srv->muc, session,
+                                                  &mout) != 0) {
+                        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                                "muc leave handling failed");
+                    } else {
+                        be->deliver_out(be->ctx, srv, &mout);
+                    }
+                    mdg_out_free(&mout);
+                    be->presence_unavailable(be->ctx, srv, session);
+                }
+            }
+        }
+        mdg_out_free(&out);
+        return;
+    }
+    if (root->ns && strcmp(root->ns, "jabber:client") == 0 && root->local &&
+        strcmp(root->local, "message") == 0) {
+        mdg_out out;
+
+        memset(&out, 0, sizeof out);
+        if (mdg_message_handle(&srv->messages, session, root, &out) != 0) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "message handling failed");
+        } else {
+            be->deliver_out(be->ctx, srv, &out);
+        }
+        mdg_out_free(&out);
+        return;
+    }
+    if (mdg_router_handle(&srv->router, session, root, &res) != 0) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "routing failed: %s",
+                res.reason ? res.reason : "allocation error");
+        mdg_router_result_free(&res);
+        return;
+    }
+    if (res.kind == MDG_ROUTE_FORWARD) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "forwarding stanza");
+        be->deliver_token(be->ctx, srv, res.target_conn, res.stanza);
+    } else if (res.kind == MDG_ROUTE_ERROR_TO_SENDER) {
+        mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
+                "sending error to sender: %s",
+                res.reason ? res.reason : "");
+        be->deliver_token(be->ctx, srv, res.target_conn, res.stanza);
+    } else if (res.kind == MDG_ROUTE_SERVER) {
+        mdg_out rr;
+        int rc = 0;
+        mdg_disco disco;
+
+        memset(&rr, 0, sizeof rr);
+        mdg_disco_init(&disco, srv->cfg.domain, &srv->muc, srv->registry);
+        if (res.reason && strcmp(res.reason, "server_domain") == 0) {
+            if (mdg_disco_is_query(root)) {
+                rc = mdg_disco_handle_server(&disco, session, root,
+                                             MDG_DISCO_SERVER_DOMAIN, &rr);
+                if (rc != 0) {
+                    mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                            "disco handling failed");
+                }
+            } else {
+                const char *raw_to = mdg_sp_attr(root, "to");
+                const char *id = mdg_sp_attr(root, "id");
+                sg_node *stanza = NULL;
+
+                if (id && id[0] == '\0')
+                    id = NULL;
+                if (mdg_sg_iq_error(id, raw_to, session->full, "cancel",
+                                    "service-unavailable", root,
+                                    &stanza) != MDG_SG_OK ||
+                    !stanza) {
+                    mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                            "cannot build server domain error");
+                } else {
+                    mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
+                            "sending error to sender: service-unavailable "
+                            "(server_domain)");
+                    be->deliver_token(be->ctx, srv, be->sender_token,
+                                      stanza);
+                    mdg_sg_free(stanza);
+                }
+            }
+        } else if (mdg_disco_is_query(root)) {
+            rc = mdg_disco_handle_server(&disco, session, root,
+                                         MDG_DISCO_OWN_ACCOUNT, &rr);
+            if (rc != 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "disco handling failed");
+            }
+        } else if (mdg_mam_is_request(root)) {
+            rc = mdg_mam_handle(&srv->mam, session, root, &rr);
+            if (rc != 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "mam handling failed");
+            }
+        } else {
+            rc = mdg_roster_handle(&srv->roster, session, root, &rr);
+            if (rc != 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "roster handling failed");
+            }
+        }
+        if (rc == 0)
+            be->deliver_out(be->ctx, srv, &rr);
+        mdg_out_free(&rr);
+    } else {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "dropping stanza: %s",
+                res.reason ? res.reason : "dropped");
+    }
+    mdg_router_result_free(&res);
+}
+
+static void mdg_server_worker_stanza(mdg_server *srv, uint32_t worker_index,
+                                     const mdg_wm *msg)
+{
+    uint32_t stored_worker = 0;
+    void *user = NULL;
+    mdg_session *session;
+    const sp_node *root = mdg_wm_stanza_sp_root(msg);
+    mdg_dispatch_backend be;
+
+    (void)worker_index;
+    if (!root) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "worker stanza without arena sp tree; dropped");
+        return;
+    }
+    if (mdg_state_owner_conn_lookup(srv->state_owner, msg->hdr.conn,
+                                    &stored_worker, &user) != 0 ||
+        !user) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "stanza for unknown connection %llu; dropped",
+                (unsigned long long)msg->hdr.conn);
+        return;
+    }
+    session = (mdg_session *)user;
+    if (!mdg_server_worker_session_current(srv, session)) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "stanza before bind/superseded; dropped");
+        return;
+    }
+    memset(&be, 0, sizeof be);
+    be.ctx = NULL;
+    be.sender_token = session->conn;
+    be.deliver_token = mdg_dispatch_worker_token;
+    be.deliver_out = mdg_dispatch_worker_out;
+    be.presence_available = mdg_dispatch_worker_available;
+    be.presence_unavailable = mdg_dispatch_worker_unavailable;
+    mdg_server_dispatch_stanza(srv, session, root, &be);
+}
+
+static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
+                                    uint32_t worker_index,
+                                    const mdg_wm *msg)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+
+    (void)owner;
+    if (!srv || !msg)
+        return;
+    switch ((mdg_wm_kind)msg->hdr.kind) {
+    case MDG_WM_BIND_REQ:
+        mdg_server_worker_bind(srv, worker_index, msg);
+        break;
+    case MDG_WM_STANZA:
+        mdg_server_worker_stanza(srv, worker_index, msg);
+        break;
+    case MDG_WM_CONN_READY:
+        mdg_server_worker_ready(srv, worker_index, msg);
+        break;
+    case MDG_WM_CONN_CLOSE:
+        mdg_server_worker_closed(srv, worker_index, msg);
+        break;
+    case MDG_WM_DRAIN_START:
+        mdg_server_worker_drain_request(srv, msg->hdr.conn);
+        break;
+    default:
+        break;
+    }
 }
 
 static void mdg_conn_event(void *user, const xm_event *ev)
@@ -1397,190 +1836,21 @@ static void mdg_conn_event(void *user, const xm_event *ev)
         }
         break;
     case XM_EV_STANZA: {
-        mdg_route_result res;
+        mdg_dispatch_backend be;
 
         if (!c->session || !c->session->active) {
             mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
                     "stanza before bind; dropped");
             break;
         }
-        if (ev->root && ev->root->ns &&
-            strcmp(ev->root->ns, "jabber:client") == 0 && ev->root->local &&
-            (strcmp(ev->root->local, "presence") == 0 ||
-             strcmp(ev->root->local, "message") == 0 ||
-             strcmp(ev->root->local, "iq") == 0) &&
-            mdg_muc_is_target(&srv->muc, ev->root)) {
-            mdg_out mout;
-            int rc;
-
-            memset(&mout, 0, sizeof mout);
-            if (strcmp(ev->root->local, "presence") == 0) {
-                rc = mdg_muc_handle_presence(&srv->muc, c->session, ev->root,
-                                             &mout);
-            } else if (strcmp(ev->root->local, "message") == 0) {
-                rc = mdg_muc_handle_message(&srv->muc, c->session, ev->root,
-                                            &mout);
-            } else {
-                rc = mdg_muc_handle_iq(&srv->muc, c->session, ev->root,
-                                       &mout);
-            }
-            if (rc != 0) {
-                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                        "muc handling failed");
-            } else {
-                mdg_server_deliver_out(srv, &mout);
-                mdg_out_free(&mout);
-            }
-            break;
-        }
-        if (ev->root && ev->root->ns &&
-            strcmp(ev->root->ns, "jabber:client") == 0 && ev->root->local &&
-            strcmp(ev->root->local, "iq") == 0) {
-            if (reject_oversize_iq(c, ev->root) != 0) {
-                break;
-            }
-        }
-        if (ev->root && ev->root->ns &&
-            strcmp(ev->root->ns, "jabber:client") == 0 && ev->root->local &&
-            strcmp(ev->root->local, "presence") == 0) {
-            mdg_out out;
-            int was_avail = 0, was_prio = 0;
-
-            memset(&out, 0, sizeof out);
-            (void)mdg_presence_session_status(&srv->presence, c->session,
-                                              &was_avail, &was_prio);
-            (void)was_prio;
-            if (mdg_presence_handle(&srv->presence, c->session, ev->root,
-                                    &out) != 0) {
-                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                        "presence handling failed");
-            } else {
-                int now_avail = 0, now_prio = 0;
-
-                mdg_server_deliver_out(srv, &out);
-                if (mdg_presence_session_status(&srv->presence, c->session,
-                                                &now_avail, &now_prio)) {
-                    if (!was_avail && now_avail && now_prio >= 0) {
-                        c->offline_drain = 1;
-                        c->needs_drive = 1;
-                    }
-                    if (was_avail && !now_avail) {
-                        mdg_out mout;
-
-                        memset(&mout, 0, sizeof mout);
-                        if (mdg_muc_session_leave_all(
-                                &srv->muc, c->session, &mout) != 0) {
-                            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                                    "muc leave handling failed");
-                        } else {
-                            mdg_server_deliver_out(srv, &mout);
-                        }
-                        mdg_out_free(&mout);
-                    }
-                }
-            }
-            mdg_out_free(&out);
-            break;
-        }
-        if (ev->root && ev->root->ns &&
-            strcmp(ev->root->ns, "jabber:client") == 0 && ev->root->local &&
-            strcmp(ev->root->local, "message") == 0) {
-            mdg_out out;
-
-            memset(&out, 0, sizeof out);
-            if (mdg_message_handle(&srv->messages, c->session, ev->root,
-                                   &out) != 0) {
-                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                        "message handling failed");
-            } else {
-                mdg_server_deliver_out(srv, &out);
-            }
-            mdg_out_free(&out);
-            break;
-        }
-        if (mdg_router_handle(&srv->router, c->session, ev->root, &res) != 0) {
-            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
-                    "routing failed: %s",
-                    res.reason ? res.reason : "allocation error");
-            mdg_router_result_free(&res);
-            break;
-        }
-        if (res.kind == MDG_ROUTE_FORWARD) {
-            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "forwarding stanza");
-            mdg_server_deliver_token(srv, res.target_conn, res.stanza);
-        } else if (res.kind == MDG_ROUTE_ERROR_TO_SENDER) {
-            mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
-                    "sending error to sender: %s",
-                    res.reason ? res.reason : "");
-            mdg_server_deliver_token(srv, res.target_conn, res.stanza);
-        } else if (res.kind == MDG_ROUTE_SERVER) {
-            mdg_out rr;
-            int rc = 0;
-            mdg_disco disco;
-
-            memset(&rr, 0, sizeof rr);
-            mdg_disco_init(&disco, srv->cfg.domain, &srv->muc, srv->registry);
-            if (res.reason && strcmp(res.reason, "server_domain") == 0) {
-                if (mdg_disco_is_query(ev->root)) {
-                    rc = mdg_disco_handle_server(&disco, c->session, ev->root,
-                                                 MDG_DISCO_SERVER_DOMAIN,
-                                                 &rr);
-                    if (rc != 0) {
-                        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                                "disco handling failed");
-                    }
-                } else {
-                    const char *raw_to = mdg_sp_attr(ev->root, "to");
-                    const char *id = mdg_sp_attr(ev->root, "id");
-                    sg_node *stanza = NULL;
-
-                    if (id && id[0] == '\0') {
-                        id = NULL;
-                    }
-                    if (mdg_sg_iq_error(id, raw_to, c->session->full,
-                                        "cancel", "service-unavailable",
-                                        ev->root, &stanza) != MDG_SG_OK ||
-                        !stanza) {
-                        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                                "cannot build server domain error");
-                    } else {
-                        mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
-                                "sending error to sender: service-unavailable "
-                                "(server_domain)");
-                        mdg_conn_deliver(c, stanza);
-                        mdg_sg_free(stanza);
-                    }
-                }
-            } else if (mdg_disco_is_query(ev->root)) {
-                rc = mdg_disco_handle_server(&disco, c->session, ev->root,
-                                             MDG_DISCO_OWN_ACCOUNT, &rr);
-                if (rc != 0) {
-                    mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                            "disco handling failed");
-                }
-            } else if (mdg_mam_is_request(ev->root)) {
-                rc = mdg_mam_handle(&srv->mam, c->session, ev->root, &rr);
-                if (rc != 0) {
-                    mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                            "mam handling failed");
-                }
-            } else {
-                rc = mdg_roster_handle(&srv->roster, c->session, ev->root,
-                                       &rr);
-                if (rc != 0) {
-                    mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                            "roster handling failed");
-                }
-            }
-            if (rc == 0) {
-                mdg_server_deliver_out(srv, &rr);
-                mdg_out_free(&rr);
-            }
-        } else {
-            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "dropping stanza: %s",
-                    res.reason ? res.reason : "dropped");
-        }
-        mdg_router_result_free(&res);
+        memset(&be, 0, sizeof be);
+        be.ctx = c;
+        be.sender_token = c->session->conn;
+        be.deliver_token = mdg_dispatch_direct_token;
+        be.deliver_out = mdg_dispatch_direct_out;
+        be.presence_available = mdg_dispatch_direct_available;
+        be.presence_unavailable = mdg_dispatch_direct_unavailable;
+        mdg_server_dispatch_stanza(srv, c->session, ev->root, &be);
         break;
     }
     case XM_EV_OTHER_TOP:
@@ -2020,6 +2290,22 @@ static int mdg_server_run_workers(mdg_server *srv)
 shutdown:
     mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "shutting down");
     mdg_acceptor_stop_join(srv->acceptor);
+    {
+        mdg_out out;
+        uint64_t deadline;
+
+        memset(&out, 0, sizeof out);
+        mdg_muc_shutdown(&srv->muc, &out);
+        if (out.count > 0)
+            (void)mdg_state_owner_queue_out_routed(srv->state_owner, &out);
+        mdg_out_free(&out);
+        deadline = xp_io_now_ms(NULL) + 1000u;
+        while (mdg_state_owner_has_pending(srv->state_owner) &&
+               xp_io_now_ms(NULL) < deadline) {
+            (void)mdg_state_owner_flush_pending(srv->state_owner);
+            mdg_thread_sleep_ms(1);
+        }
+    }
     (void)mdg_state_owner_broadcast_stop(srv->state_owner,
                                          MDG_WM_STOP_GRACEFUL);
     for (i = 0; i < srv->worker_count; i++)
@@ -2048,6 +2334,25 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
     xp_io_error xperr = XP_IO_ERR_NONE;
     size_t count;
     size_t i;
+    unsigned workers = cfg ? cfg->workers : 0;
+    int force_mailbox = 0;
+
+#ifdef MDG_TEST_HOOKS
+    if (cfg) {
+        const char *env_w = getenv("MDG_TEST_WORKERS");
+
+        if (env_w && env_w[0]) {
+            char *end = NULL;
+            long v = strtol(env_w, &end, 10);
+
+            if (end && *end == '\0' && v >= 1 &&
+                v <= (long)MDG_WORKERS_MAX) {
+                workers = (unsigned)v;
+                force_mailbox = 1;
+            }
+        }
+    }
+#endif
 
     if (err && err_cap > 0) {
         err[0] = '\0';
@@ -2131,10 +2436,10 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
         goto fail;
     }
     srv->global_inited = 1;
-    if (cfg->workers > 1) {
-        if (cfg->workers > MDG_WORKERS_MAX) {
+    if (workers > 1 || force_mailbox) {
+        if (workers > MDG_WORKERS_MAX) {
             mdg_srv_set_err(err, err_cap, "invalid workers value '%u'",
-                            cfg->workers);
+                            workers);
             goto fail;
         }
         if (rq_global_init() != 0) {
@@ -2143,7 +2448,7 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
         }
         srv->rq_inited = 1;
         srv->worker_mode = 1;
-        srv->worker_count = cfg->workers;
+        srv->worker_count = workers;
         srv->state_owner = mdg_state_owner_create(
             srv->worker_count, mdg_server_worker_event, srv);
         if (!srv->state_owner) {
@@ -2330,6 +2635,10 @@ void mdg_server_destroy(mdg_server *srv)
             free(srv->workers);
             srv->workers = NULL;
         }
+        free(srv->worker_drain_sessions);
+        srv->worker_drain_sessions = NULL;
+        srv->worker_drain_count = 0;
+        srv->worker_drain_cap = 0;
         if (srv->state_owner) {
             mdg_state_owner_destroy(srv->state_owner);
             srv->state_owner = NULL;
