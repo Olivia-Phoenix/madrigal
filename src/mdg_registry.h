@@ -18,6 +18,9 @@ typedef struct mdg_session {
     char bare[MDG_JID_MAX];
     char full[MDG_JID_MAX];
     int active; /* 0 reserved, 1 active */
+    /* Opaque per-bind identity assigned by the server; used to validate
+     * state-owner async continuations without retaining session pointers. */
+    uint64_t serial;
     /* Internal bare-JID index links owned by mdg_registry. */
     struct mdg_session *bare_prev;
     struct mdg_session *bare_next;

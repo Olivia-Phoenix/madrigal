@@ -14,6 +14,9 @@
 #define MDG_ROSTER_GROUPS_MAX 64u
 #define MDG_ROSTER_ITEM_XML_MAX 8192u
 #define MDG_ROSTER_QUERY_XML_MAX 32768u
+#define MDG_ROSTER_ARENA_CAP (MDG_ROSTER_QUERY_XML_MAX * 8u + 4096u)
+
+struct rq_arena;
 
 typedef struct mdg_presence mdg_presence;
 
@@ -39,6 +42,17 @@ int mdg_roster_handle(mdg_roster *r, const mdg_session *sender,
 sg_node *mdg_roster_build_result(const char *id, const char *from,
                                  const char *to,
                                  const xmp_roster_items *items);
+
+/* Arena-backed roster result builder (used by the async roster get
+ * continuation). All nodes/strings are allocated from arena. */
+sg_node *mdg_roster_build_result_a(struct rq_arena *arena, const char *id,
+                                   const char *from, const char *to,
+                                   const xmp_roster_items *items);
+
+/* True when root is a valid roster get with the single empty query child
+ * (the async-eligible path); malformed/other roster requests stay on the
+ * synchronous handler. */
+int mdg_roster_is_async_get(const sp_node *root);
 
 /* Append one roster push per active resource of the given owner bare JID to
  * out, using the shared push_id counter (id 'mdg-roster-push-<n>',

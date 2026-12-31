@@ -11,6 +11,7 @@
 #include "mdg_server.h"
 
 #include "mdg_acceptor.h"
+#include "mdg_async.h"
 #include "mdg_auth.h"
 #include "mdg_delivery.h"
 #include "mdg_disco.h"
@@ -132,6 +133,8 @@ struct mdg_server {
     int worker_mode;
     int rq_inited;
     mdg_state_owner *state_owner;
+    mdg_async *async;
+    uint64_t next_session_serial;
     mdg_acceptor *acceptor;
     mdg_worker **workers;
     uint32_t worker_count;
@@ -963,6 +966,14 @@ static int mdg_conn_random(void *ctx, unsigned char *buf, size_t len)
     return xp_random_bytes(buf, len);
 }
 
+static uint64_t mdg_server_next_session_serial(mdg_server *srv)
+{
+    srv->next_session_serial++;
+    if (srv->next_session_serial == 0)
+        srv->next_session_serial++;
+    return srv->next_session_serial;
+}
+
 static xm_bind_result mdg_conn_bind(void *ctx, const char *authcid,
                                     const char *requested_resource,
                                     char *jid_out, size_t jid_cap)
@@ -999,6 +1010,7 @@ static xm_bind_result mdg_conn_bind(void *ctx, const char *authcid,
         return XM_BIND_RESOURCE_CONSTRAINT;
     }
     memcpy(jid_out, session->full, need);
+    session->serial = mdg_server_next_session_serial(srv);
     if (c->session != NULL) {
         /* A same-connection rebind of its own resource reports the old
          * session as superseded; release_session already handles it. */
@@ -1142,6 +1154,9 @@ static void mdg_server_worker_session_end(mdg_server *srv,
 
     if (!srv || !session)
         return;
+    if (srv->async && session->conn != MDG_CONN_TOKEN_NONE)
+        mdg_async_conn_dropped(srv->async,
+                               mdg_server_worker_conn_id(session->conn));
     mdg_server_worker_drain_remove(srv, session);
     memset(&mout, 0, sizeof mout);
     if (mdg_muc_session_leave_all(&srv->muc, session, &mout) != 0) {
@@ -1361,6 +1376,7 @@ static void mdg_server_worker_bind(mdg_server *srv, uint32_t worker_index,
             MDG_WM_BIND_RESOURCE_CONSTRAINT, NULL, request_id);
         return;
     }
+    session->serial = mdg_server_next_session_serial(srv);
     had_existing =
         mdg_state_owner_conn_lookup(srv->state_owner, conn_id,
                                     &existing_worker, &existing_user) == 0;
@@ -1459,6 +1475,7 @@ static void mdg_server_worker_closed(mdg_server *srv, uint32_t worker_index,
 typedef struct mdg_dispatch_backend {
     void *ctx;
     mdg_conn_token sender_token; /* sender session's opaque conn token */
+    mdg_conn_id sender_conn;     /* worker-mode opaque conn id (NONE direct) */
     void (*deliver_token)(void *ctx, mdg_server *srv, mdg_conn_token token,
                           const sg_node *stanza);
     void (*deliver_out)(void *ctx, mdg_server *srv, const mdg_out *out);
@@ -1582,14 +1599,17 @@ static int mdg_server_dispatch_oversize_iq(mdg_server *srv,
     return 1;
 }
 
-static void mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
-                                       const sp_node *root,
-                                       const mdg_dispatch_backend *be)
+/* Returns 1 when the stanza was handed to the async DB service (pending
+ * operation created, no synchronous output to deliver), 0 otherwise. */
+static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
+                                      const sp_node *root,
+                                      const mdg_dispatch_backend *be)
 {
     mdg_route_result res;
+    int async_submitted = 0;
 
     if (!srv || !session || !session->active || !root || !be)
-        return;
+        return 0;
     if (root->ns && strcmp(root->ns, "jabber:client") == 0 && root->local &&
         (strcmp(root->local, "presence") == 0 ||
          strcmp(root->local, "message") == 0 ||
@@ -1613,12 +1633,12 @@ static void mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
             be->deliver_out(be->ctx, srv, &mout);
         }
         mdg_out_free(&mout);
-        return;
+        return 0;
     }
     if (root->ns && strcmp(root->ns, "jabber:client") == 0 && root->local &&
         strcmp(root->local, "iq") == 0) {
         if (mdg_server_dispatch_oversize_iq(srv, session, root, be) != 0)
-            return;
+            return 0;
     }
     if (root->ns && strcmp(root->ns, "jabber:client") == 0 && root->local &&
         strcmp(root->local, "presence") == 0) {
@@ -1657,7 +1677,7 @@ static void mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
             }
         }
         mdg_out_free(&out);
-        return;
+        return 0;
     }
     if (root->ns && strcmp(root->ns, "jabber:client") == 0 && root->local &&
         strcmp(root->local, "message") == 0) {
@@ -1671,13 +1691,13 @@ static void mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
             be->deliver_out(be->ctx, srv, &out);
         }
         mdg_out_free(&out);
-        return;
+        return 0;
     }
     if (mdg_router_handle(&srv->router, session, root, &res) != 0) {
         mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "routing failed: %s",
                 res.reason ? res.reason : "allocation error");
         mdg_router_result_free(&res);
-        return;
+        return 0;
     }
     if (res.kind == MDG_ROUTE_FORWARD) {
         mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT, "forwarding stanza");
@@ -1738,13 +1758,27 @@ static void mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
                         "mam handling failed");
             }
         } else {
-            rc = mdg_roster_handle(&srv->roster, session, root, &rr);
-            if (rc != 0) {
-                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                        "roster handling failed");
+            int submitted = 0;
+
+            if (srv->worker_mode && srv->async &&
+                be->sender_conn != MDG_WM_CONN_NONE &&
+                mdg_roster_is_async_get(root)) {
+                submitted = mdg_async_submit_roster_get(
+                    srv->async, be->sender_conn, session->serial,
+                    session->bare, session->full, root);
+            }
+            if (submitted) {
+                async_submitted = 1;
+                rc = 0;
+            } else {
+                rc = mdg_roster_handle(&srv->roster, session, root, &rr);
+                if (rc != 0) {
+                    mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                            "roster handling failed");
+                }
             }
         }
-        if (rc == 0)
+        if (rc == 0 && !async_submitted)
             be->deliver_out(be->ctx, srv, &rr);
         mdg_out_free(&rr);
     } else {
@@ -1752,6 +1786,71 @@ static void mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
                 res.reason ? res.reason : "dropped");
     }
     mdg_router_result_free(&res);
+    return async_submitted;
+}
+
+/* ---- async DB service callbacks (state-owner thread) ------------------- */
+
+static int mdg_server_async_conn_current(void *ctx, mdg_conn_id conn,
+                                         uint64_t session_serial,
+                                         const char *full)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+    uint32_t worker = 0;
+    void *user = NULL;
+    mdg_session *session;
+
+    if (!srv || !srv->state_owner || conn == MDG_WM_CONN_NONE || !full)
+        return 0;
+    if (mdg_state_owner_conn_lookup(srv->state_owner, conn, &worker,
+                                    &user) != 0 ||
+        !user)
+        return 0;
+    session = (mdg_session *)user;
+    if (!mdg_server_worker_session_current(srv, session))
+        return 0;
+    if (session->serial != session_serial ||
+        strcmp(session->full, full) != 0)
+        return 0;
+    return 1;
+}
+
+static int mdg_server_async_replay(void *ctx, mdg_conn_id conn,
+                                   const sp_node *root)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+    uint32_t worker = 0;
+    void *user = NULL;
+    mdg_session *session;
+    mdg_dispatch_backend be;
+
+    if (!srv || !srv->state_owner || !root || conn == MDG_WM_CONN_NONE)
+        return -1;
+    if (mdg_state_owner_conn_lookup(srv->state_owner, conn, &worker,
+                                    &user) != 0 ||
+        !user)
+        return 0;
+    session = (mdg_session *)user;
+    if (!mdg_server_worker_session_current(srv, session))
+        return 0;
+    memset(&be, 0, sizeof be);
+    be.ctx = NULL;
+    be.sender_token = session->conn;
+    be.sender_conn = conn;
+    be.deliver_token = mdg_dispatch_worker_token;
+    be.deliver_out = mdg_dispatch_worker_out;
+    be.presence_available = mdg_dispatch_worker_available;
+    be.presence_unavailable = mdg_dispatch_worker_unavailable;
+    return mdg_server_dispatch_stanza(srv, session, root, &be);
+}
+
+static void mdg_server_async_deliver_out(void *ctx, const mdg_out *out)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+
+    if (!srv || !srv->state_owner || !out)
+        return;
+    (void)mdg_state_owner_queue_out_routed(srv->state_owner, out);
 }
 
 static void mdg_server_worker_stanza(mdg_server *srv, uint32_t worker_index,
@@ -1763,7 +1862,6 @@ static void mdg_server_worker_stanza(mdg_server *srv, uint32_t worker_index,
     const sp_node *root = mdg_wm_stanza_sp_root(msg);
     mdg_dispatch_backend be;
 
-    (void)worker_index;
     if (!root) {
         mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
                 "worker stanza without arena sp tree; dropped");
@@ -1783,14 +1881,28 @@ static void mdg_server_worker_stanza(mdg_server *srv, uint32_t worker_index,
                 "stanza before bind/superseded; dropped");
         return;
     }
+    if (srv->async && mdg_async_conn_busy(srv->async, msg->hdr.conn)) {
+        if (mdg_async_defer_stanza(srv->async, msg->hdr.conn, root) != 0) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "async defer failed for connection %llu; closing",
+                    (unsigned long long)msg->hdr.conn);
+            if (worker_index < srv->worker_count && srv->workers &&
+                srv->workers[worker_index])
+                (void)mdg_state_owner_send_close(
+                    srv->state_owner, worker_index, msg->hdr.conn,
+                    MDG_WM_CLOSE_ERROR);
+        }
+        return;
+    }
     memset(&be, 0, sizeof be);
     be.ctx = NULL;
     be.sender_token = session->conn;
+    be.sender_conn = msg->hdr.conn;
     be.deliver_token = mdg_dispatch_worker_token;
     be.deliver_out = mdg_dispatch_worker_out;
     be.presence_available = mdg_dispatch_worker_available;
     be.presence_unavailable = mdg_dispatch_worker_unavailable;
-    mdg_server_dispatch_stanza(srv, session, root, &be);
+    (void)mdg_server_dispatch_stanza(srv, session, root, &be);
 }
 
 static unsigned mdg_server_worker_muc_interval_ms(void)
@@ -1820,6 +1932,8 @@ static void mdg_server_worker_tick(void *ctx, mdg_state_owner *owner)
 
     if (!srv || !owner)
         return;
+    if (srv->async)
+        mdg_async_poll(srv->async);
     now = xp_io_now_ms(NULL);
     if (srv->worker_next_muc_sweep_ms == 0)
         srv->worker_next_muc_sweep_ms =
@@ -1843,6 +1957,12 @@ static void mdg_server_worker_tick(void *ctx, mdg_state_owner *owner)
                     ? srv->worker_next_muc_sweep_ms - now
                     : 0;
     ms = remaining > 0x7fffffffu ? 0x7fffffffu : (unsigned)remaining;
+    if (srv->async) {
+        unsigned async_ms = mdg_async_next_timeout_ms(srv->async);
+
+        if (async_ms > 0 && async_ms < ms)
+            ms = async_ms;
+    }
     if (ms == 0)
         ms = 1;
     mdg_state_owner_set_tick_ms(owner, ms);
@@ -2367,6 +2487,10 @@ shutdown:
     for (i = 0; i < srv->worker_count; i++)
         mdg_worker_join(srv->workers[i]);
     mdg_state_owner_drain(srv->state_owner);
+    if (srv->async) {
+        mdg_async_destroy(srv->async);
+        srv->async = NULL;
+    }
     mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "stopped");
     return rc;
 }
@@ -2513,6 +2637,22 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
         }
         srv->worker_next_muc_sweep_ms =
             xp_io_now_ms(NULL) + mdg_server_worker_muc_interval_ms();
+        {
+            mdg_async_callbacks acb;
+
+            memset(&acb, 0, sizeof acb);
+            acb.ctx = srv;
+            acb.conn_current = mdg_server_async_conn_current;
+            acb.replay_stanza = mdg_server_async_replay;
+            acb.deliver_out = mdg_server_async_deliver_out;
+            srv->async = mdg_async_create(
+                mdg_state_owner_loop(srv->state_owner), srv->store, &acb);
+            if (!srv->async) {
+                mdg_srv_set_err(err, err_cap,
+                                "cannot create async db service");
+                goto fail;
+            }
+        }
         mdg_state_owner_set_tick(srv->state_owner, mdg_server_worker_tick,
                                  srv);
         mdg_state_owner_set_tick_ms(srv->state_owner,
@@ -2701,6 +2841,10 @@ void mdg_server_destroy(mdg_server *srv)
         srv->worker_drain_sessions = NULL;
         srv->worker_drain_count = 0;
         srv->worker_drain_cap = 0;
+        if (srv->async) {
+            mdg_async_destroy(srv->async);
+            srv->async = NULL;
+        }
         if (srv->state_owner) {
             mdg_state_owner_destroy(srv->state_owner);
             srv->state_owner = NULL;

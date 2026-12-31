@@ -12,7 +12,6 @@
 
 #define MDG_ROSTER_COMPONENT "mdg_roster"
 #define MDG_ROSTER_CLIENT_NS "jabber:client"
-#define MDG_ROSTER_ARENA_CAP (MDG_ROSTER_QUERY_XML_MAX * 8u + 4096u)
 
 /* ---- sg_node builders (arena==NULL keeps the original heap ownership) -- */
 
@@ -838,6 +837,38 @@ sg_node *mdg_roster_build_result(const char *id, const char *from,
                                  const xmp_roster_items *items)
 {
     return build_result_iq(NULL, id, from, to, items);
+}
+
+sg_node *mdg_roster_build_result_a(rq_arena *arena, const char *id,
+                                   const char *from, const char *to,
+                                   const xmp_roster_items *items)
+{
+    if (!arena)
+        return NULL;
+    return build_result_iq(arena, id, from, to, items);
+}
+
+int mdg_roster_is_async_get(const sp_node *root)
+{
+    const sp_node *query;
+    const char *type;
+
+    if (!root || !root->local || strcmp(root->local, "iq") != 0)
+        return 0;
+    if (root->ns && strcmp(root->ns, MDG_ROSTER_CLIENT_NS) != 0)
+        return 0;
+    if (root->child_count != 1 || !root->children)
+        return 0;
+    type = mdg_sp_attr(root, "type");
+    if (!type || strcmp(type, "get") != 0)
+        return 0;
+    query = &root->children[0];
+    if (!query->ns || strcmp(query->ns, MDG_ROSTER_NS) != 0 ||
+        !query->local || strcmp(query->local, "query") != 0)
+        return 0;
+    if (query->child_count != 0)
+        return 0;
+    return 1;
 }
 
 int mdg_roster_push_item(mdg_roster *r, const char *owner_bare,

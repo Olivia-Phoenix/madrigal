@@ -74,7 +74,19 @@ and `regionq` are linked PRIVATE.
   worker ring, connection-ownership table routing opaque conn-id tokens to
   workers/users; MUC locked-room sweep runs on the state-owner tick with
   outputs through frozen delivery batches and worker-local socket timers stay
-  on workers), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
+  on workers), `mdg_async.[ch]` (Phase 4.2 state-owner async DB service glue:
+  borrowed persistence handle + one xmp_async service/consumer in worker/mailbox
+  mode only, reader_threads=1, completion wake = xp_io_wake on the state-owner
+  loop; pending-operation table keyed by unique completion token holding opaque
+  conn id + session serial + bare/full snapshot + cloned root for error echo
+  (never a raw mdg_session pointer); validation resolves conn id and compares
+  live session serial/full JID, dropping stale/closed/superseded completions;
+  bounded per-connection deferred-stanza FIFO (64 stanzas / 512 KiB) preserves
+  exact per-connection response order while other connections stay responsive;
+  roster-get request/response arena codec with 128 KiB response cap and
+  over-budget marker; pending timeout 10 s produces wait/internal-server-error
+  and late completions are dropped cleanly; shutdown/destroy drops pending and
+  deferred state without emitting responses), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
   `mdg_wm` envelopes for `CONN_OPEN`/`CONN_READY`/`STANZA`/`CONN_CLOSE`/`BIND_REQ`/
   `BIND_RESP`/`DELIVERY`/`DRAIN_START`/`STOP` with opaque `uint64_t` connection
   ids, worker index, strict size/offset/count validation, socket-take and
@@ -85,7 +97,9 @@ and `regionq` are linked PRIVATE.
   `mdg_roster.[ch]` (roster IQ handler, exported result/push/budget helpers,
   serialized-size budgets, removal delegation; handler responses build in an
   arena sized from `MDG_ROSTER_QUERY_XML_MAX` + overhead while exported
-  helpers/presence pushes keep heap mode),
+  helpers/presence pushes keep heap mode; `mdg_roster_is_async_get` identifies
+  valid empty-query gets and `mdg_roster_build_result_a` builds the arena
+  result for the async continuation),
   `mdg_mam.[ch]` (XEP-0313 MAM handler for the requester's own archive:
   `query` search with `jabber:x:data` filters + RSM + `flip-page`, form
   discovery and archive-metadata `get`s, `<result>`/`<forwarded>`/`<delay>`
@@ -154,7 +168,7 @@ and `regionq` are linked PRIVATE.
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
   `run-tests.ps1` (`madrigal` is the last runner item).
-- **Tests (38):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
+- **Tests (40):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
   `mdg_cli_it`, `mdg_jid`, `mdg_stanza`, `mdg_worker_msg`, `mdg_delivery`,
   `mdg_worker`, `mdg_registry`, `mdg_roster`,
   `mdg_presence`, `mdg_message`, `mdg_router`, `mdg_mam`, `mdg_disco`,
@@ -167,9 +181,18 @@ and `regionq` are linked PRIVATE.
   `mdg_muc_it_mailbox`, `mdg_disco_it_mailbox` (same executables run with the
   `MDG_TEST_HOOKS`-only `MDG_TEST_WORKERS=2` / `=1` environment override),
   `mdg_worker_sweep_it` (workers=2 MUC locked-room sweep via state-owner tick
-  with test-only `MDG_TEST_MUC_SWEEP_MS`/`MDG_TEST_MUC_LOCK_MS` overrides) and
+  with test-only `MDG_TEST_MUC_SWEEP_MS`/`MDG_TEST_MUC_LOCK_MS` overrides),
   `mdg_workers_stress_it` (workers=3 multi-client concurrent login/presence/
-  routed messages/MUC stress with log/no-error and delivery checks).
+  routed messages/MUC stress with log/no-error and delivery checks), and
+  `mdg_async` / `mdg_async_it` (Phase 4.2 async DB service: codec round-trip/
+  corrupt payload bounds, pending/duplicate/unknown completion tokens, error/
+  cancellation/over-budget/decode error mapping, stale-session drop, deferred
+  replay order, timeout and destroy cleanup; mailbox integration with
+  `MDG_TEST_HOOKS`-only gate/timeout env hooks `MDG_TEST_ASYNC_GATE` file
+  (`<gate>.reached`/`.release`/`.fail`) and `MDG_TEST_ASYNC_TIMEOUT_MS` proving
+  no roster-get response before completion, strict pipelined request ordering
+  plus other-connection responsiveness, error/timeout mapping with late
+  completion drop, and closed/superseded session safety).
   Unit tests include arena ownership/round-trip, `mdg_out` heap/arena/shared
   mode separation, router arena cap/failure, worker message round-trip/corrupt
   bounds/arena failure/ASan poison checks, direct delivery-sink token mapping
@@ -622,7 +645,9 @@ and `regionq` are linked PRIVATE.
   close completions within 2 s, destroy server, close persistence store and auth
   DB, exit 0). Limits: localpart/domain/resource/path 1024, JID 3073; roster
   name/group raw max 1024 bytes, groups max 64, serialized item max 8192 bytes,
-  roster query max 32768 bytes; MAM preferences max 64 JIDs per list
+  roster query max 32768 bytes (mailbox-mode async roster get uses the same
+  builders/budget and exact wire results; direct mode and all non-get roster
+  paths remain synchronous); MAM preferences max 64 JIDs per list
   (`MDG_MAM_PREFS_MAX_JIDS`), serialized prefs max 32768 bytes
   (`MDG_MAM_PREFS_XML_MAX`), disco result max 32768 bytes
   (`MDG_DISCO_XML_MAX`); presence max serialized stanza 32768 bytes
@@ -642,6 +667,23 @@ and `regionq` are linked PRIVATE.
   starts at `MDG_SRV_XM_OUT_INIT` 4 KiB and grows on demand up to the 64 KiB
   `MDG_SRV_XM_OUT_CAP` ceiling (`mdg_conn_deliver` drops and error-logs a
   stanza that still does not fit instead of closing the recipient).
+  Phase 4.2 async DB service invariant: in worker/mailbox mode the state owner
+  owns the service/consumer and polls completions from its loop tick; the
+  service's one reader thread runs `xmp_roster_list` in a read transaction and
+  copies item DTOs into the bounded completion arena, and the state-owner
+  continuation rebuilds the same result/error via the existing arena roster
+  builders and routes through frozen delivery batches. Per-connection request
+  FIFO is preserved by deferring later stanzas for that connection behind the
+  pending async get (completion response is enqueued before replay; other
+  connections continue immediately); bounded defer queue overflow closes the
+  offending connection. Service/consumer destruction is ordered before state
+  owner destruction and after workers join so no wake uses a dead loop.
+  Transitional write invariant (until Phase 4.3): the service writer thread is
+  never given any request and stays idle; synchronous writes from the state
+  owner continue to use the borrowed persistence handle under its existing
+  impl mutex. Never submit an async WRITE concurrently with synchronous writes
+  on that handle; Phase 4.3 removes the synchronous writes when handlers move
+  to async writes.
 - **Roadmap/reference:** `../Research/2026-12-26-madrigal-skeleton-design.md`
   (base behavior spec and §11 roadmap); `../Research/2026-12-26-madrigal-roster-design.md`
   (roster store + roster IQ slice);
