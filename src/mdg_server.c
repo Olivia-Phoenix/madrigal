@@ -1102,6 +1102,16 @@ static mdg_conn *mdg_server_find_conn(mdg_server *srv, mdg_conn_token token)
 
 /* ---- worker/mailbox mode callbacks (Phase 3.3) ------------------------- */
 
+static mdg_conn_token mdg_server_worker_token(mdg_conn_id id)
+{
+    return (mdg_conn_token)(uintptr_t)id;
+}
+
+static mdg_conn_id mdg_server_worker_conn_id(mdg_conn_token token)
+{
+    return (mdg_conn_id)(uintptr_t)token;
+}
+
 static void mdg_server_worker_delivery(void *ctx, uint32_t worker_index,
                                        mdg_conn_id conn_id,
                                        const unsigned char *xml, size_t len)
@@ -1113,21 +1123,213 @@ static void mdg_server_worker_delivery(void *ctx, uint32_t worker_index,
             len, (unsigned long long)conn_id);
 }
 
+/* State-owner-side session end for a worker connection: MUC leave / presence
+ * session-end outputs are routed back through the frozen delivery batches
+ * while this connection's routing entry still exists; then registry release
+ * and session free. Runs on the state-owner thread only. */
+static void mdg_server_worker_session_end(mdg_server *srv,
+                                          mdg_session *session)
+{
+    mdg_out mout, out;
+
+    if (!srv || !session)
+        return;
+    memset(&mout, 0, sizeof mout);
+    if (mdg_muc_session_leave_all(&srv->muc, session, &mout) != 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                "muc leave handling failed");
+    } else if (mout.count > 0) {
+        (void)mdg_state_owner_queue_out_routed(srv->state_owner, &mout);
+    }
+    mdg_out_free(&mout);
+    memset(&out, 0, sizeof out);
+    if (mdg_presence_session_end(&srv->presence, session, &out) != 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                "presence handling failed");
+    } else if (out.count > 0) {
+        (void)mdg_state_owner_queue_out_routed(srv->state_owner, &out);
+    }
+    mdg_out_free(&out);
+    mdg_registry_release(srv->registry, session);
+    mdg_session_free(session);
+}
+
+static void mdg_server_worker_trigger_drain(mdg_server *srv,
+                                            mdg_session *session)
+{
+    int avail = 0, prio = 0;
+    mdg_conn_id conn_id;
+    uint32_t worker = 0;
+
+    if (!srv || !session || !session->active)
+        return;
+    if (!mdg_presence_session_status(&srv->presence, session, &avail, &prio) ||
+        !avail || prio < 0)
+        return;
+    conn_id = mdg_server_worker_conn_id(session->conn);
+    if (mdg_state_owner_conn_lookup(srv->state_owner, conn_id, &worker,
+                                    NULL) != 0)
+        return;
+    if (worker < srv->worker_count && srv->workers[worker])
+        (void)mdg_worker_post_drain_start(srv->workers[worker], conn_id);
+}
+
+static void mdg_server_worker_bind(mdg_server *srv, uint32_t worker_index,
+                                   const mdg_wm *msg)
+{
+    const char *authcid = mdg_wm_bind_req_authcid(msg);
+    const char *resource = mdg_wm_bind_req_resource(msg);
+    uint32_t request_id = mdg_wm_bind_req_request_id(msg);
+    mdg_conn_id conn_id = msg->hdr.conn;
+    mdg_conn_token token = mdg_server_worker_token(conn_id);
+    mdg_session *session = NULL;
+    mdg_session *superseded = NULL;
+    mdg_bind_status st;
+    uint32_t existing_worker = 0;
+    void *existing_user = NULL;
+    int had_existing = 0;
+    int old_freed = 0;
+
+    if (worker_index >= srv->worker_count || !srv->workers[worker_index])
+        return;
+    if (!authcid || !authcid[0]) {
+        (void)mdg_worker_post_bind_resp(
+            srv->workers[worker_index], conn_id,
+            MDG_WM_BIND_RESOURCE_CONSTRAINT, NULL, request_id);
+        return;
+    }
+    st = mdg_registry_bind(srv->registry, authcid, srv->cfg.domain, resource,
+                           token, mdg_conn_random, srv, &session, &superseded);
+    if (st == MDG_BIND_NOT_ALLOWED) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "bind not allowed for '%s'", authcid);
+        (void)mdg_worker_post_bind_resp(srv->workers[worker_index], conn_id,
+                                        MDG_WM_BIND_NOT_ALLOWED, NULL,
+                                        request_id);
+        return;
+    }
+    if (st != MDG_BIND_OK || !session) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "bind failed for '%s' (resource constraint)", authcid);
+        (void)mdg_worker_post_bind_resp(
+            srv->workers[worker_index], conn_id,
+            MDG_WM_BIND_RESOURCE_CONSTRAINT, NULL, request_id);
+        return;
+    }
+    had_existing =
+        mdg_state_owner_conn_lookup(srv->state_owner, conn_id,
+                                    &existing_worker, &existing_user) == 0;
+    if (superseded != NULL) {
+        if (had_existing && existing_user == superseded) {
+            /* Same-connection rebind: end the old session in place without
+             * asking this worker to close its connection. */
+            mdg_server_worker_session_end(srv, superseded);
+            old_freed = 1;
+            superseded = NULL;
+        } else {
+            mdg_conn_id old_conn =
+                mdg_server_worker_conn_id(superseded->conn);
+            uint32_t old_worker = 0;
+            void *old_user = NULL;
+
+            mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
+                    "superseding session %s", superseded->full);
+            if (old_conn != MDG_WM_CONN_NONE &&
+                mdg_state_owner_conn_lookup(srv->state_owner, old_conn,
+                                            &old_worker, &old_user) == 0) {
+                (void)mdg_state_owner_send_close(
+                    srv->state_owner, old_worker, old_conn,
+                    MDG_WM_CLOSE_SUPERSEDED);
+            } else {
+                /* Old connection is not tracked; clean the session now. */
+                mdg_server_worker_session_end(srv, superseded);
+                old_freed = 1;
+            }
+            superseded = NULL;
+        }
+    }
+    if (had_existing && !old_freed && existing_user != NULL &&
+        existing_user != session) {
+        mdg_session *old = (mdg_session *)existing_user;
+
+        mdg_server_worker_session_end(srv, old);
+        old_freed = 1;
+    }
+    if (had_existing && old_freed)
+        (void)mdg_state_owner_conn_unregister(srv->state_owner, conn_id);
+    if (mdg_state_owner_conn_register(srv->state_owner, worker_index, conn_id,
+                                      session) != 0) {
+        mdg_registry_release(srv->registry, session);
+        mdg_session_free(session);
+        (void)mdg_worker_post_bind_resp(
+            srv->workers[worker_index], conn_id,
+            MDG_WM_BIND_RESOURCE_CONSTRAINT, NULL, request_id);
+        return;
+    }
+    (void)mdg_worker_post_bind_resp(srv->workers[worker_index], conn_id,
+                                    MDG_WM_BIND_OK, session->full,
+                                    request_id);
+}
+
+static void mdg_server_worker_ready(mdg_server *srv, uint32_t worker_index,
+                                    const mdg_wm *msg)
+{
+    uint32_t stored_worker = 0;
+    void *user = NULL;
+    mdg_session *session;
+
+    if (mdg_state_owner_conn_lookup(srv->state_owner, msg->hdr.conn,
+                                    &stored_worker, &user) != 0 ||
+        !user)
+        return;
+    (void)worker_index;
+    session = (mdg_session *)user;
+    if (!session->active) {
+        mdg_session_activate(session);
+        mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "bound %s", session->full);
+    }
+    mdg_server_worker_trigger_drain(srv, session);
+}
+
+static void mdg_server_worker_closed(mdg_server *srv, uint32_t worker_index,
+                                     const mdg_wm *msg)
+{
+    uint32_t stored_worker = 0;
+    void *user = NULL;
+
+    if (mdg_state_owner_conn_lookup(srv->state_owner, msg->hdr.conn,
+                                    &stored_worker, &user) == 0) {
+        if (user)
+            mdg_server_worker_session_end(srv, (mdg_session *)user);
+        (void)mdg_state_owner_conn_unregister(srv->state_owner, msg->hdr.conn);
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+            "worker %u state close event for connection %llu (reason %u)",
+            worker_index, (unsigned long long)msg->hdr.conn,
+            (unsigned)mdg_wm_conn_close_reason(msg));
+}
+
 static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
                                     uint32_t worker_index,
                                     const mdg_wm *msg)
 {
-    (void)ctx;
-    (void)owner;
-    if (!msg)
-        return;
-    if (msg->hdr.kind == MDG_WM_CONN_CLOSE) {
-        mdg_wm_close_reason reason = mdg_wm_conn_close_reason(msg);
+    mdg_server *srv = (mdg_server *)ctx;
 
-        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
-                "worker %u state close event for connection %llu (reason %u)",
-                worker_index, (unsigned long long)msg->hdr.conn,
-                (unsigned)reason);
+    (void)owner;
+    if (!srv || !msg)
+        return;
+    switch ((mdg_wm_kind)msg->hdr.kind) {
+    case MDG_WM_BIND_REQ:
+        mdg_server_worker_bind(srv, worker_index, msg);
+        break;
+    case MDG_WM_CONN_READY:
+        mdg_server_worker_ready(srv, worker_index, msg);
+        break;
+    case MDG_WM_CONN_CLOSE:
+        mdg_server_worker_closed(srv, worker_index, msg);
+        break;
+    default:
+        break;
     }
 }
 
@@ -1960,6 +2162,14 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
                 mdg_server_worker_delivery, srv);
             if (!srv->workers[i]) {
                 mdg_srv_set_err(err, err_cap, "cannot create worker %u",
+                                (unsigned)i);
+                goto fail;
+            }
+            if (mdg_worker_configure_xm(srv->workers[i], srv->db,
+                                        srv->cfg.domain, srv->tls,
+                                        srv->rng) != 0) {
+                mdg_srv_set_err(err, err_cap,
+                                "cannot configure worker %u transport",
                                 (unsigned)i);
                 goto fail;
             }

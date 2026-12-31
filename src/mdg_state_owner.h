@@ -68,4 +68,25 @@ int mdg_state_owner_broadcast_stop(mdg_state_owner *owner,
 int mdg_state_owner_queue_out(mdg_state_owner *owner, const mdg_out *out,
                               mdg_delivery_route_fn route, void *ctx);
 
+/* State-owner connection ownership table (worker_index + opaque user pointer,
+ * e.g. the state-owned mdg_session *). In worker mode the opaque session conn
+ * token is the connection id cast to mdg_conn_token; route_token maps such
+ * tokens back to (conn_id, worker) for delivery batches. All calls are made
+ * on the state-owner thread. */
+int mdg_state_owner_conn_register(mdg_state_owner *owner,
+                                  uint32_t worker_index, mdg_conn_id conn,
+                                  void *user);
+int mdg_state_owner_conn_set_user(mdg_state_owner *owner, mdg_conn_id conn,
+                                  void *user);
+int mdg_state_owner_conn_unregister(mdg_state_owner *owner,
+                                    mdg_conn_id conn);
+int mdg_state_owner_conn_lookup(const mdg_state_owner *owner,
+                                mdg_conn_id conn, uint32_t *worker_out,
+                                void **user_out);
+int mdg_state_owner_route_token(void *ctx, mdg_conn_token token,
+                                mdg_conn_id *conn_out, uint32_t *worker_out);
+/* mdg_state_owner_queue_out using mdg_state_owner_route_token as the route. */
+int mdg_state_owner_queue_out_routed(mdg_state_owner *owner,
+                                     const mdg_out *out);
+
 #endif

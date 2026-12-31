@@ -12,6 +12,7 @@
 #endif
 
 #include "mdg_settings.h"
+#include "mdg_test_client.h"
 #include "mdg_test_support.h"
 #include "mdg_test_template.h"
 #include "xmpp_auth_sqlite.h"
@@ -130,6 +131,34 @@ static int parse_port_after(const char *text, const char *marker,
     return 0;
 }
 
+static mdg_tc *new_client(xp_io *loop)
+{
+    char ca_path[MDG_TEST_PATH_MAX + 16];
+    char err[256];
+    mdg_tc *tc;
+
+    snprintf(ca_path, sizeof ca_path, "%s/ca.pem", MDG_TEST_CERT_DIR);
+    tc = mdg_tc_create(loop, ca_path, err, sizeof err);
+    if (!tc)
+        fprintf(stderr, "FAIL: cannot create client: %s\n", err);
+    return tc;
+}
+
+static int connect_login(mdg_tc *tc, unsigned port, const char *password,
+                         const char *resource)
+{
+    char err[256];
+
+    if (!tc)
+        return -1;
+    if (mdg_tc_connect(tc, "127.0.0.1", port, "example.test", "admin",
+                       password, resource, err, sizeof err) != 0) {
+        fprintf(stderr, "FAIL: connect failed: %s\n", err);
+        return -1;
+    }
+    return 0;
+}
+
 static it_sock_t connect_loopback(unsigned port)
 {
     it_sock_t s;
@@ -207,10 +236,124 @@ int main(void)
         CHECK(0);
     if (mdg_test_wait_log(g_log, "worker 1 closed connection", 10000) != 1)
         CHECK(0);
-    CHECK(mdg_test_child_stop(&child) == 0);
-    rc = mdg_test_wait_exit(&child, 5000, &exit_code);
-    CHECK(rc == 1);
-    CHECK(exit_code == 0);
+
+    /* Real TLS/STARTTLS + SCRAM + bind login, supersede and cleanup. */
+    {
+        xp_io *loop = xp_io_create();
+        mdg_tc *a = NULL;
+        mdg_tc *b = NULL;
+        mdg_tc *repl = NULL;
+        mdg_tc *bad = NULL;
+        mdg_tc *linger = NULL;
+        it_sock_t garbage = IT_SOCK_INVALID;
+
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            if (a && connect_login(a, port, "adminpw", "r1") == 0) {
+                CHECK(mdg_tc_wait_ready(a, 10000) == 1);
+                CHECK(strcmp(mdg_tc_jid(a), "admin@example.test/r1") == 0);
+                CHECK(mdg_test_wait_log(
+                          g_log, "bound admin@example.test/r1", 10000) == 1);
+                CHECK(mdg_tc_close(a) == 0);
+                CHECK(mdg_tc_wait_closed(a, 10000) == 1);
+            } else {
+                CHECK(0);
+            }
+            /* Same resource after clean close must not supersede. */
+            b = new_client(loop);
+            if (b && connect_login(b, port, "adminpw", "r1") == 0) {
+                CHECK(mdg_tc_wait_ready(b, 10000) == 1);
+                CHECK(strcmp(mdg_tc_jid(b), "admin@example.test/r1") == 0);
+                CHECK(mdg_tc_close(b) == 0);
+                CHECK(mdg_tc_wait_closed(b, 10000) == 1);
+            } else {
+                CHECK(0);
+            }
+            /* Resource conflict: replacement binds, old stream closes. */
+            {
+                mdg_tc *old = new_client(loop);
+
+                if (old && connect_login(old, port, "adminpw", "same") == 0) {
+                    CHECK(mdg_tc_wait_ready(old, 10000) == 1);
+                    repl = new_client(loop);
+                    if (repl &&
+                        connect_login(repl, port, "adminpw", "same") == 0) {
+                        CHECK(mdg_tc_wait_ready(repl, 10000) == 1);
+                        CHECK(strcmp(mdg_tc_jid(repl),
+                                     "admin@example.test/same") == 0);
+                    } else {
+                        CHECK(0);
+                    }
+                    CHECK(mdg_tc_wait_closed(old, 10000) == 1);
+                    CHECK(!mdg_tc_had_error(old));
+                    CHECK(mdg_test_wait_log(g_log, "superseding session "
+                                                  "admin@example.test/same",
+                                            10000) == 1);
+                    if (repl) {
+                        CHECK(mdg_tc_close(repl) == 0);
+                        CHECK(mdg_tc_wait_closed(repl, 10000) == 1);
+                    }
+                } else {
+                    CHECK(0);
+                }
+                mdg_tc_destroy(old);
+            }
+            /* Bad password fails SASL cleanly. */
+            bad = new_client(loop);
+            if (bad && connect_login(bad, port, "wrongpw", "bad") == 0) {
+                CHECK(mdg_tc_wait_done(bad, 10000) == 1);
+                CHECK(mdg_tc_is_ready(bad) == 0);
+                CHECK(mdg_tc_auth_failed_count(bad) >= 1);
+            } else {
+                CHECK(0);
+            }
+            /* Garbage bytes (failed TLS/stream adoption path) do not kill
+             * the server; a later login still works. */
+            garbage = connect_loopback(port);
+            CHECK(garbage != IT_SOCK_INVALID);
+            if (garbage != IT_SOCK_INVALID) {
+                static const char junk[] = "this is not tls or xmpp\r\n";
+                (void)send(garbage, junk, (int)strlen(junk), 0);
+                IT_SOCK_CLOSE(garbage);
+                garbage = IT_SOCK_INVALID;
+            }
+            {
+                mdg_tc *again = new_client(loop);
+
+                if (again && connect_login(again, port, "adminpw", "r2") == 0)
+                    CHECK(mdg_tc_wait_ready(again, 10000) == 1);
+                else
+                    CHECK(0);
+                if (again) {
+                    CHECK(mdg_tc_close(again) == 0);
+                    CHECK(mdg_tc_wait_closed(again, 10000) == 1);
+                }
+                mdg_tc_destroy(again);
+            }
+            /* Leave a ready client open through shutdown: worker STOP must
+             * close it within the bounded drain deadline and exit cleanly. */
+            linger = new_client(loop);
+            if (linger && connect_login(linger, port, "adminpw", "r3") == 0)
+                CHECK(mdg_tc_wait_ready(linger, 10000) == 1);
+            else
+                CHECK(0);
+        }
+        mdg_tc_destroy(a);
+        mdg_tc_destroy(b);
+        mdg_tc_destroy(repl);
+        mdg_tc_destroy(bad);
+        /* Give worker close events a moment to drain before stopping. */
+        CHECK(mdg_test_wait_log(g_log, "bound admin@example.test/r2",
+                                10000) == 1);
+        CHECK(mdg_test_child_stop(&child) == 0);
+        rc = mdg_test_wait_exit(&child, 5000, &exit_code);
+        CHECK(rc == 1);
+        CHECK(exit_code == 0);
+        mdg_tc_destroy(linger);
+        if (loop)
+            xp_io_destroy(loop);
+    }
     free(log_text);
     log_text = NULL;
     CHECK(mdg_test_read_log(g_log, &log_text) == 0);

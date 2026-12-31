@@ -53,12 +53,18 @@ and `regionq` are linked PRIVATE.
   `mdg_acceptor.[ch]` (raw listen sockets + acceptor thread in worker mode,
   handing accepted sockets to workers via `mdg_worker_post_open`),
   `mdg_worker.[ch]` (worker thread owning an `xp_io` loop, plain SPSC mailbox
-  rings for `CONN_OPEN`/control/delivery/state close events, local connection
-  table, `xp_io_adopt_stream` adoption, read-discard/EOF close, serialized
-  delivery callback, stale-connection dropping, stats), `mdg_state_owner.[ch]`
+  rings for `CONN_OPEN`/control/delivery/state events, dedicated wakeable
+  `bind_resp_ring` for the bounded bind wait, local connection table,
+  `xp_io_adopt_stream` adoption; with `mdg_worker_configure_xm` the adopted
+  connection runs the real XmppConnection TLS/STARTTLS/SASL-SCRAM/stream/bind
+  transport adapted from direct `mdg_conn` with thread-safe `xa_db` secret
+  lookup; without configure_xm the raw read-discard fallback remains for unit
+  tests; delivery sends via `xm_send_stanza` when configured and serialized
+  callback otherwise; stale-connection dropping, stats), `mdg_state_owner.[ch]`
   (wakeable state-owner/control loop, worker ring draining, cross-thread
   request-stop via flag+`xp_io_wake`, `MDG_WM_DELIVERY` dispatch through
-  `mdg_state_owner_queue_out`), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
+  `mdg_state_owner_queue_out`, connection-ownership table routing opaque
+  conn-id tokens to workers/users), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
   `mdg_wm` envelopes for `CONN_OPEN`/`CONN_READY`/`STANZA`/`CONN_CLOSE`/`BIND_REQ`/
   `BIND_RESP`/`DELIVERY`/`DRAIN_START`/`STOP` with opaque `uint64_t` connection
   ids, worker index, strict size/offset/count validation, socket-take and
@@ -107,7 +113,7 @@ and `regionq` are linked PRIVATE.
   preference-gated two-account archiving in one write transaction, offline
   store including hidden denied rows and bounded offline delivery step), `mdg_router.[ch]` (pure IQ routing/error rules,
   `MDG_ROUTE_SERVER`; forwarded/error stanzas build in a per-result arena
-  capped at 1 MiB and freed by `mdg_router_result_free`), `mdg_server.[ch]` (listeners, transport-owned `mdg_conn` connections registered under generated opaque tokens in the direct `mdg_delivery_sink`; state/session handlers still run inline on the single thread, with all `mdg_out`/router result delivery going through the sink; in `workers=1` direct mode one caller-thread loop as before, in `workers>=2` mailbox mode an acceptor thread hands raw sockets to N worker threads on their own `xp_io` loops and the caller thread runs the wakeable state-owner/control loop with the stop handler; Phase 3.3 worker transport currently adopts/reads/discards/closes raw TCP connections and reports CONN_CLOSE state events - TLS/SASL/bind/session/stanza handling and end-to-end delivery are completed in Tasks 3.4/3.5; transport
+  capped at 1 MiB and freed by `mdg_router_result_free`), `mdg_server.[ch]` (listeners, transport-owned `mdg_conn` connections registered under generated opaque tokens in the direct `mdg_delivery_sink`; state/session handlers still run inline on the single thread, with all `mdg_out`/router result delivery going through the sink; in `workers=1` direct mode one caller-thread loop as before, in `workers>=2` mailbox mode an acceptor thread hands raw sockets to N worker threads on their own `xp_io` loops and the caller thread runs the wakeable state-owner/control loop with the stop handler; workers run real TLS/STARTTLS, SASL/SCRAM lookup, stream/bind and close; state owner handles BIND_REQ on its thread (registry bind/supersede/old-worker CONN_CLOSE), binds reply on the worker's dedicated wakeable response ring, activates sessions on CONN_READY, cleans up sessions/MUC/presence on CONN_CLOSE; worker stanza handling is still dropped and deferred to Phase 3.5, state timers to 3.6; transport
   glue, message/presence/roster dispatch, session-end presence, bounded
   offline drain, drain/shutdown, XmppConnection staging that grows from 4 KiB
   to 64 KiB on demand; receive buffer grows from 4 KiB to 16 KiB on demand and
@@ -152,13 +158,18 @@ and `regionq` are linked PRIVATE.
   delivery-batch freeze/refcount/ASan poison, one-worker mailbox lifecycle
   (open/adopt/delivery/stale-drop/EOF close/state event/wake/stop; the
   one-mailbox-worker path is exercised directly via mdg_state_owner_create(1,
-  ...)+mdg_worker_create(0,...), independent of the server workers config) and
-  backpressure, and forced arena allocation
+  ...)+mdg_worker_create(0,...), independent of the server workers config),
+  worker bind wait timeout/stale/out-of-order responses, and backpressure, and
+  forced arena allocation
   failures via the test-only `mdg_sg_test_fail_arena_alloc_after` and
   `mdg_wm_test_fail_alloc_after` hooks (`MDG_TEST_HOOKS` only; absent from
   production builds).
   Integration tests spawn `madrigald` over loopback with temp auth +
-  `madrigal_db` databases and the cert fixtures.
+  `madrigal_db` databases and the cert fixtures; `mdg_workers_it` additionally
+  runs `workers = 2` with real TLS/STARTTLS/SCRAM/bind login, resource
+  conflict/supersede close, clean session reuse and bad-client error paths
+  (full stanza tests stay in the `workers = 1` direct integration suites until
+  Phase 3.5).
 - **Config (`key = value`, `--config PATH` required, no default paths):**
   required `domain` and `auth_db`; the server also requires `cert`, `key`, `ca`
   and `madrigal_db` (persistence DB path opened via

@@ -666,6 +666,123 @@ static void test_mailbox_backpressure(void)
     mdg_state_owner_destroy(owner);
 }
 
+typedef struct {
+    mdg_worker *worker;
+    mdg_conn_id conn_id;
+    uint32_t request_id;
+    int mode; /* 0 = consume only (timeout), 1 = stale then correct */
+    int saw_request;
+} bind_helper;
+
+static void bind_helper_main(void *arg)
+{
+    bind_helper *h = (bind_helper *)arg;
+    rq_arena *arena = NULL;
+    int tries;
+
+    for (tries = 0; tries < 2000; tries++) {
+        arena = mdg_worker_take_state_arena(h->worker);
+        if (arena)
+            break;
+        mdg_thread_sleep_ms(1);
+    }
+    if (!arena)
+        return;
+    {
+        mdg_wm *msg = (mdg_wm *)rq_root(arena);
+
+        if (msg && mdg_wm_validate(msg, rq_used(arena)) == MDG_WM_OK &&
+            msg->hdr.kind == MDG_WM_BIND_REQ) {
+            h->saw_request = 1;
+            h->conn_id = msg->hdr.conn;
+            h->request_id = mdg_wm_bind_req_request_id(msg);
+            if (h->mode == 1) {
+                /* Stale request id, then wrong connection id, then match. */
+                CHECK(mdg_worker_post_bind_resp(
+                          h->worker, h->conn_id, MDG_WM_BIND_OK,
+                          "stale@example.test/x", h->request_id + 1) == 0);
+                CHECK(mdg_worker_post_bind_resp(
+                          h->worker, h->conn_id + 1, MDG_WM_BIND_OK,
+                          "wrong@example.test/x", h->request_id) == 0);
+                CHECK(mdg_worker_post_bind_resp(
+                          h->worker, h->conn_id, MDG_WM_BIND_OK,
+                          "alice@example.test/phone", h->request_id) == 0);
+            }
+        }
+    }
+    rq_arena_destroy(arena);
+}
+
+static void test_bind_wait_timeout_and_stale(void)
+{
+    xp_io *state_loop = xp_io_create();
+    mdg_worker *worker;
+    bind_helper helper;
+    mdg_thread_handle th;
+    mdg_worker_stats stats;
+    char jid[128];
+
+    CHECK(state_loop != NULL);
+    if (!state_loop)
+        return;
+    worker = mdg_worker_create(0, state_loop, NULL, NULL);
+    CHECK(worker != NULL);
+    if (!worker) {
+        xp_io_destroy(state_loop);
+        return;
+    }
+    mdg_worker_set_bind_timeout_ms(worker, 100);
+
+    /* Timeout: helper consumes the request but never replies. */
+    memset(&helper, 0, sizeof helper);
+    helper.worker = worker;
+    helper.mode = 0;
+    CHECK(mdg_thread_start(&th, bind_helper_main, &helper) == 0);
+    jid[0] = '\0';
+    CHECK(mdg_worker_bind_request(worker, 77, "alice", "phone", jid,
+                                  sizeof jid) ==
+          MDG_WM_BIND_RESOURCE_CONSTRAINT);
+    mdg_thread_join(th);
+    CHECK(helper.saw_request == 1);
+    CHECK(helper.conn_id == 77);
+    CHECK(jid[0] == '\0');
+    mdg_worker_get_stats(worker, &stats);
+    CHECK(stats.bind_requests == 1);
+    CHECK(stats.bind_timeouts == 1);
+    CHECK(stats.bind_stale_replies == 0);
+
+    /* Out-of-order/stale responses are skipped until the matching id. */
+    memset(&helper, 0, sizeof helper);
+    helper.worker = worker;
+    helper.mode = 1;
+    CHECK(mdg_thread_start(&th, bind_helper_main, &helper) == 0);
+    jid[0] = '\0';
+    CHECK(mdg_worker_bind_request(worker, 78, "alice", "phone", jid,
+                                  sizeof jid) == MDG_WM_BIND_OK);
+    mdg_thread_join(th);
+    CHECK(helper.saw_request == 1);
+    CHECK(helper.conn_id == 78);
+    CHECK(helper.request_id != 0);
+    CHECK(strcmp(jid, "alice@example.test/phone") == 0);
+    mdg_worker_get_stats(worker, &stats);
+    CHECK(stats.bind_requests == 2);
+    CHECK(stats.bind_timeouts == 1);
+    CHECK(stats.bind_stale_replies == 2);
+
+    /* Small jid buffer reports resource constraint without leaking. */
+    mdg_worker_set_bind_timeout_ms(worker, 100);
+    memset(&helper, 0, sizeof helper);
+    helper.worker = worker;
+    helper.mode = 1;
+    CHECK(mdg_thread_start(&th, bind_helper_main, &helper) == 0);
+    CHECK(mdg_worker_bind_request(worker, 79, "alice", "phone", jid, 4) ==
+          MDG_WM_BIND_RESOURCE_CONSTRAINT);
+    mdg_thread_join(th);
+
+    mdg_worker_destroy(worker);
+    xp_io_destroy(state_loop);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0 || rq_global_init() != 0) {
@@ -676,6 +793,7 @@ int main(void)
     test_delivery_batch();
     test_worker_mailbox_lifecycle();
     test_mailbox_backpressure();
+    test_bind_wait_timeout_and_stale();
     rq_global_cleanup();
     xp_io_global_cleanup();
     if (g_failures != 0) {

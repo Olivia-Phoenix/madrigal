@@ -149,15 +149,15 @@ typedef struct mdg_wm_bind_req {
     uint32_t authcid_len;  /* bytes excluding NUL; nonzero */
     uint32_t resource_off; /* 0 when resource_len == 0 */
     uint32_t resource_len; /* 0 means no requested resource */
-    uint32_t flags;
-    uint32_t reserved;
+    uint32_t flags;        /* must be 0 */
+    uint32_t request_id;   /* worker-chosen bind correlation id */
 } mdg_wm_bind_req;
 
 typedef struct mdg_wm_bind_resp {
-    uint32_t status; /* mdg_wm_bind_status */
+    uint32_t status;     /* mdg_wm_bind_status */
     uint32_t jid_off;
     uint32_t jid_len;
-    uint32_t flags;
+    uint32_t request_id; /* echoes the request's request_id */
 } mdg_wm_bind_resp;
 
 /* One queued delivery target inside a frozen delivery shared arena. */
@@ -220,11 +220,22 @@ mdg_wm_status mdg_wm_conn_close_create(struct rq_arena *arena, uint32_t worker,
 mdg_wm_status mdg_wm_bind_req_create(struct rq_arena *arena, uint32_t worker,
                                      mdg_conn_id conn, const char *authcid,
                                      const char *resource, mdg_wm **out);
+/* Same as mdg_wm_bind_req_create with a nonzero correlation id. */
+mdg_wm_status mdg_wm_bind_req_create_id(struct rq_arena *arena,
+                                        uint32_t worker, mdg_conn_id conn,
+                                        const char *authcid,
+                                        const char *resource,
+                                        uint32_t request_id, mdg_wm **out);
 /* jid is required (non-empty) only when status == MDG_WM_BIND_OK. */
 mdg_wm_status mdg_wm_bind_resp_create(struct rq_arena *arena, uint32_t worker,
                                       mdg_conn_id conn,
                                       mdg_wm_bind_status status,
                                       const char *jid, mdg_wm **out);
+mdg_wm_status mdg_wm_bind_resp_create_id(struct rq_arena *arena,
+                                         uint32_t worker, mdg_conn_id conn,
+                                         mdg_wm_bind_status status,
+                                         const char *jid,
+                                         uint32_t request_id, mdg_wm **out);
 /* shared is retained by the returned message (caller keeps its own ref);
  * items_off/items_count are validated against the frozen shared arena. */
 mdg_wm_status mdg_wm_delivery_create(struct rq_arena *arena, uint32_t worker,
@@ -248,8 +259,10 @@ const sg_node *mdg_wm_stanza_root(const mdg_wm *msg);
 mdg_wm_close_reason mdg_wm_conn_close_reason(const mdg_wm *msg);
 const char *mdg_wm_bind_req_authcid(const mdg_wm *msg);
 const char *mdg_wm_bind_req_resource(const mdg_wm *msg);
+uint32_t mdg_wm_bind_req_request_id(const mdg_wm *msg);
 mdg_wm_bind_status mdg_wm_bind_resp_status(const mdg_wm *msg);
 const char *mdg_wm_bind_resp_jid(const mdg_wm *msg);
+uint32_t mdg_wm_bind_resp_request_id(const mdg_wm *msg);
 /* Returns the validated item array inside shared; *count_out receives the item
  * count (0 on failure). The pointer is valid while the shared arena lives. */
 const mdg_wm_delivery_item *mdg_wm_delivery_items(const mdg_wm *msg,

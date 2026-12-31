@@ -202,7 +202,7 @@ mdg_wm_status mdg_wm_validate(const mdg_wm *msg, size_t avail)
         uint32_t rlen = msg->u.bind_req.resource_len;
 
         if (msg->hdr.conn == MDG_WM_CONN_NONE ||
-            msg->u.bind_req.flags != 0 || msg->u.bind_req.reserved != 0 ||
+            msg->u.bind_req.flags != 0 ||
             !string_ok(msg, aoff, alen, 1) ||
             !string_ok(msg, roff, rlen, 0))
             return MDG_WM_ERR_INVALID;
@@ -227,8 +227,7 @@ mdg_wm_status mdg_wm_validate(const mdg_wm *msg, size_t avail)
         uint32_t jlen = msg->u.bind_resp.jid_len;
 
         if (msg->hdr.conn == MDG_WM_CONN_NONE ||
-            msg->u.bind_resp.status >= (uint32_t)MDG_WM_BIND_STATUS_COUNT ||
-            msg->u.bind_resp.flags != 0)
+            msg->u.bind_resp.status >= (uint32_t)MDG_WM_BIND_STATUS_COUNT)
             return MDG_WM_ERR_INVALID;
         if (msg->u.bind_resp.status == MDG_WM_BIND_OK) {
             if (!string_ok(msg, joff, jlen, 1) ||
@@ -351,9 +350,10 @@ mdg_wm_status mdg_wm_conn_close_create(rq_arena *arena, uint32_t worker,
     return finish_msg(msg, out);
 }
 
-mdg_wm_status mdg_wm_bind_req_create(rq_arena *arena, uint32_t worker,
-                                     mdg_conn_id conn, const char *authcid,
-                                     const char *resource, mdg_wm **out)
+mdg_wm_status mdg_wm_bind_req_create_id(rq_arena *arena, uint32_t worker,
+                                        mdg_conn_id conn, const char *authcid,
+                                        const char *resource,
+                                        uint32_t request_id, mdg_wm **out)
 {
     mdg_wm *msg = NULL;
     mdg_wm_status st;
@@ -383,6 +383,7 @@ mdg_wm_status mdg_wm_bind_req_create(rq_arena *arena, uint32_t worker,
     base = (unsigned char *)msg;
     msg->u.bind_req.authcid_off = (uint32_t)sizeof(mdg_wm);
     msg->u.bind_req.authcid_len = (uint32_t)alen;
+    msg->u.bind_req.request_id = request_id;
     memcpy(base + msg->u.bind_req.authcid_off, authcid, alen + 1);
     if (rlen) {
         msg->u.bind_req.resource_off =
@@ -393,10 +394,19 @@ mdg_wm_status mdg_wm_bind_req_create(rq_arena *arena, uint32_t worker,
     return finish_msg(msg, out);
 }
 
-mdg_wm_status mdg_wm_bind_resp_create(rq_arena *arena, uint32_t worker,
-                                      mdg_conn_id conn,
-                                      mdg_wm_bind_status status,
-                                      const char *jid, mdg_wm **out)
+mdg_wm_status mdg_wm_bind_req_create(rq_arena *arena, uint32_t worker,
+                                     mdg_conn_id conn, const char *authcid,
+                                     const char *resource, mdg_wm **out)
+{
+    return mdg_wm_bind_req_create_id(arena, worker, conn, authcid, resource, 0,
+                                     out);
+}
+
+mdg_wm_status mdg_wm_bind_resp_create_id(rq_arena *arena, uint32_t worker,
+                                         mdg_conn_id conn,
+                                         mdg_wm_bind_status status,
+                                         const char *jid,
+                                         uint32_t request_id, mdg_wm **out)
 {
     mdg_wm *msg = NULL;
     mdg_wm_status st;
@@ -425,12 +435,22 @@ mdg_wm_status mdg_wm_bind_resp_create(rq_arena *arena, uint32_t worker,
     if (st != MDG_WM_OK)
         return st;
     msg->u.bind_resp.status = (uint32_t)status;
+    msg->u.bind_resp.request_id = request_id;
     if (jlen) {
         msg->u.bind_resp.jid_off = (uint32_t)sizeof(mdg_wm);
         msg->u.bind_resp.jid_len = (uint32_t)jlen;
         memcpy((unsigned char *)msg + msg->u.bind_resp.jid_off, jid, jlen + 1);
     }
     return finish_msg(msg, out);
+}
+
+mdg_wm_status mdg_wm_bind_resp_create(rq_arena *arena, uint32_t worker,
+                                      mdg_conn_id conn,
+                                      mdg_wm_bind_status status,
+                                      const char *jid, mdg_wm **out)
+{
+    return mdg_wm_bind_resp_create_id(arena, worker, conn, status, jid, 0,
+                                      out);
 }
 
 mdg_wm_status mdg_wm_delivery_create(rq_arena *arena, uint32_t worker,
@@ -549,6 +569,13 @@ const char *mdg_wm_bind_req_resource(const mdg_wm *msg)
                       msg->u.bind_req.resource_len, 0);
 }
 
+uint32_t mdg_wm_bind_req_request_id(const mdg_wm *msg)
+{
+    if (!msg || msg->hdr.kind != MDG_WM_BIND_REQ)
+        return 0;
+    return msg->u.bind_req.request_id;
+}
+
 mdg_wm_bind_status mdg_wm_bind_resp_status(const mdg_wm *msg)
 {
     if (!msg || msg->hdr.kind != MDG_WM_BIND_RESP ||
@@ -564,6 +591,13 @@ const char *mdg_wm_bind_resp_jid(const mdg_wm *msg)
         return NULL;
     return string_ptr(msg, msg->u.bind_resp.jid_off,
                       msg->u.bind_resp.jid_len, 1);
+}
+
+uint32_t mdg_wm_bind_resp_request_id(const mdg_wm *msg)
+{
+    if (!msg || msg->hdr.kind != MDG_WM_BIND_RESP)
+        return 0;
+    return msg->u.bind_resp.request_id;
 }
 
 const mdg_wm_delivery_item *mdg_wm_delivery_items(const mdg_wm *msg,

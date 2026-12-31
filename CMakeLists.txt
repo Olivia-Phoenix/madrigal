@@ -286,7 +286,8 @@ if(MDG_BUILD_TESTS)
     add_test(NAME mdg_disco_it COMMAND test_mdg_disco_it)
 
     add_executable(test_mdg_workers_it tests/mdg_it_workers.c
-        tests/mdg_test_support.c tests/mdg_test_template.c)
+        tests/mdg_test_client.c tests/mdg_test_support.c
+        tests/mdg_test_template.c)
     target_link_libraries(test_mdg_workers_it PRIVATE madrigal_core
         xmpp_persistence xmppconnection xmpp_auth xmpp_platform xmpp_i18n
         op_hashtable)

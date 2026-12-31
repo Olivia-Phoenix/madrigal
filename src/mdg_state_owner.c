@@ -1,16 +1,25 @@
 #include "mdg_state_owner.h"
 
 #include "mdg_log.h"
+#include "op_hashtable.h"
 #include "xmpp_io.h"
 #include "xmpp_platform.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #define MDG_STATE_OWNER_COMPONENT "mdg_state"
+
+typedef struct mdg_state_conn_entry {
+    uint32_t worker;
+    uint32_t reserved;
+    void *user;
+} mdg_state_conn_entry;
 
 struct mdg_state_owner {
     uint32_t worker_count;
     mdg_worker *workers[MDG_DELIVERY_MAX_WORKERS];
+    void *conn_table; /* conn_id bytes -> mdg_state_conn_entry */
     xp_io *loop;
     mdg_state_event_fn on_event;
     void *ctx;
@@ -55,6 +64,13 @@ mdg_state_owner *mdg_state_owner_create(uint32_t worker_count,
         free(owner);
         return NULL;
     }
+    owner->conn_table = op_hashtable_create();
+    if (!owner->conn_table) {
+        xp_io_destroy(owner->loop);
+        xp_mutex_destroy(&owner->stop_mu);
+        free(owner);
+        return NULL;
+    }
     return owner;
 }
 
@@ -62,6 +78,8 @@ void mdg_state_owner_destroy(mdg_state_owner *owner)
 {
     if (!owner)
         return;
+    if (owner->conn_table)
+        op_hashtable_destroy(owner->conn_table);
     if (owner->loop)
         xp_io_destroy(owner->loop);
     xp_mutex_destroy(&owner->stop_mu);
@@ -213,4 +231,102 @@ int mdg_state_owner_queue_out(mdg_state_owner *owner, const mdg_out *out,
     }
     mdg_delivery_batch_release(&batch);
     return rc;
+}
+
+int mdg_state_owner_conn_register(mdg_state_owner *owner,
+                                  uint32_t worker_index, mdg_conn_id conn,
+                                  void *user)
+{
+    mdg_state_conn_entry entry;
+
+    if (!owner || !owner->conn_table || worker_index >= owner->worker_count ||
+        !owner->workers[worker_index] || conn == MDG_WM_CONN_NONE)
+        return -1;
+    memset(&entry, 0, sizeof entry);
+    entry.worker = worker_index;
+    entry.user = user;
+    return op_hashtable_add_b(owner->conn_table, &conn, sizeof conn, &entry,
+                              sizeof entry) == 0
+               ? 0
+               : -1;
+}
+
+int mdg_state_owner_conn_set_user(mdg_state_owner *owner, mdg_conn_id conn,
+                                  void *user)
+{
+    mdg_state_conn_entry entry;
+
+    if (!owner || !owner->conn_table || conn == MDG_WM_CONN_NONE)
+        return -1;
+    if (mdg_state_owner_conn_lookup(owner, conn, &entry.worker, &entry.user) !=
+        0)
+        return -1;
+    entry.reserved = 0;
+    entry.user = user;
+    return op_hashtable_add_b(owner->conn_table, &conn, sizeof conn, &entry,
+                              sizeof entry) == 0
+               ? 0
+               : -1;
+}
+
+int mdg_state_owner_conn_unregister(mdg_state_owner *owner, mdg_conn_id conn)
+{
+    if (!owner || !owner->conn_table || conn == MDG_WM_CONN_NONE)
+        return -1;
+    return op_hashtable_del_b(owner->conn_table, &conn, sizeof conn) == 0 ? 0
+                                                                         : -1;
+}
+
+int mdg_state_owner_conn_lookup(const mdg_state_owner *owner, mdg_conn_id conn,
+                                uint32_t *worker_out, void **user_out)
+{
+    void *value;
+    size_t vallen = 0;
+    mdg_state_conn_entry entry;
+
+    if (worker_out)
+        *worker_out = 0;
+    if (user_out)
+        *user_out = NULL;
+    if (!owner || !owner->conn_table || conn == MDG_WM_CONN_NONE)
+        return -1;
+    value = op_hashtable_get_key_b(owner->conn_table, &conn, sizeof conn,
+                                   &vallen);
+    if (!value || vallen != sizeof entry)
+        return -1;
+    memcpy(&entry, value, sizeof entry);
+    if (worker_out)
+        *worker_out = entry.worker;
+    if (user_out)
+        *user_out = entry.user;
+    return 0;
+}
+
+int mdg_state_owner_route_token(void *ctx, mdg_conn_token token,
+                                mdg_conn_id *conn_out, uint32_t *worker_out)
+{
+    mdg_state_owner *owner = (mdg_state_owner *)ctx;
+    mdg_conn_id conn = (mdg_conn_id)(uintptr_t)token;
+    uint32_t worker = 0;
+
+    if (conn_out)
+        *conn_out = MDG_WM_CONN_NONE;
+    if (worker_out)
+        *worker_out = 0;
+    if (!owner || !conn_out || !worker_out || conn == MDG_WM_CONN_NONE)
+        return 0;
+    if (mdg_state_owner_conn_lookup(owner, conn, &worker, NULL) != 0)
+        return 0;
+    if (worker >= owner->worker_count || !owner->workers[worker])
+        return 0;
+    *conn_out = conn;
+    *worker_out = worker;
+    return 1;
+}
+
+int mdg_state_owner_queue_out_routed(mdg_state_owner *owner,
+                                     const mdg_out *out)
+{
+    return mdg_state_owner_queue_out(owner, out,
+                                     mdg_state_owner_route_token, owner);
 }
