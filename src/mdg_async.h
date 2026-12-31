@@ -69,6 +69,11 @@ typedef struct mdg_async_callbacks {
                          const struct sp_node *root);
     /* Delivers one completion output through the frozen delivery path. */
     void (*deliver_out)(void *ctx, const mdg_out *out);
+    /* Appends roster pushes for owner_bare to out on the state-owner thread,
+     * skipping exclude_conn when not MDG_WM_CONN_NONE. Optional (may be NULL). */
+    int (*roster_push)(void *ctx, const char *owner_bare,
+                       const xmp_roster_item *item,
+                       mdg_conn_id exclude_conn, mdg_out *out);
 } mdg_async_callbacks;
 
 /* Creates the async service + consumer and the state-owner pending/deferred
@@ -113,6 +118,12 @@ void mdg_async_conn_dropped(mdg_async *a, mdg_conn_id conn);
 
 /* Completion-continuation delivery hook (state-owner thread). */
 void mdg_async_deliver_out(mdg_async *a, const mdg_out *out);
+
+/* Completion-continuation roster push hook (state-owner thread). Returns 0
+ * even when no callback is installed (no pushes). */
+int mdg_async_push_roster(mdg_async *a, const char *owner_bare,
+                          const xmp_roster_item *item,
+                          mdg_conn_id exclude_conn, mdg_out *out);
 
 size_t mdg_async_pending_count(const mdg_async *a);
 size_t mdg_async_deferred_count(const mdg_async *a, mdg_conn_id conn);

@@ -1162,6 +1162,761 @@ static void test_prefs_set_superseded_drops_output(void)
     mdg_test_remove_dir(g_dir);
 }
 
+static void send_roster_set(mdg_tc *tc, const char *id, const char *contact,
+                            const char *name, const char *sub,
+                            const char *const *groups, size_t group_count)
+{
+    sg_attr iq_attrs[2];
+    sg_attr item_attrs[3];
+    sg_node group_nodes[12];
+    sg_node item;
+    sg_node query;
+    sg_node iq;
+    size_t ac = 0;
+    size_t i;
+
+    CHECK(group_count <= 12);
+    if (group_count > 12)
+        return;
+    memset(item_attrs, 0, sizeof item_attrs);
+    item_attrs[ac].local = "jid";
+    item_attrs[ac].value = (char *)contact;
+    ac++;
+    if (name) {
+        item_attrs[ac].local = "name";
+        item_attrs[ac].value = (char *)name;
+        ac++;
+    }
+    if (sub) {
+        item_attrs[ac].local = "subscription";
+        item_attrs[ac].value = (char *)sub;
+        ac++;
+    }
+    memset(group_nodes, 0, sizeof group_nodes);
+    for (i = 0; i < group_count; i++) {
+        group_nodes[i].ns = "jabber:iq:roster";
+        group_nodes[i].local = "group";
+        group_nodes[i].text = groups[i];
+    }
+    memset(&item, 0, sizeof item);
+    item.ns = "jabber:iq:roster";
+    item.local = "item";
+    item.attrs = item_attrs;
+    item.attr_count = ac;
+    item.children = group_nodes;
+    item.child_count = group_count;
+    memset(&query, 0, sizeof query);
+    query.ns = "jabber:iq:roster";
+    query.local = "query";
+    query.children = &item;
+    query.child_count = 1;
+    memset(iq_attrs, 0, sizeof iq_attrs);
+    iq_attrs[0].local = "type";
+    iq_attrs[0].value = "set";
+    iq_attrs[1].local = "id";
+    iq_attrs[1].value = (char *)id;
+    memset(&iq, 0, sizeof iq);
+    iq.ns = "jabber:client";
+    iq.local = "iq";
+    iq.attrs = iq_attrs;
+    iq.attr_count = 2;
+    iq.children = &query;
+    iq.child_count = 1;
+    CHECK(mdg_tc_send_stanza(tc, &iq) == 0);
+}
+
+static void send_roster_get(mdg_tc *tc, const char *id)
+{
+    sg_attr iq_attrs[2];
+    sg_node query;
+    sg_node iq;
+
+    memset(&query, 0, sizeof query);
+    query.ns = "jabber:iq:roster";
+    query.local = "query";
+    memset(iq_attrs, 0, sizeof iq_attrs);
+    iq_attrs[0].local = "type";
+    iq_attrs[0].value = "get";
+    iq_attrs[1].local = "id";
+    iq_attrs[1].value = (char *)id;
+    memset(&iq, 0, sizeof iq);
+    iq.ns = "jabber:client";
+    iq.local = "iq";
+    iq.attrs = iq_attrs;
+    iq.attr_count = 2;
+    iq.children = &query;
+    iq.child_count = 1;
+    CHECK(mdg_tc_send_stanza(tc, &iq) == 0);
+}
+
+static int db_roster_snapshot(const char *owner, const char *contact,
+                              int *exists, char *name, size_t name_cap,
+                              char *sub, size_t sub_cap, int *ask,
+                              int *group_count)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int rc;
+
+    if (exists)
+        *exists = 0;
+    if (name && name_cap)
+        name[0] = '\0';
+    if (sub && sub_cap)
+        sub[0] = '\0';
+    if (ask)
+        *ask = 0;
+    if (group_count)
+        *group_count = 0;
+    rc = sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL);
+    if (rc != SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    rc = sqlite3_prepare_v2(
+        db,
+        "SELECT name, subscription, ask_subscribe FROM roster_items "
+        "WHERE owner=?1 AND contact=?2",
+        -1, &st, NULL);
+    if (rc != SQLITE_OK) {
+        sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, owner, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, contact, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        const unsigned char *n = sqlite3_column_text(st, 0);
+        const unsigned char *s = sqlite3_column_text(st, 1);
+
+        if (exists)
+            *exists = 1;
+        if (name && name_cap)
+            snprintf(name, name_cap, "%s", n ? (const char *)n : "");
+        if (sub && sub_cap)
+            snprintf(sub, sub_cap, "%s", s ? (const char *)s : "");
+        if (ask)
+            *ask = sqlite3_column_int(st, 2);
+    } else if (rc != SQLITE_DONE) {
+        sqlite3_finalize(st);
+        sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_finalize(st);
+    st = NULL;
+    rc = sqlite3_prepare_v2(db,
+                            "SELECT COUNT(*) FROM roster_groups "
+                            "WHERE owner=?1 AND contact=?2",
+                            -1, &st, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, owner, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, contact, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW && group_count)
+            *group_count = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return 0;
+}
+
+static void check_db_roster(const char *owner, const char *contact,
+                            int want_exists, const char *want_name,
+                            const char *want_sub, int want_ask,
+                            int want_groups)
+{
+    int exists = -1;
+    int ask = -1;
+    int groups = -1;
+    char name[64];
+    char sub[32];
+
+    CHECK(db_roster_snapshot(owner, contact, &exists, name, sizeof name, sub,
+                             sizeof sub, &ask, &groups) == 0);
+    CHECK(exists == want_exists);
+    if (!want_exists)
+        return;
+    if (want_name) {
+        CHECK_STR(name, want_name);
+    }
+    if (want_sub) {
+        CHECK_STR(sub, want_sub);
+    }
+    CHECK(ask == want_ask);
+    CHECK(groups == want_groups);
+}
+
+static int wait_db_roster_name(const char *owner, const char *contact,
+                               const char *want_name, int timeout_ms)
+{
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        int exists = 0;
+        char name[64];
+
+        if (db_roster_snapshot(owner, contact, &exists, name, sizeof name,
+                               NULL, 0, NULL, NULL) == 0 &&
+            exists && strcmp(name, want_name) == 0)
+            return 1;
+        if (xp_wall_ms() >= deadline)
+            return 0;
+        mdg_thread_sleep_ms(10);
+    }
+}
+
+static void expect_roster_result(mdg_tc *tc, const char *label,
+                                 const char *id, const char *resource)
+{
+    sp_node *s = collect_stanza(tc, label, 5000);
+    const sp_node *q;
+    char want_to[128];
+
+    if (!s)
+        return;
+    snprintf(want_to, sizeof want_to, "admin@example.test/%s", resource);
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "result") == 0);
+    CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    CHECK(mdg_sp_attr(s, "from") &&
+          strcmp(mdg_sp_attr(s, "from"), "admin@example.test") == 0);
+    CHECK(mdg_sp_attr(s, "to") && strcmp(mdg_sp_attr(s, "to"), want_to) == 0);
+    q = mdg_sp_child(s, "jabber:iq:roster", "query");
+    CHECK(q != NULL && q->child_count == 0);
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_roster_push(mdg_tc *tc, const char *label,
+                               const char *resource, const char *contact,
+                               const char *name, const char *sub,
+                               int want_groups)
+{
+    sp_node *s = collect_stanza(tc, label, 5000);
+    const sp_node *q;
+    const sp_node *item;
+    const char *gid;
+    const char *gfrom;
+    const char *gto;
+    char want_to[128];
+
+    if (!s)
+        return;
+    snprintf(want_to, sizeof want_to, "admin@example.test/%s", resource);
+    gid = mdg_sp_attr(s, "id");
+    gfrom = mdg_sp_attr(s, "from");
+    gto = mdg_sp_attr(s, "to");
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "set") == 0);
+    CHECK(gid && strncmp(gid, "mdg-roster-push-", 16) == 0);
+    CHECK_STR(gfrom, "admin@example.test");
+    CHECK_STR(gto, want_to);
+    q = mdg_sp_child(s, "jabber:iq:roster", "query");
+    CHECK(q != NULL);
+    item = q ? mdg_sp_child(q, "jabber:iq:roster", "item") : NULL;
+    CHECK(item != NULL);
+    if (item) {
+        CHECK(mdg_sp_attr(item, "jid") &&
+              strcmp(mdg_sp_attr(item, "jid"), contact) == 0);
+        if (name) {
+            CHECK(mdg_sp_attr(item, "name") &&
+                  strcmp(mdg_sp_attr(item, "name"), name) == 0);
+        } else {
+            CHECK(mdg_sp_attr(item, "name") == NULL);
+        }
+        CHECK(mdg_sp_attr(item, "subscription") &&
+              strcmp(mdg_sp_attr(item, "subscription"), sub) == 0);
+        CHECK(item->child_count == (size_t)want_groups);
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_roster_get_item(mdg_tc *tc, const char *label,
+                                   const char *id, const char *resource,
+                                   const char *contact, const char *name,
+                                   int want_groups)
+{
+    sp_node *s = collect_stanza(tc, label, 5000);
+    const sp_node *q;
+    const sp_node *item;
+    char want_to[128];
+
+    if (!s)
+        return;
+    snprintf(want_to, sizeof want_to, "admin@example.test/%s", resource);
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "result") == 0);
+    CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    CHECK(mdg_sp_attr(s, "from") &&
+          strcmp(mdg_sp_attr(s, "from"), "admin@example.test") == 0);
+    CHECK(mdg_sp_attr(s, "to") && strcmp(mdg_sp_attr(s, "to"), want_to) == 0);
+    q = mdg_sp_child(s, "jabber:iq:roster", "query");
+    CHECK(q != NULL);
+    item = q ? mdg_sp_child(q, "jabber:iq:roster", "item") : NULL;
+    CHECK(item != NULL);
+    if (item) {
+        CHECK(mdg_sp_attr(item, "jid") &&
+              strcmp(mdg_sp_attr(item, "jid"), contact) == 0);
+        CHECK(mdg_sp_attr(item, "name") &&
+              strcmp(mdg_sp_attr(item, "name"), name) == 0);
+        CHECK(item->child_count == (size_t)want_groups);
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_roster_error(mdg_tc *tc, const char *label,
+                                const char *id, const char *resource,
+                                const char *err_type, const char *condition)
+{
+    sp_node *s = collect_stanza(tc, label, 5000);
+    const sp_node *err;
+    const sp_node *cond;
+    const sp_node *q;
+    char want_to[128];
+
+    if (!s)
+        return;
+    snprintf(want_to, sizeof want_to, "admin@example.test/%s", resource);
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "error") == 0);
+    CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    CHECK(mdg_sp_attr(s, "from") &&
+          strcmp(mdg_sp_attr(s, "from"), "admin@example.test") == 0);
+    CHECK(mdg_sp_attr(s, "to") && strcmp(mdg_sp_attr(s, "to"), want_to) == 0);
+    err = mdg_sp_child(s, "jabber:client", "error");
+    CHECK(err != NULL);
+    if (err) {
+        CHECK(mdg_sp_attr(err, "type") &&
+              strcmp(mdg_sp_attr(err, "type"), err_type) == 0);
+        cond = mdg_sp_child(err, "urn:ietf:params:xml:ns:xmpp-stanzas",
+                            condition);
+        CHECK(cond != NULL);
+    }
+    q = mdg_sp_child(s, "jabber:iq:roster", "query");
+    CHECK(q != NULL);
+    mdg_tc_stanza_free(s);
+}
+
+static void test_roster_set_commit_before_emit(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    static const char *const groups[2] = { "Work", "Friends" };
+    static const char *const groups2[1] = { "NewGroup" };
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "roster_set", NULL, NULL) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            if (a && connect_login(a, port, "r1") == 0) {
+                send_roster_set(a, "rs1", "bob@example.test", "Bob", NULL,
+                                groups, 2);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                expect_no_stanza(a, "roster set held by gate", 150);
+                check_db_roster("admin@example.test", "bob@example.test",
+                                0, NULL, NULL, 0, 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_roster_result(a, "roster set result after release",
+                                     "rs1", "r1");
+                expect_roster_push(a, "roster set push after release", "r1",
+                                   "bob@example.test", "Bob", "none", 2);
+                check_db_roster("admin@example.test", "bob@example.test",
+                                1, "Bob", "none", 0, 2);
+
+                /* Retry identical set, then update replacing the groups. */
+                send_roster_set(a, "rs2", "bob@example.test", "Bob", NULL,
+                                groups, 2);
+                expect_roster_result(a, "roster retry result", "rs2", "r1");
+                expect_roster_push(a, "roster retry push", "r1",
+                                   "bob@example.test", "Bob", "none", 2);
+                check_db_roster("admin@example.test", "bob@example.test",
+                                1, "Bob", "none", 0, 2);
+
+                send_roster_set(a, "rs3", "bob@example.test", "Bob2", NULL,
+                                groups2, 1);
+                expect_roster_result(a, "roster update result", "rs3", "r1");
+                expect_roster_push(a, "roster update push", "r1",
+                                   "bob@example.test", "Bob2", "none", 1);
+                check_db_roster("admin@example.test", "bob@example.test",
+                                1, "Bob2", "none", 0, 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "roster commit before emit");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_roster_set_rollback_and_budget(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char *p = NULL;
+    static char longname[1025];
+    static char groupbufs[12][1025];
+    const char *groups12[12];
+    int j;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "roster_set", NULL, NULL) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            if (a && connect_login(a, port, "r1") == 0) {
+                p = gate_suffix(gate, "release");
+                CHECK(p && mdg_test_write_file(p, "1") == 0);
+                p = gate_suffix(gate, "fail");
+                CHECK(p && mdg_test_write_file(p, "1") == 0);
+                send_roster_set(a, "rb1", "bob@example.test", "Bob", NULL,
+                                NULL, 0);
+                expect_roster_error(a, "roster rollback error", "rb1", "r1",
+                                    "wait", "internal-server-error");
+                expect_no_stanza(a, "roster rollback no push", 150);
+                check_db_roster("admin@example.test", "bob@example.test",
+                                0, NULL, NULL, 0, 0);
+
+                p = gate_suffix(gate, "fail");
+                CHECK(p && remove(p) == 0);
+                memset(longname, 'n', 1024);
+                longname[1024] = '\0';
+                for (j = 0; j < 12; j++) {
+                    memset(groupbufs[j], 'a' + j, 1024);
+                    groupbufs[j][1024] = '\0';
+                    groups12[j] = groupbufs[j];
+                }
+                send_roster_set(a, "rb2", "bob@example.test", longname,
+                                NULL, groups12, 12);
+                expect_roster_error(a, "roster budget error", "rb2", "r1",
+                                    "wait", "resource-constraint");
+                expect_no_stanza(a, "roster budget no push", 150);
+                check_db_roster("admin@example.test", "bob@example.test",
+                                0, NULL, NULL, 0, 0);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "roster rollback budget");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_roster_set_timeout_late(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "roster_set", NULL, "500") ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b && connect_login(a, port, "r1") == 0 &&
+                connect_login(b, port, "r2") == 0) {
+                send_roster_set(a, "to1", "bob@example.test", "Bob", NULL,
+                                NULL, 0);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                expect_no_stanza(b, "roster no push before release", 150);
+                expect_roster_error(a, "roster timeout error", "to1", "r1",
+                                    "wait", "internal-server-error");
+                expect_no_stanza(a, "roster timeout single error", 150);
+                check_db_roster("admin@example.test", "bob@example.test",
+                                0, NULL, NULL, 0, 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_roster_push(b, "roster late push to r2", "r2",
+                                   "bob@example.test", "Bob", "none", 0);
+                CHECK(wait_db_roster_name("admin@example.test",
+                                          "bob@example.test", "Bob",
+                                          3000) == 1);
+                expect_no_stanza(a, "roster timeout late no duplicate", 150);
+                send_roster_get(a, "to2");
+                expect_roster_get_item(a, "roster get after timeout", "to2",
+                                       "r1", "bob@example.test", "Bob", 0);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "roster timeout late");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_roster_set_closed_and_superseded(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "roster_set", NULL, NULL) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b && connect_login(a, port, "r1") == 0 &&
+                connect_login(b, port, "r2") == 0) {
+                send_roster_set(a, "cl1", "bob@example.test", "Bob", NULL,
+                                NULL, 0);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                CHECK(mdg_tc_close(a) == 0);
+                (void)mdg_tc_pump(a, 100);
+                CHECK(mdg_test_wait_log(
+                          g_log, "write gate deferred event kind 3 conn 1",
+                          3000) == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_roster_push(b, "roster closed push to r2", "r2",
+                                   "bob@example.test", "Bob", "none", 0);
+                CHECK(wait_db_roster_name("admin@example.test",
+                                          "bob@example.test", "Bob",
+                                          3000) == 1);
+                CHECK(mdg_test_wait_log(
+                          g_log, "roster set completion suppressed", 3000) ==
+                      1);
+                CHECK(!log_contains("stored roster item bob@example.test "
+                                    "for admin@example.test"));
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "roster closed requester");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_roster_set_superseded_drops_output(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    mdg_tc *c = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char err[256];
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "roster_set", NULL, NULL) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            c = new_client(loop);
+            if (a && b && c && connect_login(a, port, "r1") == 0 &&
+                connect_login(b, port, "r2") == 0) {
+                uint64_t deadline;
+                int got_result = 0;
+                sp_node *s = NULL;
+
+                send_roster_set(a, "sp1", "carol@example.test", "Carol",
+                                NULL, NULL, 0);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                memset(err, 0, sizeof err);
+                CHECK(mdg_tc_connect(c, "127.0.0.1", port, "example.test",
+                                     "admin", "adminpw", "r1", err,
+                                     sizeof err) == 0);
+                deadline = xp_wall_ms() + 3000u;
+                while (xp_wall_ms() < deadline &&
+                       !(log_contains(
+                             "write gate deferred event kind 4") &&
+                         log_contains(
+                             "write gate detaching superseded connection")))
+                    (void)mdg_tc_pump(c, 2);
+                CHECK(log_contains("write gate deferred event kind 4"));
+                CHECK(log_contains(
+                    "write gate detaching superseded connection"));
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(mdg_tc_wait_ready(c, 5000) == 1);
+                CHECK(mdg_tc_wait_closed(a, 5000) == 1);
+                expect_roster_push(b, "roster superseded push to r2", "r2",
+                                   "carol@example.test", "Carol", "none", 0);
+                CHECK(mdg_test_wait_log(
+                          g_log, "roster set completion suppressed", 3000) ==
+                      1);
+                CHECK(wait_db_roster_name("admin@example.test",
+                                          "carol@example.test", "Carol",
+                                          3000) == 1);
+                while (mdg_tc_collect_stanza(a, 10, &s) == 1) {
+                    if (mdg_sp_attr(s, "id") &&
+                        strcmp(mdg_sp_attr(s, "id"), "sp1") == 0 &&
+                        mdg_sp_attr(s, "type") &&
+                        strcmp(mdg_sp_attr(s, "type"), "result") == 0)
+                        got_result = 1;
+                    mdg_tc_stanza_free(s);
+                    s = NULL;
+                }
+                CHECK(!got_result);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    mdg_tc_destroy(c);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "roster superseded requester");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_roster_remove_ordered_behind_set(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    static const char *const groups[1] = { "Work" };
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "roster_set", NULL, NULL) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b && connect_login(a, port, "r1") == 0 &&
+                connect_login(b, port, "r2") == 0) {
+                send_roster_set(a, "ord1", "bob@example.test", "New", NULL,
+                                groups, 1);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                send_roster_set(b, "ord2", "bob@example.test", NULL, "remove",
+                                NULL, 0);
+                expect_no_stanza(b, "remove held behind pending set", 150);
+                expect_no_stanza(a, "no set result before release", 100);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_roster_result(a, "ordered set result", "ord1", "r1");
+                expect_roster_push(a, "ordered set push", "r1",
+                                   "bob@example.test", "New", "none", 1);
+                expect_roster_push(b, "ordered B set push", "r2",
+                                   "bob@example.test", "New", "none", 1);
+                expect_roster_result(b, "ordered remove result", "ord2",
+                                     "r2");
+                expect_roster_push(a, "ordered A remove push", "r1",
+                                   "bob@example.test", NULL, "remove", 0);
+                expect_roster_push(b, "ordered B remove push", "r2",
+                                   "bob@example.test", NULL, "remove", 0);
+                check_db_roster("admin@example.test", "bob@example.test",
+                                0, NULL, NULL, 0, 0);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "roster remove ordered behind set");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -1174,6 +1929,12 @@ int main(void)
     test_prefs_set_timeout_late();
     test_prefs_set_closed_drops_output();
     test_prefs_set_superseded_drops_output();
+    test_roster_set_commit_before_emit();
+    test_roster_set_rollback_and_budget();
+    test_roster_set_timeout_late();
+    test_roster_set_closed_and_superseded();
+    test_roster_set_superseded_drops_output();
+    test_roster_remove_ordered_behind_set();
     test_direct_mode_not_gated();
     xp_io_global_cleanup();
     if (g_failures) {

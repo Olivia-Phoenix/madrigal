@@ -269,6 +269,8 @@ const mdg_async_op_desc *mdg_async_op_desc_for(mdg_async_kind kind)
         return &mdg_async_desc_roster_get;
     case MDG_ASYNC_KIND_MAM_PREFS_SET:
         return &mdg_async_desc_mam_prefs_set;
+    case MDG_ASYNC_KIND_ROSTER_SET:
+        return &mdg_async_desc_roster_set;
 #ifdef MDG_TEST_HOOKS
     case MDG_ASYNC_KIND_TEST_WRITE:
         return &g_test_write_desc;
@@ -1006,6 +1008,16 @@ void mdg_async_deliver_out(mdg_async *a, const mdg_out *out)
 {
     if (a && a->cb.deliver_out && out)
         a->cb.deliver_out(a->cb.ctx, out);
+}
+
+int mdg_async_push_roster(mdg_async *a, const char *owner_bare,
+                          const xmp_roster_item *item,
+                          mdg_conn_id exclude_conn, mdg_out *out)
+{
+    if (!a || !a->cb.roster_push)
+        return 0;
+    return a->cb.roster_push(a->cb.ctx, owner_bare, item, exclude_conn,
+                             out);
 }
 
 void mdg_async_conn_dropped(mdg_async *a, mdg_conn_id conn)

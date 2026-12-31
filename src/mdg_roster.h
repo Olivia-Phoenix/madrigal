@@ -71,4 +71,68 @@ int mdg_roster_push_item(mdg_roster *r, const char *owner_bare,
 int mdg_roster_measure_item(const xmp_roster_item *item);
 int mdg_roster_measure_query(const xmp_roster_items *items);
 
+/* Parsed/validated roster set item (pointers into the inbound stanza tree).
+ * is_remove is set for subscription='remove' (contact valid); async eligibility
+ * stays false for remove and malformed inputs. */
+typedef struct mdg_roster_set_input {
+    char contact[MDG_JID_MAX]; /* canonical bare JID */
+    const char *name;          /* NULL when absent/empty */
+    const char *groups[MDG_ROSTER_GROUPS_MAX];
+    size_t group_count;
+    int is_remove;
+} mdg_roster_set_input;
+
+enum {
+    MDG_ROSTER_SET_PARSE_OK = 0,
+    MDG_ROSTER_SET_PARSE_NEEDS_ONE_ITEM,
+    MDG_ROSTER_SET_PARSE_CHILD_NOT_ITEM,
+    MDG_ROSTER_SET_PARSE_MISSING_JID,
+    MDG_ROSTER_SET_PARSE_BAD_JID,
+    MDG_ROSTER_SET_PARSE_ASK_FORBIDDEN,
+    MDG_ROSTER_SET_PARSE_SUB_FORBIDDEN,
+    MDG_ROSTER_SET_PARSE_NAME_TOO_LONG,
+    MDG_ROSTER_SET_PARSE_ITEM_INVALID,
+    MDG_ROSTER_SET_PARSE_GROUP_INVALID,
+    MDG_ROSTER_SET_PARSE_TOO_MANY_GROUPS
+};
+
+/* Shared validation/parse for roster set items; returns a parse enum and on
+ * OK fills out (contact/name/groups pointers into the parsed tree). */
+int mdg_roster_parse_set(const sp_node *query, mdg_roster_set_input *out);
+const char *mdg_roster_set_parse_reason(int parse_rc);
+
+/* True only for an IQ set with exactly one roster query, one non-remove valid
+ * item; malformed/remove roster sets stay on the synchronous handler. */
+int mdg_roster_is_async_set(const sp_node *root);
+
+/* Shared roster-set transaction outcome (also carried in the async response
+ * header). */
+enum mdg_roster_set_outcome {
+    MDG_ROSTER_SET_OUTCOME_OK = 0,
+    MDG_ROSTER_SET_OUTCOME_STORE_FAILED = 1,
+    MDG_ROSTER_SET_OUTCOME_ITEM_BUDGET = 2,
+    MDG_ROSTER_SET_OUTCOME_ITEM_ERROR = 3,
+    MDG_ROSTER_SET_OUTCOME_LIST_FAILED = 4,
+    MDG_ROSTER_SET_OUTCOME_QUERY_BUDGET = 5,
+    MDG_ROSTER_SET_OUTCOME_QUERY_ERROR = 6
+};
+
+/* Shared sync/async transaction step: xmp_roster_set + item/query budget
+ * checks and list read. Returns a mdg_roster_set_outcome value. stored_out is
+ * zeroed on entry and owns the returned stored item whenever xmp_roster_set
+ * succeeded (caller frees even on budget/query failures so async can pack
+ * the DTO). list_fits_out receives the last budget fit (1/0/-1; 1 if none). */
+int mdg_roster_set_txn(xmp_txn *tx, const char *owner, const char *contact,
+                       const char *name, const char *const *groups,
+                       size_t group_count, xmp_roster_item *stored_out,
+                       int *list_fits_out, xmp_error *err);
+
+/* Like mdg_roster_push_item, but skips the active session whose opaque conn
+ * token equals exclude_token (MDG_CONN_TOKEN_NONE includes all). */
+int mdg_roster_push_item_filtered(mdg_roster *r, const char *owner_bare,
+                                  const xmp_roster_item *item,
+                                  const char *remove_contact,
+                                  mdg_conn_token exclude_token,
+                                  mdg_out *out);
+
 #endif

@@ -441,6 +441,7 @@ typedef struct {
     const char *owner_bare;
     const xmp_roster_item *item;
     const char *remove_contact;
+    mdg_conn_token exclude_token;
     mdg_out *out;
     int failed;
 } push_visit_ctx;
@@ -449,6 +450,10 @@ static int push_visit(void *ctx, mdg_session *session)
 {
     push_visit_ctx *p = ctx;
 
+    if (p->exclude_token != MDG_CONN_TOKEN_NONE &&
+        session->conn == p->exclude_token) {
+        return 0;
+    }
     if (build_push_for_session(p->r, session, p->owner_bare, p->item,
                                p->remove_contact, p->out) != 0) {
         p->failed = 1;
@@ -457,10 +462,11 @@ static int push_visit(void *ctx, mdg_session *session)
     return 0;
 }
 
-static int push_to_owner_resources(mdg_roster *r, const char *owner_bare,
-                                   const xmp_roster_item *item,
-                                   const char *remove_contact,
-                                   mdg_out *out)
+static int push_to_owner_resources_ex(mdg_roster *r, const char *owner_bare,
+                                      const xmp_roster_item *item,
+                                      const char *remove_contact,
+                                      mdg_conn_token exclude_token,
+                                      mdg_out *out)
 {
     push_visit_ctx ctx;
 
@@ -468,6 +474,7 @@ static int push_to_owner_resources(mdg_roster *r, const char *owner_bare,
     ctx.owner_bare = owner_bare;
     ctx.item = item;
     ctx.remove_contact = remove_contact;
+    ctx.exclude_token = exclude_token;
     ctx.out = out;
     ctx.failed = 0;
     if (r->registry) {
@@ -475,6 +482,147 @@ static int push_to_owner_resources(mdg_roster *r, const char *owner_bare,
                                       &ctx);
     }
     return ctx.failed ? -1 : 0;
+}
+
+static int push_to_owner_resources(mdg_roster *r, const char *owner_bare,
+                                   const xmp_roster_item *item,
+                                   const char *remove_contact,
+                                   mdg_out *out)
+{
+    return push_to_owner_resources_ex(r, owner_bare, item, remove_contact,
+                                      MDG_CONN_TOKEN_NONE, out);
+}
+
+/* ---- shared roster set validation/parse ------------------------------- */
+
+const char *mdg_roster_set_parse_reason(int parse_rc)
+{
+    switch (parse_rc) {
+    case MDG_ROSTER_SET_PARSE_NEEDS_ONE_ITEM:
+        return "roster set needs one item";
+    case MDG_ROSTER_SET_PARSE_CHILD_NOT_ITEM:
+        return "roster set child is not an item";
+    case MDG_ROSTER_SET_PARSE_MISSING_JID:
+        return "roster item missing jid";
+    case MDG_ROSTER_SET_PARSE_BAD_JID:
+        return "roster item jid invalid";
+    case MDG_ROSTER_SET_PARSE_ASK_FORBIDDEN:
+        return "roster item ask forbidden";
+    case MDG_ROSTER_SET_PARSE_SUB_FORBIDDEN:
+        return "roster item subscription forbidden";
+    case MDG_ROSTER_SET_PARSE_NAME_TOO_LONG:
+        return "roster item name too long";
+    case MDG_ROSTER_SET_PARSE_ITEM_INVALID:
+        return "roster item invalid";
+    case MDG_ROSTER_SET_PARSE_GROUP_INVALID:
+        return "roster item group invalid";
+    case MDG_ROSTER_SET_PARSE_TOO_MANY_GROUPS:
+        return "too many groups";
+    default:
+        return "roster set malformed";
+    }
+}
+
+int mdg_roster_parse_set(const sp_node *query, mdg_roster_set_input *out)
+{
+    const sp_node *item;
+    const char *jid_attr;
+    const char *ask_attr;
+    const char *sub_attr;
+    const char *name_attr;
+    mdg_jid parsed;
+    size_t i;
+
+    if (!out)
+        return MDG_ROSTER_SET_PARSE_NEEDS_ONE_ITEM;
+    memset(out, 0, sizeof *out);
+    if (!query || query->child_count != 1 || !query->children)
+        return MDG_ROSTER_SET_PARSE_NEEDS_ONE_ITEM;
+    item = &query->children[0];
+    if (!item->local || strcmp(item->local, "item") != 0 || !item->ns ||
+        strcmp(item->ns, MDG_ROSTER_NS) != 0)
+        return MDG_ROSTER_SET_PARSE_CHILD_NOT_ITEM;
+    jid_attr = mdg_sp_attr(item, "jid");
+    if (!jid_attr)
+        return MDG_ROSTER_SET_PARSE_MISSING_JID;
+    if (mdg_jid_parse(jid_attr, &parsed) != MDG_JID_OK ||
+        !parsed.has_localpart || parsed.has_resource)
+        return MDG_ROSTER_SET_PARSE_BAD_JID;
+    memcpy(out->contact, parsed.bare, strlen(parsed.bare) + 1u);
+    ask_attr = mdg_sp_attr(item, "ask");
+    if (ask_attr)
+        return MDG_ROSTER_SET_PARSE_ASK_FORBIDDEN;
+    sub_attr = mdg_sp_attr(item, "subscription");
+    if (sub_attr && strcmp(sub_attr, "remove") != 0)
+        return MDG_ROSTER_SET_PARSE_SUB_FORBIDDEN;
+    if (sub_attr) {
+        out->is_remove = 1;
+        return MDG_ROSTER_SET_PARSE_OK;
+    }
+    name_attr = mdg_sp_attr(item, "name");
+    if (name_attr) {
+        if (name_attr[0] == '\0')
+            name_attr = NULL;
+        else if (strlen(name_attr) > MDG_ROSTER_NAME_MAX)
+            return MDG_ROSTER_SET_PARSE_NAME_TOO_LONG;
+    }
+    out->name = name_attr;
+    if (item->child_count > 0 && !item->children)
+        return MDG_ROSTER_SET_PARSE_ITEM_INVALID;
+    for (i = 0; i < item->child_count; i++) {
+        const sp_node *c = &item->children[i];
+        const char *cns = c->ns ? c->ns : "";
+        const char *clocal = c->local ? c->local : "";
+        const char *text;
+        size_t tlen;
+        size_t j;
+        int duplicate = 0;
+
+        if (strcmp(cns, MDG_ROSTER_NS) != 0 ||
+            strcmp(clocal, "group") != 0)
+            continue;
+        text = c->text ? c->text : "";
+        tlen = strlen(text);
+        if (tlen == 0 || tlen > MDG_ROSTER_GROUP_MAX)
+            return MDG_ROSTER_SET_PARSE_GROUP_INVALID;
+        for (j = 0; j < out->group_count; j++) {
+            if (strcmp(out->groups[j], text) == 0) {
+                duplicate = 1;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+        if (out->group_count >= MDG_ROSTER_GROUPS_MAX)
+            return MDG_ROSTER_SET_PARSE_TOO_MANY_GROUPS;
+        out->groups[out->group_count++] = text;
+    }
+    return MDG_ROSTER_SET_PARSE_OK;
+}
+
+int mdg_roster_is_async_set(const sp_node *root)
+{
+    const sp_node *query;
+    const char *type;
+    mdg_roster_set_input in;
+
+    if (!root || !root->local || strcmp(root->local, "iq") != 0)
+        return 0;
+    if (root->ns && strcmp(root->ns, MDG_ROSTER_CLIENT_NS) != 0)
+        return 0;
+    if (root->child_count != 1 || !root->children)
+        return 0;
+    type = mdg_sp_attr(root, "type");
+    if (!type || strcmp(type, "set") != 0)
+        return 0;
+    query = &root->children[0];
+    if (!query->ns || strcmp(query->ns, MDG_ROSTER_NS) != 0 ||
+        !query->local || strcmp(query->local, "query") != 0)
+        return 0;
+    if (mdg_roster_parse_set(query, &in) != MDG_ROSTER_SET_PARSE_OK ||
+        in.is_remove)
+        return 0;
+    return 1;
 }
 
 /* ---- handlers ---------------------------------------------------------- */
@@ -600,183 +748,133 @@ static int handle_remove(mdg_roster *r, const mdg_session *sender,
     return 0;
 }
 
+int mdg_roster_set_txn(xmp_txn *tx, const char *owner, const char *contact,
+                       const char *name, const char *const *groups,
+                       size_t group_count, xmp_roster_item *stored_out,
+                       int *list_fits_out, xmp_error *err)
+{
+    xmp_roster_items items;
+    xmp_status st;
+    int fits;
+
+    if (stored_out)
+        memset(stored_out, 0, sizeof *stored_out);
+    if (list_fits_out)
+        *list_fits_out = 1;
+    if (!tx || !owner || !contact || !stored_out) {
+        if (err) {
+            xmp_error_clear(err);
+            err->code = XMP_INVALID_ARGUMENT;
+        }
+        return MDG_ROSTER_SET_OUTCOME_STORE_FAILED;
+    }
+    st = xmp_roster_set(tx, owner, contact, name, groups, group_count,
+                        stored_out, err);
+    if (st != XMP_OK) {
+        xmp_roster_item_free(stored_out);
+        return MDG_ROSTER_SET_OUTCOME_STORE_FAILED;
+    }
+    fits = mdg_roster_measure_item(stored_out);
+    if (fits != 1) {
+        if (list_fits_out)
+            *list_fits_out = fits;
+        return fits == 0 ? MDG_ROSTER_SET_OUTCOME_ITEM_BUDGET
+                         : MDG_ROSTER_SET_OUTCOME_ITEM_ERROR;
+    }
+    memset(&items, 0, sizeof items);
+    st = xmp_roster_list(tx, owner, &items, err);
+    if (st != XMP_OK) {
+        xmp_roster_items_free(&items);
+        if (list_fits_out)
+            *list_fits_out = -1;
+        return MDG_ROSTER_SET_OUTCOME_LIST_FAILED;
+    }
+    fits = mdg_roster_measure_query(&items);
+    xmp_roster_items_free(&items);
+    if (list_fits_out)
+        *list_fits_out = fits;
+    if (fits != 1)
+        return fits == 0 ? MDG_ROSTER_SET_OUTCOME_QUERY_BUDGET
+                         : MDG_ROSTER_SET_OUTCOME_QUERY_ERROR;
+    return MDG_ROSTER_SET_OUTCOME_OK;
+}
+
 static int handle_set(mdg_roster *r, const mdg_session *sender,
                       const sp_node *root, const sp_node *query,
                       rq_arena *a, mdg_out *out)
 {
-    const sp_node *item;
-    const char *jid_attr;
-    const char *ask_attr;
-    const char *sub_attr;
-    const char *name_attr = NULL;
-    const char *groups[MDG_ROSTER_GROUPS_MAX];
-    size_t group_count = 0;
-    mdg_jid parsed;
-    const char *contact;
-    size_t i;
+    mdg_roster_set_input in;
+    int parse_rc;
     xmp_txn *tx = NULL;
     xmp_error err;
     xmp_roster_item stored;
-    xmp_roster_items items;
     xmp_status st;
     sg_node *result;
-    int fits;
+    int fits = 1;
+    int outcome;
 
-    if (query->child_count != 1 || !query->children) {
+    parse_rc = mdg_roster_parse_set(query, &in);
+    if (parse_rc != MDG_ROSTER_SET_PARSE_OK) {
         return fail_with_error(a, out, sender, root, "modify", "bad-request",
-                               "roster set needs one item");
+                               mdg_roster_set_parse_reason(parse_rc));
     }
-    item = &query->children[0];
-    if (!item->local || strcmp(item->local, "item") != 0 || !item->ns ||
-        strcmp(item->ns, MDG_ROSTER_NS) != 0) {
-        return fail_with_error(a, out, sender, root, "modify", "bad-request",
-                               "roster set child is not an item");
-    }
-    jid_attr = mdg_sp_attr(item, "jid");
-    if (!jid_attr) {
-        return fail_with_error(a, out, sender, root, "modify", "bad-request",
-                               "roster item missing jid");
-    }
-    if (mdg_jid_parse(jid_attr, &parsed) != MDG_JID_OK ||
-        !parsed.has_localpart || parsed.has_resource) {
-        return fail_with_error(a, out, sender, root, "modify", "bad-request",
-                               "roster item jid invalid");
-    }
-    ask_attr = mdg_sp_attr(item, "ask");
-    if (ask_attr) {
-        return fail_with_error(a, out, sender, root, "modify", "bad-request",
-                               "roster item ask forbidden");
-    }
-    sub_attr = mdg_sp_attr(item, "subscription");
-    if (sub_attr && strcmp(sub_attr, "remove") != 0) {
-        return fail_with_error(a, out, sender, root, "modify", "bad-request",
-                               "roster item subscription forbidden");
-    }
-    contact = parsed.bare;
-    if (sub_attr) {
+    if (in.is_remove) {
         if (r->presence != NULL) {
             return mdg_presence_roster_remove(r->presence, r, sender, root,
-                                              contact, out);
+                                              in.contact, out);
         }
-        return handle_remove(r, sender, root, contact, a, out);
-    }
-
-    name_attr = mdg_sp_attr(item, "name");
-    if (name_attr) {
-        if (name_attr[0] == '\0') {
-            name_attr = NULL;
-        } else if (strlen(name_attr) > MDG_ROSTER_NAME_MAX) {
-            return fail_with_error(a, out, sender, root, "modify", "bad-request",
-                                   "roster item name too long");
-        }
-    }
-
-    if (item->child_count > 0) {
-        if (!item->children) {
-            return fail_with_error(a, out, sender, root, "modify",
-                                   "bad-request", "roster item invalid");
-        }
-        for (i = 0; i < item->child_count; i++) {
-            const sp_node *c = &item->children[i];
-            const char *cns = c->ns ? c->ns : "";
-            const char *clocal = c->local ? c->local : "";
-            const char *text;
-            size_t tlen;
-            size_t j;
-            int duplicate = 0;
-
-            if (strcmp(cns, MDG_ROSTER_NS) != 0 ||
-                strcmp(clocal, "group") != 0) {
-                continue;
-            }
-            text = c->text ? c->text : "";
-            tlen = strlen(text);
-            if (tlen == 0 || tlen > MDG_ROSTER_GROUP_MAX) {
-                return fail_with_error(a, out, sender, root, "modify",
-                                       "bad-request",
-                                       "roster item group invalid");
-            }
-            for (j = 0; j < group_count; j++) {
-                if (strcmp(groups[j], text) == 0) {
-                    duplicate = 1;
-                    break;
-                }
-            }
-            if (duplicate) {
-                continue;
-            }
-            if (group_count >= MDG_ROSTER_GROUPS_MAX) {
-                return fail_with_error(a, out, sender, root, "modify",
-                                       "bad-request", "too many groups");
-            }
-            groups[group_count++] = text;
-        }
+        return handle_remove(r, sender, root, in.contact, a, out);
     }
 
     xmp_error_clear(&err);
     memset(&stored, 0, sizeof stored);
-    memset(&items, 0, sizeof items);
     st = xmp_write_begin(r->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         log_store_error("roster set begin", st);
         return fail_with_error(a, out, sender, root, "wait",
                                "internal-server-error", "roster write failed");
     }
-    st = xmp_roster_set(tx, sender->bare, contact, name_attr, groups,
-                        group_count, &stored, &err);
-    if (st != XMP_OK) {
+    outcome = mdg_roster_set_txn(tx, sender->bare, in.contact, in.name,
+                                 in.groups, in.group_count, &stored, &fits,
+                                 &err);
+    if (outcome != MDG_ROSTER_SET_OUTCOME_OK) {
         xmp_rollback(tx);
         xmp_roster_item_free(&stored);
-        log_store_error("roster set", st);
-        return fail_with_error(a, out, sender, root, "wait",
-                               "internal-server-error", "roster set failed");
-    }
-
-    fits = mdg_roster_measure_item(&stored);
-    if (fits != 1) {
-        if (fits == 0) {
-            xmp_rollback(tx);
-            xmp_roster_item_free(&stored);
+        switch (outcome) {
+        case MDG_ROSTER_SET_OUTCOME_STORE_FAILED:
+            log_store_error("roster set", err.code);
+            return fail_with_error(a, out, sender, root, "wait",
+                                   "internal-server-error",
+                                   "roster set failed");
+        case MDG_ROSTER_SET_OUTCOME_ITEM_BUDGET:
             return fail_with_error(a, out, sender, root, "wait",
                                    "resource-constraint",
                                    "roster item exceeds item budget");
-        }
-        xmp_rollback(tx);
-        xmp_roster_item_free(&stored);
-        mdg_log(MDG_LOG_ERROR, MDG_ROSTER_COMPONENT,
-                "roster item serialization failed for %s", sender->bare);
-        return fail_with_error(a, out, sender, root, "wait",
-                               "internal-server-error",
-                               "roster item serialization failed");
-    }
-
-    st = xmp_roster_list(tx, sender->bare, &items, &err);
-    if (st != XMP_OK) {
-        xmp_roster_items_free(&items);
-        xmp_rollback(tx);
-        xmp_roster_item_free(&stored);
-        log_store_error("roster list", st);
-        return fail_with_error(a, out, sender, root, "wait",
-                               "internal-server-error", "roster list failed");
-    }
-    fits = mdg_roster_measure_query(&items);
-    xmp_roster_items_free(&items);
-    if (fits != 1) {
-        if (fits == 0) {
-            xmp_rollback(tx);
-            xmp_roster_item_free(&stored);
+        case MDG_ROSTER_SET_OUTCOME_ITEM_ERROR:
+            mdg_log(MDG_LOG_ERROR, MDG_ROSTER_COMPONENT,
+                    "roster item serialization failed for %s", sender->bare);
+            return fail_with_error(a, out, sender, root, "wait",
+                                   "internal-server-error",
+                                   "roster item serialization failed");
+        case MDG_ROSTER_SET_OUTCOME_LIST_FAILED:
+            log_store_error("roster list", err.code);
+            return fail_with_error(a, out, sender, root, "wait",
+                                   "internal-server-error",
+                                   "roster list failed");
+        case MDG_ROSTER_SET_OUTCOME_QUERY_BUDGET:
             return fail_with_error(a, out, sender, root, "wait",
                                    "resource-constraint",
                                    "roster exceeds query budget");
+        case MDG_ROSTER_SET_OUTCOME_QUERY_ERROR:
+        default:
+            mdg_log(MDG_LOG_ERROR, MDG_ROSTER_COMPONENT,
+                    "roster query serialization failed for %s", sender->bare);
+            return fail_with_error(a, out, sender, root, "wait",
+                                   "internal-server-error",
+                                   "roster query serialization failed");
         }
-        xmp_rollback(tx);
-        xmp_roster_item_free(&stored);
-        mdg_log(MDG_LOG_ERROR, MDG_ROSTER_COMPONENT,
-                "roster query serialization failed for %s", sender->bare);
-        return fail_with_error(a, out, sender, root, "wait",
-                               "internal-server-error",
-                               "roster query serialization failed");
     }
+    (void)fits;
 
     st = xmp_commit(tx, &err);
     if (st != XMP_OK) {
@@ -804,7 +902,7 @@ static int handle_set(mdg_roster *r, const mdg_session *sender,
         return -1;
     }
     mdg_log(MDG_LOG_DEBUG, MDG_ROSTER_COMPONENT,
-            "stored roster item %s for %s", contact, sender->bare);
+            "stored roster item %s for %s", in.contact, sender->bare);
     xmp_roster_item_free(&stored);
     return 0;
 }
@@ -871,14 +969,25 @@ int mdg_roster_is_async_get(const sp_node *root)
     return 1;
 }
 
-int mdg_roster_push_item(mdg_roster *r, const char *owner_bare,
-                         const xmp_roster_item *item,
-                         const char *remove_contact, mdg_out *out)
+int mdg_roster_push_item_filtered(mdg_roster *r, const char *owner_bare,
+                                  const xmp_roster_item *item,
+                                  const char *remove_contact,
+                                  mdg_conn_token exclude_token,
+                                  mdg_out *out)
 {
     if (!r || !owner_bare || !out || (!item && !remove_contact)) {
         return -1;
     }
-    return push_to_owner_resources(r, owner_bare, item, remove_contact, out);
+    return push_to_owner_resources_ex(r, owner_bare, item, remove_contact,
+                                      exclude_token, out);
+}
+
+int mdg_roster_push_item(mdg_roster *r, const char *owner_bare,
+                         const xmp_roster_item *item,
+                         const char *remove_contact, mdg_out *out)
+{
+    return mdg_roster_push_item_filtered(r, owner_bare, item, remove_contact,
+                                         MDG_CONN_TOKEN_NONE, out);
 }
 
 int mdg_roster_measure_item(const xmp_roster_item *item)

@@ -25,6 +25,7 @@
 #include "mdg_presence.h"
 #include "mdg_registry.h"
 #include "mdg_roster.h"
+#include "mdg_roster_async.h"
 #include "mdg_router.h"
 #include "mdg_stanza.h"
 #include "mdg_state_owner.h"
@@ -1851,18 +1852,35 @@ static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
             }
         } else {
             int submitted = 0;
+            int handled = 0;
 
             if (srv->worker_mode && srv->async &&
-                be->sender_conn != MDG_WM_CONN_NONE &&
-                mdg_roster_is_async_get(root)) {
-                submitted = mdg_async_submit_roster_get(
-                    srv->async, be->sender_conn, session->serial,
-                    session->bare, session->full, root);
+                be->sender_conn != MDG_WM_CONN_NONE) {
+                if (mdg_roster_is_async_get(root)) {
+                    submitted = mdg_async_submit_roster_get(
+                        srv->async, be->sender_conn, session->serial,
+                        session->bare, session->full, root);
+                    if (submitted) {
+                        async_submitted = 1;
+                        rc = 0;
+                        handled = 1;
+                    }
+                } else if (mdg_roster_is_async_set(root)) {
+                    int set_submitted = 0;
+
+                    rc = mdg_roster_async_set(
+                        srv->async, be->sender_conn, session, root,
+                        &root->children[0], &rr, &set_submitted);
+                    handled = 1;
+                    if (rc == 0 && set_submitted)
+                        async_submitted = 1;
+                    if (rc != 0) {
+                        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                                "roster handling failed");
+                    }
+                }
             }
-            if (submitted) {
-                async_submitted = 1;
-                rc = 0;
-            } else {
+            if (!handled) {
                 rc = mdg_roster_handle(&srv->roster, session, root, &rr);
                 if (rc != 0) {
                     mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
@@ -1943,6 +1961,22 @@ static void mdg_server_async_deliver_out(void *ctx, const mdg_out *out)
     if (!srv || !srv->state_owner || !out)
         return;
     (void)mdg_state_owner_queue_out_routed(srv->state_owner, out);
+}
+
+static int mdg_server_async_roster_push(void *ctx, const char *owner_bare,
+                                        const xmp_roster_item *item,
+                                        mdg_conn_id exclude_conn,
+                                        mdg_out *out)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+    mdg_conn_token exclude = MDG_CONN_TOKEN_NONE;
+
+    if (!srv || !owner_bare || !item || !out)
+        return -1;
+    if (exclude_conn != MDG_WM_CONN_NONE)
+        exclude = (mdg_conn_token)(uintptr_t)exclude_conn;
+    return mdg_roster_push_item_filtered(&srv->roster, owner_bare, item, NULL,
+                                         exclude, out);
 }
 
 static void mdg_server_worker_stanza(mdg_server *srv, uint32_t worker_index,
@@ -2931,6 +2965,7 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
             acb.conn_current = mdg_server_async_conn_current;
             acb.replay_stanza = mdg_server_async_replay;
             acb.deliver_out = mdg_server_async_deliver_out;
+            acb.roster_push = mdg_server_async_roster_push;
             srv->async = mdg_async_create(
                 mdg_state_owner_loop(srv->state_owner), srv->store, &acb);
             if (!srv->async) {

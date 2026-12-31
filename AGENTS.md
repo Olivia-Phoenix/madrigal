@@ -101,12 +101,19 @@ and `regionq` are linked PRIVATE.
   length-prefixed string/bytes pack/unpack with overflow/truncation rejection
   and no partial put; `mdg_roster_async.[ch]` owns the roster-get descriptor
   and moved bounded response codec (same exported `mdg_async_roster_*`
-  wrappers, 128 KiB cap, over-budget marker); bounded per-connection
+  wrappers, 128 KiB cap, over-budget marker) plus the Task 4 non-remove roster
+  set descriptor and bounded request/response codec (request header + owner/
+  contact/name + <=64 groups; response header outcome/item_fits/query_fits +
+  stored item DTO; `MDG_ASYNC_ROSTER_SET_RESPONSE_CAP` 64 KiB; account key;
+  continuation result + active owner-session pushes via frozen delivery, with
+  expired/detached initiator output suppressed but other active resources
+  still pushed; timeout/detach/duplicate handling); bounded per-connection
   deferred-stanza FIFO (64 stanzas / 512 KiB) preserves exact per-connection
   response order; shutdown/destroy drops pending/deferred state and frees
   op_ctx without emitting replies. Production worker mode submits roster get
-  reads and MAM prefs set writes; remaining write handlers are still sync until
-  their tasks), `mdg_mam_async.[ch]` (Phase 4.3 Task 3 MAM prefs set async
+  reads, MAM prefs set writes and valid non-remove roster set writes; remove
+  and remaining write handlers are still sync until their tasks),
+  `mdg_mam_async.[ch]` (Phase 4.3 Task 3 MAM prefs set async
   descriptor + bounded mdg_aw codec: 16-byte request/response headers, owner
   JID, sorted/deduped always/never lists <=64 each, response cap
   `MDG_ASYNC_MAM_PREFS_RESPONSE_CAP` 128 KiB; exec is a write txn via shared
@@ -143,7 +150,12 @@ and `regionq` are linked PRIVATE.
   arena sized from `MDG_ROSTER_QUERY_XML_MAX` + overhead while exported
   helpers/presence pushes keep heap mode; `mdg_roster_is_async_get` identifies
   valid empty-query gets and `mdg_roster_build_result_a` builds the arena
-  result for the async continuation),
+  result for the async continuation; `mdg_roster_parse_set` shares exact
+  validation/reasons, `mdg_roster_is_async_set` identifies valid non-remove
+  sets while malformed/remove stay sync, `mdg_roster_set_txn` shares
+  `xmp_roster_set` + item/query budget checks + rollback outcome with sync,
+  and `mdg_roster_push_item_filtered` excludes a stale conn token when a
+  timed-out/detached initiator must not get pushes),
   `mdg_mam.[ch]` (XEP-0313 MAM handler for the requester's own archive:
   `query` search with `jabber:x:data` filters + RSM + `flip-page`, form
   discovery and archive-metadata `get`s, `<result>`/`<forwarded>`/`<delay>`
@@ -248,7 +260,8 @@ and `regionq` are linked PRIVATE.
   replay order, timeout and destroy cleanup; mailbox integration with
   `MDG_TEST_HOOKS`-only gate/timeout env hooks `MDG_TEST_ASYNC_GATE` file
   (`<gate>.reached`/`.release`/`.fail`), `MDG_TEST_ASYNC_GATE_OP` op selector
-  (`roster_get`/`test_write`/`mam_prefs_set`), `MDG_TEST_ASYNC_SYNTHETIC_WRITE` synthetic
+  (`roster_get`/`test_write`/`mam_prefs_set`/`roster_set`),
+  `MDG_TEST_ASYNC_SYNTHETIC_WRITE` synthetic
   write stanza trigger and `MDG_TEST_ASYNC_TIMEOUT_MS` proving
   no roster-get response before completion, strict pipelined request ordering
   plus other-connection responsiveness, error/timeout mapping with late
@@ -256,6 +269,14 @@ and `regionq` are linked PRIVATE.
   covers async prefs codec roundtrip/corrupt/oversize, gate rollback, budget
   precheck without a transaction, sync-vs-async byte-identical result,
   late-after-timeout/detach/duplicate/outcome mapping and op_ctx free once.
+  `mdg_roster` covers roster set codec roundtrip/corrupt/oversize, sync-vs-async
+  exact result/push XML equivalence and push IDs/order, item/query budget
+  rollback with unchanged DB/no push, failed completion mapping, expired/
+  detached late pushes to other resources, duplicate completion and idempotent
+  updates; `mdg_async_writes_it` covers roster set commit-before-emit, gate
+  rollback + budget error/no push, timeout once + late push to second resource,
+  closed/superseded suppression, remove ordered behind pending set and direct
+  workers=1 unchanged.
   Unit tests include arena ownership/round-trip, `mdg_out` heap/arena/shared
   mode separation, router arena cap/failure, worker message round-trip/corrupt
   bounds/arena failure/ASan poison checks, direct delivery-sink token mapping
@@ -369,7 +390,15 @@ and `regionq` are linked PRIVATE.
   transaction by serialization: item <= 8192 bytes (`MDG_ROSTER_ITEM_XML_MAX`)
   and full query <= 32768 bytes (`MDG_ROSTER_QUERY_XML_MAX`), else rollback +
   `wait`/`resource-constraint` with no pushes; store failures -> rollback +
-  `wait`/`internal-server-error`. A get whose stored query exceeds the query
+  `wait`/`internal-server-error`. In worker mode valid non-remove roster sets
+  route to `mdg_roster_async_set` (account key, shared parse/txn helpers,
+  response outcome + stored item DTO) while malformed sets and remove remain
+  on the sync handler protected by the global gate; async continuation emits
+  the exact sync result/pushes on commit, maps budget/store/commit failures to
+  the same errors with rollback/no pushes, suppresses initiator reply on
+  timeout/detach while still pushing committed changes to other active owner
+  resources, and maps submit failure to `wait`/`internal-server-error` without
+  DB/output. A get whose stored query exceeds the query
   budget (only reachable by out-of-band DB edits) returns
   `wait`/`internal-server-error` plus an error log, never a partial roster. On
   success emit result IQ first, then one push per active session whose `bare`
@@ -753,12 +782,13 @@ and `regionq` are linked PRIVATE.
   offending connection. Service/consumer destruction is ordered before state
   owner destruction and after workers join so no wake uses a dead loop.
   Transitional write invariant (Phase 4.3 Tasks 2-7): the service writer thread
-  now handles converted writes (first MAM prefs set) while the global write
-  gate blocks worker dispatch until pending writes complete; unconverted
-  synchronous writes still run on the state owner only in quiescent gate
-  intervals under the borrowed persistence handle's impl mutex. Never submit
-  an async WRITE concurrently with synchronous writes on that handle; later
-  tasks remove the remaining synchronous writes.
+  handles converted writes (MAM prefs set, non-remove roster set) while the
+  global write gate blocks worker dispatch until pending writes complete;
+  unconverted synchronous writes (including roster remove) still run on the
+  state owner only in quiescent gate intervals under the borrowed persistence
+  handle's impl mutex. Never submit an async WRITE concurrently with
+  synchronous writes on that handle; later tasks remove the remaining
+  synchronous writes.
 - **Roadmap/reference:** `../Research/2026-12-26-madrigal-skeleton-design.md`
   (base behavior spec and §11 roadmap); `../Research/2026-12-26-madrigal-roster-design.md`
   (roster store + roster IQ slice);
