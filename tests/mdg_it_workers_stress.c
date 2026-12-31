@@ -1,0 +1,549 @@
+#include "mdg_settings.h"
+#include "mdg_stanza.h"
+#include "mdg_test_client.h"
+#include "mdg_test_support.h"
+#include "mdg_test_template.h"
+#include "xmpp_auth_sqlite.h"
+#include "xmpp_i18n.h"
+#include "xmpp_io.h"
+#include "xmpp_platform.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                           \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
+            g_failures++;                                                     \
+        }                                                                     \
+    } while (0)
+
+#define STRESS_CLIENTS 6u
+
+static char g_dir[MDG_TEST_PATH_MAX];
+static char g_cfg[MDG_TEST_PATH_MAX];
+static char g_db[MDG_TEST_PATH_MAX];
+static char g_madrigal_db[MDG_TEST_PATH_MAX];
+static char g_log[MDG_TEST_PATH_MAX];
+
+static int seed_accounts(xa_db *db, void *ctx)
+{
+    char pw[MDG_RESOURCE_MAX];
+    xa_error err;
+    unsigned i;
+
+    (void)ctx;
+    if (xi_opaque_prepare("adminpw", pw, sizeof pw) != XI_OK)
+        return -1;
+    xa_error_clear(&err);
+    if (xa_bootstrap(db, "admin@example.test", pw, (int64_t)xp_wall_ms(),
+                     &err) != XA_OK) {
+        memset(pw, 0, sizeof pw);
+        return -1;
+    }
+    if (xi_opaque_prepare("userpw", pw, sizeof pw) != XI_OK) {
+        memset(pw, 0, sizeof pw);
+        return -1;
+    }
+    for (i = 1; i <= 5; i++) {
+        char jid[128];
+
+        snprintf(jid, sizeof jid, "user%u@example.test", i);
+        xa_error_clear(&err);
+        if (xa_account_create(db, "admin@example.test", jid, NULL, pw,
+                              (int64_t)xp_wall_ms(), &err) != XA_OK) {
+            memset(pw, 0, sizeof pw);
+            return -1;
+        }
+    }
+    memset(pw, 0, sizeof pw);
+    return 0;
+}
+
+static int setup_dirs(void)
+{
+    char ca_path[MDG_TEST_PATH_MAX + 16];
+    char cert_path[MDG_TEST_PATH_MAX + 16];
+    char key_path[MDG_TEST_PATH_MAX + 16];
+    char text[8192];
+    int n;
+
+    if (mdg_test_make_temp_dir(g_dir, sizeof g_dir) != 0)
+        return -1;
+    if (mdg_test_path_join(g_cfg, sizeof g_cfg, g_dir, "madrigal.conf") != 0 ||
+        mdg_test_path_join(g_db, sizeof g_db, g_dir, "auth.sqlite") != 0 ||
+        mdg_test_path_join(g_madrigal_db, sizeof g_madrigal_db, g_dir,
+                           "madrigal.sqlite") != 0 ||
+        mdg_test_path_join(g_log, sizeof g_log, g_dir, "server.log") != 0)
+        return -1;
+    snprintf(ca_path, sizeof ca_path, "%s/ca.pem", MDG_TEST_CERT_DIR);
+    snprintf(cert_path, sizeof cert_path, "%s/server.pem", MDG_TEST_CERT_DIR);
+    snprintf(key_path, sizeof key_path, "%s/server.key", MDG_TEST_CERT_DIR);
+    n = snprintf(text, sizeof text,
+                 "domain = example.test\n"
+                 "muc_domain = conference.example.test\n"
+                 "listen = 127.0.0.1:0\n"
+                 "cert = %s\n"
+                 "key = %s\n"
+                 "ca = %s\n"
+                 "auth_db = %s\n"
+                 "madrigal_db = %s\n"
+                 "log_level = info\n"
+                 "workers = 3\n",
+                 cert_path, key_path, ca_path, g_db, g_madrigal_db);
+    if (n < 0 || (size_t)n >= sizeof text ||
+        mdg_test_write_file(g_cfg, text) != 0)
+        return -1;
+    if (mdg_test_template_auth_copy("worker-stress-accounts", g_db,
+                                    seed_accounts, NULL) != 0)
+        return -1;
+    return 0;
+}
+
+static int parse_port_after(const char *text, const char *marker,
+                            unsigned *port)
+{
+    const char *p = strstr(text, marker);
+    unsigned v = 0;
+    int digits = 0;
+
+    if (!p)
+        return -1;
+    p += strlen(marker);
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10u + (unsigned)(*p - '0');
+        if (v > 65535u)
+            return -1;
+        p++;
+        digits++;
+    }
+    if (!digits)
+        return -1;
+    *port = v;
+    return 0;
+}
+
+static const char *attr_value(const sp_node *n, const char *local)
+{
+    size_t i;
+
+    if (!n)
+        return NULL;
+    for (i = 0; i < n->attr_count; i++) {
+        if (n->attrs[i].local && strcmp(n->attrs[i].local, local) == 0)
+            return n->attrs[i].value;
+    }
+    return NULL;
+}
+
+static const sp_node *sp_child(const sp_node *n, const char *ns,
+                               const char *local)
+{
+    size_t i;
+
+    if (!n)
+        return NULL;
+    for (i = 0; i < n->child_count; i++) {
+        const sp_node *c = &n->children[i];
+        const char *cns = c->ns ? c->ns : "";
+
+        if (strcmp(cns, ns ? ns : "") == 0 &&
+            c->local && strcmp(c->local, local) == 0)
+            return c;
+    }
+    return NULL;
+}
+
+static int send_xml(mdg_tc *tc, const char *xml)
+{
+    sp_node *sp = NULL;
+    sg_node *sg = NULL;
+    int ok = -1;
+
+    if (mdg_sp_parse_stanza(xml, strlen(xml), &sp) == MDG_SG_OK && sp &&
+        mdg_sg_from_sp(sp, NULL, &sg) == MDG_SG_OK && sg &&
+        mdg_tc_send_stanza(tc, sg) == 0)
+        ok = 0;
+    mdg_sp_free(sp);
+    mdg_sg_free(sg);
+    return ok;
+}
+
+static int pump_loop(mdg_tc *tc, int timeout_ms)
+{
+    return mdg_tc_pump(tc, timeout_ms);
+}
+
+static int wait_all_ready(mdg_tc **clients, size_t n, int timeout_ms)
+{
+    uint64_t deadline = xp_io_now_ms(NULL) + (uint64_t)timeout_ms;
+
+    for (;;) {
+        size_t i;
+        int all = 1;
+
+        for (i = 0; i < n; i++) {
+            if (!clients[i] || !mdg_tc_is_ready(clients[i])) {
+                all = 0;
+                if (!clients[i] || mdg_tc_is_closed(clients[i]) ||
+                    mdg_tc_had_error(clients[i]))
+                    return -1;
+            }
+        }
+        if (all)
+            return 1;
+        if (xp_io_now_ms(NULL) >= deadline)
+            return 0;
+        if (pump_loop(clients[0], 20) != 0)
+            return -1;
+    }
+}
+
+static int wait_all_closed(mdg_tc **clients, size_t n, int timeout_ms)
+{
+    uint64_t deadline = xp_io_now_ms(NULL) + (uint64_t)timeout_ms;
+
+    for (;;) {
+        size_t i;
+        int all = 1;
+
+        for (i = 0; i < n; i++) {
+            if (clients[i] && !mdg_tc_is_closed(clients[i])) {
+                all = 0;
+                break;
+            }
+        }
+        if (all)
+            return 1;
+        if (xp_io_now_ms(NULL) >= deadline)
+            return 0;
+        if (pump_loop(clients[0], 20) != 0)
+            return -1;
+    }
+}
+
+static sp_node *collect_matching(mdg_tc *tc, int timeout_ms,
+                                 int (*match)(const sp_node *, const char *),
+                                 const char *arg, int drain_quiet_ms)
+{
+    uint64_t deadline = xp_io_now_ms(NULL) + (uint64_t)timeout_ms;
+
+    for (;;) {
+        sp_node *s = NULL;
+        uint64_t now;
+        int wait;
+
+        if (match) {
+            int r = mdg_tc_collect_stanza(tc,
+                                          drain_quiet_ms > 0 ? drain_quiet_ms
+                                                             : 50,
+                                          &s);
+
+            if (r == 1 && s) {
+                if (match(s, arg))
+                    return s;
+                mdg_tc_stanza_free(s);
+                continue;
+            }
+            if (r == -1)
+                break;
+        }
+        now = xp_io_now_ms(NULL);
+        if (now >= deadline)
+            break;
+        wait = deadline - now > 50 ? 50 : (int)(deadline - now);
+        if (pump_loop(tc, wait) != 0)
+            break;
+    }
+    return NULL;
+}
+
+static int match_iq_id(const sp_node *s, const char *id)
+{
+    if (!s || !s->local || strcmp(s->local, "iq") != 0)
+        return 0;
+    return attr_value(s, "id") && strcmp(attr_value(s, "id"), id) == 0;
+}
+
+static int match_message_id(const sp_node *s, const char *id)
+{
+    if (!s || !s->local || strcmp(s->local, "message") != 0)
+        return 0;
+    return attr_value(s, "id") && strcmp(attr_value(s, "id"), id) == 0;
+}
+
+static int match_groupchat_body(const sp_node *s, const char *body)
+{
+    const sp_node *b;
+
+    if (!s || !s->local || strcmp(s->local, "message") != 0)
+        return 0;
+    if (!attr_value(s, "type") || strcmp(attr_value(s, "type"), "groupchat") != 0)
+        return 0;
+    b = sp_child(s, "jabber:client", "body");
+    if (!b)
+        b = sp_child(s, "", "body");
+    return b && b->text && strcmp(b->text, body) == 0;
+}
+
+static void drain_briefly(mdg_tc *tc, int quiet_ms)
+{
+    uint64_t deadline = xp_io_now_ms(NULL) + (uint64_t)quiet_ms;
+
+    while (xp_io_now_ms(NULL) < deadline) {
+        sp_node *s = NULL;
+        int r = mdg_tc_collect_stanza(tc, 20, &s);
+
+        if (r == 1 && s) {
+            mdg_tc_stanza_free(s);
+            deadline = xp_io_now_ms(NULL) + (uint64_t)quiet_ms;
+        } else if (r == -1 || r == 0) {
+            /* keep waiting until quiet window expires */
+        }
+    }
+}
+
+int main(void)
+{
+    const char *argv[] = { MDG_BINARY, "--config", g_cfg, NULL };
+    mdg_test_child child;
+    char *log_text = NULL;
+    unsigned port = 0;
+    xp_io *loop = NULL;
+    mdg_tc *clients[STRESS_CLIENTS];
+    const char *users[STRESS_CLIENTS] = { "admin", "user1", "user2",
+                                          "user3", "user4", "user5" };
+    const char *pws[STRESS_CLIENTS] = { "adminpw", "userpw", "userpw",
+                                        "userpw", "userpw", "userpw" };
+    char ca_path[MDG_TEST_PATH_MAX + 16];
+    char err[256];
+    char jids[STRESS_CLIENTS][128];
+    int exit_code = -1;
+    size_t i;
+    int round;
+    int rc;
+
+    memset(clients, 0, sizeof clients);
+    if (xp_io_global_init() != 0) {
+        fprintf(stderr, "FAIL: socket init failed\n");
+        return 1;
+    }
+    memset(&child, 0, sizeof child);
+    if (setup_dirs() != 0) {
+        fprintf(stderr, "FAIL: setup failed\n");
+        xp_io_global_cleanup();
+        return 1;
+    }
+    CHECK(mdg_test_spawn_bg(argv, g_log, &child) == 0);
+    if (mdg_test_wait_log(g_log, "listening on 127.0.0.1:", 10000) != 1) {
+        fprintf(stderr, "FAIL: server did not listen\n");
+        g_failures++;
+        goto cleanup;
+    }
+    CHECK(mdg_test_read_log(g_log, &log_text) == 0);
+    CHECK(log_text && parse_port_after(log_text, "listening on 127.0.0.1:",
+                                       &port) == 0);
+    if (port == 0) {
+        g_failures++;
+        goto cleanup;
+    }
+    loop = xp_io_create();
+    CHECK(loop != NULL);
+    if (!loop)
+        goto cleanup;
+    snprintf(ca_path, sizeof ca_path, "%s/ca.pem", MDG_TEST_CERT_DIR);
+    for (i = 0; i < STRESS_CLIENTS; i++) {
+        clients[i] = mdg_tc_create(loop, ca_path, err, sizeof err);
+        CHECK(clients[i] != NULL);
+        if (clients[i] &&
+            mdg_tc_connect(clients[i], "127.0.0.1", port, "example.test",
+                           users[i], pws[i], "stress", err, sizeof err) != 0) {
+            fprintf(stderr, "FAIL: connect %zu failed: %s\n", i, err);
+            g_failures++;
+        }
+    }
+    CHECK(wait_all_ready(clients, STRESS_CLIENTS, 15000) == 1);
+    for (i = 0; i < STRESS_CLIENTS; i++) {
+        const char *jid = clients[i] ? mdg_tc_jid(clients[i]) : NULL;
+
+        CHECK(jid != NULL);
+        if (jid) {
+            snprintf(jids[i], sizeof jids[i], "%s", jid);
+            CHECK(strstr(jids[i], "/stress") != NULL);
+        } else {
+            jids[i][0] = '\0';
+        }
+    }
+    if (g_failures)
+        goto close_clients;
+
+    /* Presence: each client sends initial available; assert an echo. */
+    for (i = 0; i < STRESS_CLIENTS; i++) {
+        char xml[128];
+        snprintf(xml, sizeof xml, "<presence id='p%u'/>", (unsigned)i);
+        CHECK(send_xml(clients[i], xml) == 0);
+    }
+    for (round = 0; round < 200; round++) {
+        size_t done = 0;
+
+        for (i = 0; i < STRESS_CLIENTS; i++) {
+            sp_node *s = NULL;
+            int r = mdg_tc_collect_stanza(clients[i], 10, &s);
+
+            if (r == 1 && s) {
+                mdg_tc_stanza_free(s);
+                done++;
+            }
+        }
+        if (done == STRESS_CLIENTS)
+            break;
+        (void)pump_loop(clients[0], 5);
+    }
+    /* Initial presence handled by server; state should remain healthy. */
+    for (i = 0; i < STRESS_CLIENTS; i++)
+        CHECK(mdg_tc_is_ready(clients[i]));
+
+    /* Routed messages: 3 pairs x 4 rounds each. */
+    for (round = 0; round < 4; round++) {
+        for (i = 0; i < 3; i++) {
+            size_t from = i * 2;
+            size_t to = i * 2 + 1;
+            char xml[512];
+
+            snprintf(xml, sizeof xml,
+                     "<message type='chat' id='m%u_%u' to='%s'>"
+                     "<body>stress-%u-%u</body></message>",
+                     (unsigned)from, (unsigned)round, jids[to],
+                     (unsigned)from, (unsigned)round);
+            CHECK(send_xml(clients[from], xml) == 0);
+        }
+        for (i = 0; i < STRESS_CLIENTS; i++)
+            CHECK(pump_loop(clients[0], 0) == 0);
+    }
+    for (i = 0; i < 3; i++) {
+        size_t from = i * 2;
+        size_t to = i * 2 + 1;
+
+        for (round = 0; round < 4; round++) {
+            char id[32];
+            sp_node *s;
+
+            snprintf(id, sizeof id, "m%u_%u", (unsigned)from,
+                     (unsigned)round);
+            s = collect_matching(clients[to], 8000, match_message_id, id, 50);
+            CHECK(s != NULL);
+            mdg_tc_stanza_free(s);
+        }
+    }
+    for (i = 0; i < STRESS_CLIENTS; i++)
+        CHECK(!mdg_tc_had_error(clients[i]));
+
+    /* MUC: clients 1..3 join a room, exchange a groupchat body. */
+    {
+        const char *room = "stressroom@conference.example.test";
+        sp_node *s;
+        char xml[512];
+
+        snprintf(xml, sizeof xml,
+                 "<presence id='j1' to='%s/n1'>"
+                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                 room);
+        CHECK(send_xml(clients[1], xml) == 0);
+        drain_briefly(clients[1], 120);
+        (void)s;
+        /* Instant unlock the newly created locked room. */
+        snprintf(xml, sizeof xml,
+                 "<iq type='set' id='inst1' to='%s'>"
+                 "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                 "<x xmlns='jabber:x:data' type='submit'/></query></iq>",
+                 room);
+        CHECK(send_xml(clients[1], xml) == 0);
+        for (round = 0; round < 100; round++) {
+            sp_node *i_ = NULL;
+            int r = mdg_tc_collect_stanza(clients[1], 30, &i_);
+
+            if (r == 1 && i_) {
+                int matched = match_iq_id(i_, "inst1");
+                mdg_tc_stanza_free(i_);
+                if (matched)
+                    break;
+            } else if (r == -1) {
+                break;
+            }
+        }
+        for (i = 2; i <= 3; i++) {
+            snprintf(xml, sizeof xml,
+                     "<presence id='j%u' to='%s/n%u'>"
+                     "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+                     (unsigned)i, room, (unsigned)i);
+            CHECK(send_xml(clients[i], xml) == 0);
+        }
+        for (i = 1; i <= 3; i++)
+            drain_briefly(clients[i], 120);
+        CHECK(send_xml(clients[1],
+                       "<message type='groupchat' id='g1' "
+                       "to='stressroom@conference.example.test'>"
+                       "<body>stress-hello</body></message>") == 0);
+        for (i = 1; i <= 3; i++) {
+            sp_node *got = collect_matching(clients[i], 5000,
+                                            match_groupchat_body,
+                                            "stress-hello", 50);
+            CHECK(got != NULL);
+            mdg_tc_stanza_free(got);
+        }
+    }
+
+close_clients:
+    for (i = 0; i < STRESS_CLIENTS; i++) {
+        if (clients[i] && mdg_tc_is_ready(clients[i]))
+            (void)mdg_tc_close(clients[i]);
+    }
+    if (loop) {
+        int closed = wait_all_closed(clients, STRESS_CLIENTS, 5000);
+
+        if (closed != 1)
+            g_failures++;
+    }
+    CHECK(mdg_test_child_stop(&child) == 0);
+    rc = mdg_test_wait_exit(&child, 5000, &exit_code);
+    CHECK(rc == 1);
+    CHECK(exit_code == 0);
+    free(log_text);
+    log_text = NULL;
+    CHECK(mdg_test_read_log(g_log, &log_text) == 0);
+    if (log_text) {
+        CHECK(strstr(log_text, "stopped") != NULL);
+        CHECK(strstr(log_text, "worker loop failed") == NULL);
+        CHECK(strstr(log_text, "mailbox full") == NULL);
+        CHECK(strstr(log_text, "dropping stanza") == NULL);
+        CHECK(strstr(log_text, "cannot send stanza") == NULL);
+        CHECK(strstr(log_text, " error ") == NULL);
+    }
+
+cleanup:
+    if (g_failures) {
+        char *dbg = NULL;
+
+        if (mdg_test_read_log(g_log, &dbg) == 0 && dbg)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", dbg);
+        free(dbg);
+    }
+    free(log_text);
+    for (i = 0; i < STRESS_CLIENTS; i++)
+        mdg_tc_destroy(clients[i]);
+    if (loop)
+        xp_io_destroy(loop);
+    mdg_test_child_cleanup(&child);
+    mdg_test_remove_dir(g_dir);
+    xp_io_global_cleanup();
+    if (g_failures != 0) {
+        fprintf(stderr, "%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    printf("mdg_it_workers_stress: all checks passed\n");
+    return 0;
+}

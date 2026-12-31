@@ -138,6 +138,7 @@ struct mdg_server {
     mdg_session **worker_drain_sessions;
     size_t worker_drain_count;
     size_t worker_drain_cap;
+    uint64_t worker_next_muc_sweep_ms;
     xm_tls *tls;
     xm_rng *rng;
     xp_io *loop;
@@ -1792,6 +1793,61 @@ static void mdg_server_worker_stanza(mdg_server *srv, uint32_t worker_index,
     mdg_server_dispatch_stanza(srv, session, root, &be);
 }
 
+static unsigned mdg_server_worker_muc_interval_ms(void)
+{
+#ifdef MDG_TEST_HOOKS
+    const char *v = getenv("MDG_TEST_MUC_SWEEP_MS");
+
+    if (v && v[0]) {
+        char *end = NULL;
+        unsigned long n = strtoul(v, &end, 10);
+
+        if (end && *end == '\0' && n >= 1 && n <= 3600000ul)
+            return (unsigned)n;
+    }
+#endif
+    return (unsigned)MDG_MUC_SWEEP_INTERVAL_MS;
+}
+
+/* State-owner timer tick: MUC locked-room sweep runs only on the state-owner
+ * thread in worker mode; outputs go through frozen delivery batches. */
+static void mdg_server_worker_tick(void *ctx, mdg_state_owner *owner)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+    uint64_t now;
+    uint64_t remaining;
+    unsigned ms;
+
+    if (!srv || !owner)
+        return;
+    now = xp_io_now_ms(NULL);
+    if (srv->worker_next_muc_sweep_ms == 0)
+        srv->worker_next_muc_sweep_ms =
+            now + mdg_server_worker_muc_interval_ms();
+    if (now >= srv->worker_next_muc_sweep_ms) {
+        mdg_out out;
+
+        memset(&out, 0, sizeof out);
+        if (mdg_muc_sweep(&srv->muc, (int64_t)xp_wall_ms(), &out) == 0) {
+            if (out.count > 0)
+                (void)mdg_state_owner_queue_out_routed(srv->state_owner,
+                                                       &out);
+        } else {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT, "muc sweep failed");
+        }
+        mdg_out_free(&out);
+        srv->worker_next_muc_sweep_ms =
+            now + mdg_server_worker_muc_interval_ms();
+    }
+    remaining = srv->worker_next_muc_sweep_ms > now
+                    ? srv->worker_next_muc_sweep_ms - now
+                    : 0;
+    ms = remaining > 0x7fffffffu ? 0x7fffffffu : (unsigned)remaining;
+    if (ms == 0)
+        ms = 1;
+    mdg_state_owner_set_tick_ms(owner, ms);
+}
+
 static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
                                     uint32_t worker_index,
                                     const mdg_wm *msg)
@@ -2455,6 +2511,12 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
             mdg_srv_set_err(err, err_cap, "cannot create state owner");
             goto fail;
         }
+        srv->worker_next_muc_sweep_ms =
+            xp_io_now_ms(NULL) + mdg_server_worker_muc_interval_ms();
+        mdg_state_owner_set_tick(srv->state_owner, mdg_server_worker_tick,
+                                 srv);
+        mdg_state_owner_set_tick_ms(srv->state_owner,
+                                    mdg_server_worker_muc_interval_ms());
         srv->workers = (mdg_worker **)calloc(srv->worker_count,
                                              sizeof *srv->workers);
         if (!srv->workers) {

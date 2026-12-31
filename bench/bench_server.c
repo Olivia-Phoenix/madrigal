@@ -124,7 +124,8 @@ static int run_cli(const char *jid, const char *password)
 
 static int setup_env(unsigned clients, unsigned login_batch, unsigned workers,
                      unsigned worker_clients, unsigned worker_recipients,
-                     unsigned *port_out, mdg_test_child *child)
+                     unsigned server_workers, unsigned *port_out,
+                     mdg_test_child *child)
 {
     char cert[MDG_TEST_PATH_MAX + 32];
     char key[MDG_TEST_PATH_MAX + 32];
@@ -157,8 +158,10 @@ static int setup_env(unsigned clients, unsigned login_batch, unsigned workers,
                  "auth_db = %s\n"
                  "madrigal_db = %s\n"
                  "db_sync = %s\n"
-                 "log_level = info\n",
-                 BENCH_DOMAIN, cert, key, ca, g_auth, g_mdb, g_db_sync);
+                 "log_level = info\n"
+                 "workers = %u\n",
+                 BENCH_DOMAIN, cert, key, ca, g_auth, g_mdb, g_db_sync,
+                 server_workers);
     if (n < 0 || (size_t)n >= sizeof text ||
         mdg_test_write_file(g_cfg, text) != 0) {
         fprintf(stderr, "bench_server: cannot write config\n");
@@ -1841,6 +1844,7 @@ int main(int argc, char **argv)
     unsigned offline_iters = 100;
     unsigned payload_len = 128;
     unsigned workers = 0;
+    unsigned server_workers = 1;
     unsigned worker_clients = 8;
     unsigned worker_recipients = 8;
     unsigned mp_presence_iters = 50;
@@ -1895,6 +1899,9 @@ int main(int argc, char **argv)
             worker_dir = argv[++i];
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             port = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--server-workers") == 0 &&
+                   i + 1 < argc) {
+            server_workers = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--db-sync") == 0 && i + 1 < argc) {
             g_db_sync = argv[++i];
         } else if (strcmp(argv[i], "--help") == 0) {
@@ -1907,6 +1914,7 @@ int main(int argc, char **argv)
                    "                   [--workers N] [--worker-clients N]\n"
                    "                   [--worker-recipients N]\n"
                    "                   [--mp-presence-iters N]\n"
+                   "                   [--server-workers N]\n"
                    "                   [--db-sync full|normal]\n");
             return 0;
         } else {
@@ -1956,6 +1964,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "bench_server: workers must be at most 32\n");
         return 2;
     }
+    if (server_workers < 1 || server_workers > 64) {
+        fprintf(stderr, "bench_server: --server-workers must be 1..64\n");
+        return 2;
+    }
     if (workers > 0 &&
         (worker_clients == 0 || worker_clients > 64 ||
          worker_recipients == 0 || worker_recipients > 64)) {
@@ -1969,7 +1981,7 @@ int main(int argc, char **argv)
     }
     memset(&child, 0, sizeof child);
     if (setup_env(clients, login_batch, workers, worker_clients,
-                  worker_recipients, &port, &child) != 0) {
+                  worker_recipients, server_workers, &port, &child) != 0) {
         stop_server(&child);
         if (g_dir[0]) {
             mdg_test_remove_dir(g_dir);
@@ -1978,8 +1990,8 @@ int main(int argc, char **argv)
         return 1;
     }
     printf("madrigal server benchmark binary=%s clients=%u login_batch=%u "
-           "workers=%u port=%u\n",
-           MDG_BINARY, clients, login_batch, workers, port);
+           "workers=%u server_workers=%u port=%u\n",
+           MDG_BINARY, clients, login_batch, workers, server_workers, port);
     rc = run_benchmark(port, &child, clients, login_iters, login_batch,
                        msg_iters, pipe_iters, multi_iters, pairs, window,
                        presence_iters, offline_iters, payload_len);

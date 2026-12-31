@@ -22,6 +22,23 @@
 #define MDG_MUC_DELAY_NS "urn:xmpp:delay"
 #define MDG_MUC_STANZAS_NS "urn:ietf:params:xml:ns:xmpp-stanzas"
 
+static unsigned muc_lock_timeout_ms(void)
+{
+#ifdef MDG_TEST_HOOKS
+    const char *v = getenv("MDG_TEST_MUC_LOCK_MS");
+
+    if (v && v[0]) {
+        char *end = NULL;
+        unsigned long n = strtoul(v, &end, 10);
+
+        if (end && *end == '\0' && n >= 1 &&
+            n <= (unsigned long)MDG_MUC_LOCK_TIMEOUT_MS)
+            return (unsigned)n;
+    }
+#endif
+    return (unsigned)MDG_MUC_LOCK_TIMEOUT_MS;
+}
+
 typedef struct {
     mdg_session *session;
     char nick[MDG_RESOURCE_MAX];
@@ -858,7 +875,7 @@ static int join_create(mdg_muc *m, const mdg_session *sender,
         }
         xmp_error_clear(&err);
         st = xmp_room_claim(tx, to->bare, sender->bare,
-                            (int64_t)xp_wall_ms(), MDG_MUC_LOCK_TIMEOUT_MS,
+                            (int64_t)xp_wall_ms(), muc_lock_timeout_ms(),
                             &xr, &created, &err);
         if (st != XMP_OK) {
             xmp_rollback(tx);

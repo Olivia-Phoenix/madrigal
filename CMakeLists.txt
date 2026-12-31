@@ -315,6 +315,30 @@ if(MDG_BUILD_TESTS)
     mdg_add_mailbox_test(mdg_mam_it_mailbox test_mdg_mam_it 2)
     mdg_add_mailbox_test(mdg_muc_it_mailbox test_mdg_muc_it 2)
     mdg_add_mailbox_test(mdg_disco_it_mailbox test_mdg_disco_it 2)
+
+    add_executable(test_mdg_worker_sweep_it tests/mdg_it_worker_sweep.c
+        tests/mdg_test_client.c tests/mdg_test_support.c
+        tests/mdg_test_template.c)
+    target_link_libraries(test_mdg_worker_sweep_it PRIVATE madrigal_core
+        xmpp_persistence xmppconnection xmpp_auth xmpp_platform xmpp_i18n
+        op_hashtable)
+    target_compile_definitions(test_mdg_worker_sweep_it PRIVATE
+        MDG_BINARY="$<TARGET_FILE:madrigald>"
+        MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
+    mdg_enable_warnings(test_mdg_worker_sweep_it)
+    add_test(NAME mdg_worker_sweep_it COMMAND test_mdg_worker_sweep_it)
+
+    add_executable(test_mdg_workers_stress_it tests/mdg_it_workers_stress.c
+        tests/mdg_test_client.c tests/mdg_test_support.c
+        tests/mdg_test_template.c)
+    target_link_libraries(test_mdg_workers_stress_it PRIVATE madrigal_core
+        xmpp_persistence xmppconnection xmpp_auth xmpp_platform xmpp_i18n
+        op_hashtable)
+    target_compile_definitions(test_mdg_workers_stress_it PRIVATE
+        MDG_BINARY="$<TARGET_FILE:madrigald>"
+        MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
+    mdg_enable_warnings(test_mdg_workers_stress_it)
+    add_test(NAME mdg_workers_stress_it COMMAND test_mdg_workers_stress_it)
 endif()
 
 if(MDG_BUILD_BENCHMARKS)
@@ -366,6 +390,7 @@ if(MDG_BUILD_BENCHMARKS)
         mdg_enable_warnings(bench_directed_list)
 
         add_executable(bench_out bench/bench_out.c)
+        target_link_libraries(bench_out PRIVATE regionq)
         target_include_directories(bench_out PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
             ${XMPP_CONNECTION_DIR}/include
@@ -374,6 +399,7 @@ if(MDG_BUILD_BENCHMARKS)
             ${XMPP_PERSISTENCE_DIR}/include
             ${XMPP_I18N_DIR}/include
             ${OP_HASHTABLE_DIR}/include
+            ${XMPP_REGIONQ_DIR}/include
             ${_mdg_ws}/StanzaParser/include
             ${_mdg_ws}/StanzaGenerator/include)
         mdg_enable_warnings(bench_out)
