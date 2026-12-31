@@ -5,6 +5,7 @@
 #include "mdg_stanza.h"
 #include "mdg_test_support.h"
 #include "mdg_test_template.h"
+#include "sqlite3.h"
 #include "stanza_parser.h"
 #include "xmpp_persistence.h"
 #include "xmpp_persistence_sqlite.h"
@@ -4707,8 +4708,771 @@ static void test_room_view_and_visit(void)
     fixture_destroy(&f);
 }
 
+/* ---- M0 shared helper tests -------------------------------------------- */
+
+static int test_sqlite_exec(const char *db_path, const char *sql)
+{
+    sqlite3 *db = NULL;
+    char *errmsg = NULL;
+    int rc;
+
+    rc = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READWRITE, NULL);
+    if (rc != SQLITE_OK || !db) {
+        if (db) {
+            sqlite3_close(db);
+        }
+        return -1;
+    }
+    rc = sqlite3_exec(db, sql, NULL, NULL, &errmsg);
+    sqlite3_free(errmsg);
+    sqlite3_close(db);
+    return rc == SQLITE_OK ? 0 : -1;
+}
+
+static void test_fill_cfg(mdg_muc_config *cfg, int persistent, int membersonly)
+{
+    memset(cfg, 0, sizeof *cfg);
+    cfg->persistent = persistent;
+    cfg->membersonly = membersonly;
+    cfg->moderated = 0;
+    cfg->changesubject = 0;
+    cfg->whois_anyone = 0;
+    cfg->maxusers = 50;
+    cfg->maxusers_none = 0;
+    cfg->has_roomname = 1;
+    snprintf(cfg->roomname, sizeof cfg->roomname, "%s", "Cave");
+    cfg->has_roomdesc = 0;
+}
+
+static void test_room_generation_and_deadline(void)
+{
+    fixture f;
+    mdg_out out;
+    const char *room = "gen@conference.example.test";
+    uint64_t gen1;
+    uint64_t gen2;
+    uint64_t gen3;
+    int has_deadline = -1;
+    int64_t deadline_ms = -1;
+    char xml[1024];
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    join_ok(&f, &f.alice_r1, room, "n1", &out);
+    drop_out(&out);
+    gen1 = mdg_muc_test_room_gen(&f.muc, room);
+    CHECK(gen1 >= 1);
+    CHECK(mdg_muc_test_room_lock_deadline(&f.muc, room, &has_deadline,
+                                          &deadline_ms) == 0);
+    CHECK(has_deadline == 1);
+    CHECK(deadline_ms > 0);
+
+    submit_owner_iq(xml, sizeof xml, "g1", room,
+                    MUC_FORM_TYPE
+                    "<field var='muc#roomconfig_persistentroom'>"
+                    "<value>0</value></field>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    drop_out(&out);
+    CHECK(mdg_muc_test_room_lock_deadline(&f.muc, room, &has_deadline,
+                                          &deadline_ms) == 0);
+    CHECK(has_deadline == 0);
+    CHECK(deadline_ms == 0);
+
+    CHECK(handle_presence(&f, &f.alice_r1,
+                          "<presence type='unavailable' "
+                          "to='gen@conference.example.test/n1'/>",
+                          &out) == 0);
+    drop_out(&out);
+    CHECK(mdg_muc_room_exists(&f.muc, room) == 0);
+
+    join_ok(&f, &f.alice_r1, room, "n1", &out);
+    drop_out(&out);
+    gen2 = mdg_muc_test_room_gen(&f.muc, room);
+    CHECK(gen2 != gen1);
+    CHECK(gen2 > gen1);
+    CHECK(mdg_muc_test_bump_room_gen(&f.muc, room) == 0);
+    gen3 = mdg_muc_test_room_gen(&f.muc, room);
+    CHECK(gen3 != gen2);
+    CHECK(gen3 > gen2);
+    CHECK(mdg_muc_test_room_gen(&f.muc, "missing@conference.example.test") ==
+          0);
+    CHECK(mdg_muc_test_bump_room_gen(
+              &f.muc, "missing@conference.example.test") == -1);
+    CHECK(mdg_muc_test_room_lock_deadline(
+              &f.muc, "missing@conference.example.test", &has_deadline,
+              &deadline_ms) == -1);
+    fixture_destroy(&f);
+}
+
+static void test_reconfigure_single_tx_victim_empty(void)
+{
+    fixture f;
+    mdg_out out;
+    mdg_muc_room_view view;
+    const char *room = "victim@conference.example.test";
+    const char *failroom = "failvictim@conference.example.test";
+    char xml[2048];
+    char sql[512];
+    bool found = true;
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    join_ok(&f, &f.alice_r1, room, "n1", &out);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='i1' "
+                    "to='victim@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                    "<x xmlns='jabber:x:data' type='submit'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    drop_out(&out);
+    join_ok(&f, &f.bob_r1, room, "n2", &out);
+    drop_out(&out);
+    CHECK(handle_presence(&f, &f.alice_r1,
+                          "<presence type='unavailable' "
+                          "to='victim@conference.example.test/n1'/>",
+                          &out) == 0);
+    drop_out(&out);
+    CHECK(mdg_muc_room_exists(&f.muc, room) == 1);
+    CHECK(mdg_muc_occupant_count(&f.muc, room) == 1);
+
+    submit_owner_iq(xml, sizeof xml, "v1", room,
+                    MUC_FORM_TYPE
+                    "<field var='muc#roomconfig_persistentroom'>"
+                    "<value>0</value></field>"
+                    "<field var='muc#roomconfig_membersonly'>"
+                    "<value>1</value></field>"
+                    "<field var='muc#roomconfig_whois'>"
+                    "<value>moderators</value></field>"
+                    "<field var='muc#roomconfig_maxusers'>"
+                    "<value>50</value></field>"
+                    "<field var='muc#roomconfig_roomname'>"
+                    "<value>Cave</value></field>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 2);
+    if (out.count == 2) {
+        check_iq_ok(&out, 0, &f.alice_r1, "v1", room);
+        CHECK(out.items[1].conn == &f.conn_bob_r1);
+        check_pres(out.items[1].stanza, "victim@conference.example.test/n2",
+                   "bob@example.test/r1", 1, "none", "none");
+        CHECK(pres_has_code(out.items[1].stanza, 110));
+        CHECK(pres_has_code(out.items[1].stanza, 322));
+    }
+    drop_out(&out);
+    CHECK(mdg_muc_room_exists(&f.muc, room) == 0);
+    CHECK(mdg_muc_occupant_count(&f.muc, room) == 0);
+    CHECK(store_room_exists(f.store, room, &found) == 0);
+    CHECK(!found);
+
+    /* Failure-injected destroy rolls back configure and leaves RAM alone. */
+    join_ok(&f, &f.alice_r1, failroom, "n1", &out);
+    drop_out(&out);
+    submit_owner_iq(xml, sizeof xml, "f0", failroom,
+                    MUC_FORM_TYPE
+                    "<field var='muc#roomconfig_persistentroom'>"
+                    "<value>1</value></field>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    drop_out(&out);
+    join_ok(&f, &f.bob_r1, failroom, "n2", &out);
+    drop_out(&out);
+    CHECK(handle_presence(&f, &f.alice_r1,
+                          "<presence type='unavailable' "
+                          "to='failvictim@conference.example.test/n1'/>",
+                          &out) == 0);
+    drop_out(&out);
+    snprintf(sql, sizeof sql,
+             "CREATE TRIGGER mdg_test_fail_room_destroy "
+             "BEFORE DELETE ON rooms WHEN OLD.jid = '%s' "
+             "BEGIN SELECT RAISE(ABORT, 'injected destroy failure'); END;",
+             failroom);
+    CHECK(test_sqlite_exec(f.db_path, sql) == 0);
+
+    submit_owner_iq(xml, sizeof xml, "f1", failroom,
+                    MUC_FORM_TYPE
+                    "<field var='muc#roomconfig_persistentroom'>"
+                    "<value>0</value></field>"
+                    "<field var='muc#roomconfig_membersonly'>"
+                    "<value>1</value></field>"
+                    "<field var='muc#roomconfig_whois'>"
+                    "<value>moderators</value></field>"
+                    "<field var='muc#roomconfig_maxusers'>"
+                    "<value>50</value></field>"
+                    "<field var='muc#roomconfig_roomname'>"
+                    "<value>Cave</value></field>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 1);
+    expect_iq_err(&out, &f.alice_r1, "f1", "wait",
+                  "internal-server-error", failroom, 1);
+    drop_out(&out);
+    CHECK(mdg_muc_room_exists(&f.muc, failroom) == 1);
+    CHECK(mdg_muc_occupant_count(&f.muc, failroom) == 1);
+    memset(&view, 0, sizeof view);
+    CHECK(mdg_muc_room_view_get(&f.muc, failroom, &view) == 1);
+    CHECK(view.persistent == 1);
+    CHECK(view.membersonly == 0);
+    CHECK(store_room_exists(f.store, failroom, &found) == 0);
+    CHECK(found);
+    store_config_has(&f, failroom, "muc#roomconfig_persistentroom", "1");
+    store_config_has(&f, failroom, "muc#roomconfig_membersonly", "0");
+
+    CHECK(test_sqlite_exec(
+              f.db_path, "DROP TRIGGER mdg_test_fail_room_destroy;") == 0);
+    submit_owner_iq(xml, sizeof xml, "f2", failroom,
+                    MUC_FORM_TYPE
+                    "<field var='muc#roomconfig_persistentroom'>"
+                    "<value>0</value></field>"
+                    "<field var='muc#roomconfig_membersonly'>"
+                    "<value>1</value></field>"
+                    "<field var='muc#roomconfig_whois'>"
+                    "<value>moderators</value></field>"
+                    "<field var='muc#roomconfig_maxusers'>"
+                    "<value>50</value></field>"
+                    "<field var='muc#roomconfig_roomname'>"
+                    "<value>Cave</value></field>");
+    CHECK(handle_iq(&f, &f.alice_r1, xml, &out) == 0);
+    CHECK(out.count == 2);
+    drop_out(&out);
+    CHECK(mdg_muc_room_exists(&f.muc, failroom) == 0);
+    CHECK(store_room_exists(f.store, failroom, &found) == 0);
+    CHECK(!found);
+    fixture_destroy(&f);
+}
+
+static void test_muc_shared_txn_helpers(void)
+{
+    fixture f;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    mdg_muc_room_dto dto;
+    mdg_muc_outcome outcome = MDG_MUC_OP_STORE_FAILURE;
+    const char *claim_room = "hclaim@conference.example.test";
+    const char *destroy_room = "hdestroy@conference.example.test";
+    const char *leave_room_name = "hleave@conference.example.test";
+    const char *admin_room = "hadmin@conference.example.test";
+    const char *res_room = "hres@conference.example.test";
+    const char *arch_room = "harch@conference.example.test";
+    const char *old_room = "hsweepold@conference.example.test";
+    const char *new_room = "hsweepnew@conference.example.test";
+    char archive[1024];
+    int64_t now = (int64_t)xp_wall_ms();
+    int64_t ts = 1700000000000LL;
+    int rc;
+    bool found = false;
+    int destroyed = -1;
+    char distinct[2][MDG_JID_MAX];
+    char (*distinct_ptr)[MDG_JID_MAX] = distinct;
+    mdg_muc_config cfg;
+    mdg_muc_config cfg2;
+    mdg_muc_admin_item items[2];
+    mdg_muc_archive_req areq;
+    mdg_muc_archive_resp aresp;
+    mdg_muc_subject_req sreq;
+    mdg_muc_subject_resp sresp;
+    uint8_t *base = NULL;
+    size_t base_len = 0;
+    uint8_t *sbase = NULL;
+    size_t sbase_len = 0;
+    sp_node *root = NULL;
+    sp_node *sroot = NULL;
+    sp_node *bsp = NULL;
+    sp_node *sbsp = NULL;
+    sg_node *bsg = NULL;
+    sg_node *sbsg = NULL;
+    uint8_t *rbytes = NULL;
+    size_t rlen = 0;
+    uint8_t *lbytes = NULL;
+    size_t llen = 0;
+    uint8_t *srbytes = NULL;
+    size_t srlen = 0;
+    uint8_t *slbytes = NULL;
+    size_t sllen = 0;
+    xmp_archive_page page;
+    xmp_affiliation_list alist;
+    xmp_room raw_room;
+    xmp_string_list removed;
+    const char *msg_xml =
+        "<message to='harch@conference.example.test' type='groupchat' "
+        "id='m1'><body>hi</body>"
+        "<stanza-id xmlns='urn:xmpp:sid:0' id='client' "
+        "by='harch@conference.example.test'/></message>";
+    const char *subj_xml =
+        "<message to='harch@conference.example.test' type='groupchat' "
+        "id='s1'><subject>Topic</subject></message>";
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    xmp_error_clear(&err);
+
+    /* room_claim_txn: new room, then existing locked room. */
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    rc = mdg_muc_room_claim_txn(tx, f.store, claim_room,
+                                "alice@example.test", "n1", now,
+                                MDG_MUC_LOCK_TIMEOUT_MS, &dto, &outcome,
+                                &err);
+    CHECK(rc == 0);
+    CHECK(outcome == MDG_MUC_OP_OK);
+    CHECK(dto.created == 1);
+    CHECK(dto.state == XMP_ROOM_LOCKED);
+    CHECK_STR(dto.jid, claim_room);
+    CHECK(dto.archive[0] != '\0');
+    CHECK(dto.owner_aff == XMP_AFF_OWNER);
+    CHECK(dto.cfg.maxusers == MDG_MUC_MAXUSERS_DEFAULT);
+    CHECK(!dto.has_subject_ts);
+    CHECK(dto.has_lock_deadline == 1);
+    CHECK(dto.lock_deadline_ms == now + MDG_MUC_LOCK_TIMEOUT_MS);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    CHECK(store_room_exists(f.store, claim_room, &found) == 0);
+    CHECK(found);
+
+    memset(&dto, 0, sizeof dto);
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    rc = mdg_muc_room_claim_txn(tx, f.store, claim_room,
+                                "alice@example.test", "n1", now + 5,
+                                MDG_MUC_LOCK_TIMEOUT_MS, &dto, &outcome,
+                                &err);
+    CHECK(rc == 0);
+    CHECK(outcome == MDG_MUC_OP_OK);
+    CHECK(dto.created == 0);
+    CHECK(dto.state == XMP_ROOM_LOCKED);
+    CHECK(dto.owner_aff == XMP_AFF_OWNER);
+    CHECK(dto.has_lock_deadline == 1);
+    CHECK(dto.lock_deadline_ms == now + MDG_MUC_LOCK_TIMEOUT_MS);
+    xmp_rollback(tx);
+    tx = NULL;
+
+    /* activate_txn persists config and clears the lock deadline. */
+    test_fill_cfg(&cfg, 1, 0);
+    /* Who defaults. */
+    cfg.whois_anyone = 0;
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_activate_txn(tx, claim_room, &cfg, &err) == 0);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    store_config_has(&f, claim_room, "muc#roomconfig_persistentroom", "1");
+    store_config_has(&f, claim_room, "muc#roomconfig_membersonly", "0");
+    store_config_has(&f, claim_room, "muc#roomconfig_whois", "moderators");
+    store_config_has(&f, claim_room, "muc#roomconfig_maxusers", "50");
+    store_config_has(&f, claim_room, "muc#roomconfig_roomname", "Cave");
+    store_config_has(&f, claim_room, "muc#roomconfig_roomdesc", NULL);
+    memset(&raw_room, 0, sizeof raw_room);
+    xmp_error_clear(&err);
+    CHECK(xmp_read_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(xmp_room_get(tx, claim_room, &raw_room, &found, &err) == XMP_OK);
+    CHECK(found);
+    CHECK(raw_room.state == XMP_ROOM_ACTIVE);
+    CHECK(!raw_room.has_config_deadline_ts);
+    xmp_rollback(tx);
+    tx = NULL;
+    xmp_room_free(&raw_room);
+
+    /* reconfigure_txn: update, then configure + destroy in one tx. */
+    cfg2 = cfg;
+    cfg2.membersonly = 1;
+    cfg2.whois_anyone = 1;
+    cfg2.maxusers = 25;
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_reconfigure_txn(tx, claim_room, &cfg2, 0, &err) == 0);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    store_config_has(&f, claim_room, "muc#roomconfig_membersonly", "1");
+    store_config_has(&f, claim_room, "muc#roomconfig_whois", "anyone");
+    store_config_has(&f, claim_room, "muc#roomconfig_maxusers", "25");
+    CHECK(store_room_exists(f.store, claim_room, &found) == 0);
+    CHECK(found);
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_reconfigure_txn(tx, claim_room, &cfg2, 1, &err) == 0);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    CHECK(store_room_exists(f.store, claim_room, &found) == 0);
+    CHECK(!found);
+
+    /* destroy_txn and leave_destroy_txn. */
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_room_claim_txn(tx, f.store, destroy_room,
+                                 "alice@example.test", "n1", now,
+                                 MDG_MUC_LOCK_TIMEOUT_MS, &dto, &outcome,
+                                 &err) == 0);
+    CHECK(mdg_muc_activate_txn(tx, destroy_room, &cfg, &err) == 0);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_destroy_txn(tx, destroy_room, &destroyed, &err) == 0);
+    CHECK(destroyed == 1);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    CHECK(store_room_exists(f.store, destroy_room, &found) == 0);
+    CHECK(!found);
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_destroy_txn(tx, destroy_room, &destroyed, &err) == 0);
+    CHECK(destroyed == 0);
+    xmp_rollback(tx);
+    tx = NULL;
+
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_room_claim_txn(tx, f.store, leave_room_name,
+                                 "alice@example.test", "n1", now,
+                                 MDG_MUC_LOCK_TIMEOUT_MS, &dto, &outcome,
+                                 &err) == 0);
+    CHECK(mdg_muc_activate_txn(tx, leave_room_name, &cfg, &err) == 0);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_leave_destroy_txn(tx, leave_room_name, &err) == 0);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    CHECK(store_room_exists(f.store, leave_room_name, &found) == 0);
+    CHECK(!found);
+
+    /* admin_aff_txn batch and empty destroy. */
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_room_claim_txn(tx, f.store, admin_room,
+                                 "alice@example.test", "n1", now,
+                                 MDG_MUC_LOCK_TIMEOUT_MS, &dto, &outcome,
+                                 &err) == 0);
+    CHECK(mdg_muc_activate_txn(tx, admin_room, &cfg, &err) == 0);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    memset(items, 0, sizeof items);
+    items[0].is_aff = 1;
+    items[0].aff = XMP_AFF_MEMBER;
+    snprintf(items[0].jid, sizeof items[0].jid, "%s", "bob@example.test");
+    items[0].has_nick = 1;
+    snprintf(items[0].nick, sizeof items[0].nick, "%s", "B");
+    items[1].is_aff = 1;
+    items[1].aff = XMP_AFF_OUTCAST;
+    snprintf(items[1].jid, sizeof items[1].jid, "%s", "carol@example.test");
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_admin_aff_txn(tx, admin_room, items, 2, 0, &err) == 0);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    CHECK(store_aff(&f, admin_room, "bob@example.test") == XMP_AFF_MEMBER);
+    CHECK(store_aff(&f, admin_room, "carol@example.test") ==
+          XMP_AFF_OUTCAST);
+    memset(&alist, 0, sizeof alist);
+    xmp_error_clear(&err);
+    CHECK(xmp_read_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(xmp_room_list_affiliations(tx, admin_room, &alist, &err) ==
+          XMP_OK);
+    {
+        size_t i;
+        int saw_bob = 0;
+        int saw_carol = 0;
+
+        for (i = 0; i < alist.count; i++) {
+            if (alist.items[i].jid &&
+                strcmp(alist.items[i].jid, "bob@example.test") == 0) {
+                saw_bob = 1;
+                CHECK_STR(alist.items[i].reserved_nick, "B");
+                CHECK(alist.items[i].affiliation == XMP_AFF_MEMBER);
+            }
+            if (alist.items[i].jid &&
+                strcmp(alist.items[i].jid, "carol@example.test") == 0) {
+                saw_carol = 1;
+                CHECK(alist.items[i].affiliation == XMP_AFF_OUTCAST);
+            }
+        }
+        CHECK(saw_bob && saw_carol);
+    }
+    xmp_affiliation_list_free(&alist);
+    xmp_rollback(tx);
+    tx = NULL;
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_admin_aff_txn(tx, admin_room, items, 0, 1, &err) == 0);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    CHECK(store_room_exists(f.store, admin_room, &found) == 0);
+    CHECK(!found);
+    CHECK(mdg_muc_admin_aff_txn(NULL, admin_room, items, 1, 0, &err) != 0);
+
+    /* room_claim_txn reserved nick outcomes. */
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_room_claim_txn(tx, f.store, res_room,
+                                 "alice@example.test", "n1", now,
+                                 MDG_MUC_LOCK_TIMEOUT_MS, &dto, &outcome,
+                                 &err) == 0);
+    CHECK(mdg_muc_activate_txn(tx, res_room, &cfg, &err) == 0);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    store_set_aff(&f, res_room, "carol@example.test", XMP_AFF_MEMBER,
+                  XMP_NICK_SET, "Reserved");
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    rc = mdg_muc_room_claim_txn(tx, f.store, res_room,
+                                "carol@example.test", "Other", now,
+                                MDG_MUC_LOCK_TIMEOUT_MS, &dto, &outcome,
+                                &err);
+    CHECK(rc != 0);
+    CHECK(outcome == MDG_MUC_OP_RESERVED_NICK_REQUIRED);
+    xmp_rollback(tx);
+    tx = NULL;
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    rc = mdg_muc_room_claim_txn(tx, f.store, res_room,
+                                "carol@example.test", "Reserved", now,
+                                MDG_MUC_LOCK_TIMEOUT_MS, &dto, &outcome,
+                                &err);
+    CHECK(rc == 0);
+    CHECK(outcome == MDG_MUC_OP_OK);
+    xmp_rollback(tx);
+    tx = NULL;
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    rc = mdg_muc_room_claim_txn(tx, f.store, res_room,
+                                "bob@example.test", "Reserved", now,
+                                MDG_MUC_LOCK_TIMEOUT_MS, &dto, &outcome,
+                                &err);
+    CHECK(rc != 0);
+    CHECK(outcome == MDG_MUC_OP_NICK_RESERVED);
+    xmp_rollback(tx);
+    tx = NULL;
+
+    /* groupchat archive blob/parser helpers and archive txn. */
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_room_claim_txn(tx, f.store, arch_room,
+                                 "alice@example.test", "n1", now,
+                                 MDG_MUC_LOCK_TIMEOUT_MS, &dto, &outcome,
+                                 &err) == 0);
+    CHECK(mdg_muc_activate_txn(tx, arch_room, &cfg, &err) == 0);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    get_room_archive(&f, arch_room, archive, sizeof archive);
+    CHECK(archive[0] != '\0');
+    CHECK(mdg_sp_parse_stanza(msg_xml, strlen(msg_xml), &root) == MDG_SG_OK);
+    CHECK(root != NULL);
+    CHECK(mdg_muc_build_groupchat_base(
+              root, "harch@conference.example.test/n1", 1,
+              XMP_AFF_MEMBER, XMP_ROLE_PARTICIPANT,
+              "alice@example.test/r1", &base, &base_len) == 0);
+    CHECK(base != NULL && base_len > 0);
+    CHECK(mdg_muc_parse_sg_bytes(base, base_len, &bsp, &bsg) == 0);
+    CHECK(bsp != NULL && bsg != NULL);
+    if (bsp && bsg) {
+        CHECK_STR(mdg_sp_attr(bsp, "from"),
+                  "harch@conference.example.test/n1");
+        CHECK_STR(mdg_sp_attr(bsp, "type"), "groupchat");
+        CHECK_STR(mdg_sp_attr(bsp, "id"), "m1");
+        CHECK(sg_count_children(bsg, "urn:xmpp:sid:0", "stanza-id") == 0);
+        CHECK(sg_count_children(bsg, MDG_MUC_USER_NS, "x") == 1);
+    }
+    snprintf(distinct[0], sizeof distinct[0], "%s", "alice@example.test");
+    snprintf(distinct[1], sizeof distinct[1], "%s", "bob@example.test");
+    memset(&areq, 0, sizeof areq);
+    memset(&aresp, 0, sizeof aresp);
+    snprintf(areq.room, sizeof areq.room, "%s", arch_room);
+    snprintf(areq.archive, sizeof areq.archive, "%s", archive);
+    snprintf(areq.sender_bare, sizeof areq.sender_bare, "%s",
+             "alice@example.test");
+    areq.whois_anyone = 1;
+    areq.ts = ts;
+    areq.base_blob = base;
+    areq.base_len = base_len;
+    areq.body = (char *)"hi";
+    areq.distinct_bares = distinct_ptr;
+    areq.distinct_count = 2;
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_groupchat_archive_txn(tx, f.store, &areq, &aresp,
+                                        &err) == 0);
+    CHECK(aresp.outcome == MDG_MUC_OP_OK);
+    CHECK(strlen(aresp.room_uid) == 36);
+    CHECK(aresp.count == 2);
+    CHECK(aresp.leaf_uids != NULL);
+    if (aresp.leaf_uids) {
+        CHECK(strlen(aresp.leaf_uids[0]) == 36);
+        CHECK(strlen(aresp.leaf_uids[1]) == 36);
+        CHECK(strcmp(aresp.leaf_uids[0], aresp.room_uid) != 0);
+        CHECK(strcmp(aresp.leaf_uids[1], aresp.room_uid) != 0);
+        CHECK(strcmp(aresp.leaf_uids[0], aresp.leaf_uids[1]) != 0);
+    }
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+
+    fetch_archive(&f, archive, &page);
+    CHECK(page.count == 1);
+    if (page.count == 1) {
+        CHECK_STR(page.items[0].uid, aresp.room_uid);
+        CHECK_STR(page.items[0].with_jid, "alice@example.test");
+        CHECK_STR(page.items[0].body, "hi");
+        CHECK(page.items[0].ts == ts);
+    }
+    if (bsg && aresp.leaf_uids) {
+        CHECK(mdg_muc_build_groupchat_blobs(
+                  bsg, arch_room, aresp.room_uid, distinct[0],
+                  aresp.leaf_uids[0], &rbytes, &rlen, &lbytes, &llen) == 0);
+        CHECK(rbytes != NULL && rlen > 0);
+        CHECK(lbytes != NULL && llen > 0);
+        if (page.count == 1) {
+            CHECK(page.items[0].stanza.len == rlen);
+            CHECK(page.items[0].stanza.data != NULL);
+            if (page.items[0].stanza.len == rlen &&
+                page.items[0].stanza.data) {
+                CHECK(memcmp(page.items[0].stanza.data, rbytes, rlen) == 0);
+            }
+        }
+    }
+    xmp_archive_page_free(&page);
+
+    fetch_archive(&f, "alice@example.test", &page);
+    CHECK(page.count == 1);
+    if (page.count == 1 && aresp.leaf_uids) {
+        CHECK_STR(page.items[0].uid, aresp.leaf_uids[0]);
+        CHECK_STR(page.items[0].with_jid, arch_room);
+        CHECK_STR(page.items[0].body, "hi");
+        CHECK(page.items[0].ts == ts);
+        CHECK(page.items[0].stanza.len == llen);
+        if (page.items[0].stanza.len == llen && lbytes) {
+            CHECK(memcmp(page.items[0].stanza.data, lbytes, llen) == 0);
+        }
+    }
+    xmp_archive_page_free(&page);
+
+    fetch_archive(&f, "bob@example.test", &page);
+    CHECK(page.count == 1);
+    if (page.count == 1 && aresp.leaf_uids) {
+        CHECK_STR(page.items[0].uid, aresp.leaf_uids[1]);
+        CHECK_STR(page.items[0].with_jid, arch_room);
+        CHECK_STR(page.items[0].body, "hi");
+    }
+    xmp_archive_page_free(&page);
+
+    /* subject_archive_txn updates subject and adds a room archive row. */
+    CHECK(mdg_sp_parse_stanza(subj_xml, strlen(subj_xml), &sroot) ==
+          MDG_SG_OK);
+    CHECK(sroot != NULL);
+    CHECK(mdg_muc_build_groupchat_base(
+              sroot, "harch@conference.example.test/n1", 1,
+              XMP_AFF_MEMBER, XMP_ROLE_PARTICIPANT,
+              "alice@example.test/r1", &sbase, &sbase_len) == 0);
+    CHECK(mdg_muc_parse_sg_bytes(sbase, sbase_len, &sbsp, &sbsg) == 0);
+    memset(&sreq, 0, sizeof sreq);
+    memset(&sresp, 0, sizeof sresp);
+    snprintf(sreq.room, sizeof sreq.room, "%s", arch_room);
+    snprintf(sreq.archive, sizeof sreq.archive, "%s", archive);
+    snprintf(sreq.sender_bare, sizeof sreq.sender_bare, "%s",
+             "alice@example.test");
+    sreq.whois_anyone = 1;
+    sreq.ts = ts + 1;
+    sreq.base_blob = sbase;
+    sreq.base_len = sbase_len;
+    snprintf(sreq.subject, sizeof sreq.subject, "%s", "Topic");
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_subject_archive_txn(tx, f.store, &sreq, &sresp, &err) ==
+          0);
+    CHECK(sresp.outcome == MDG_MUC_OP_OK);
+    CHECK(sresp.changed == 1);
+    CHECK(strlen(sresp.room_uid) == 36);
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    memset(&raw_room, 0, sizeof raw_room);
+    xmp_error_clear(&err);
+    CHECK(xmp_read_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(xmp_room_get(tx, arch_room, &raw_room, &found, &err) == XMP_OK);
+    CHECK(found);
+    CHECK_STR(raw_room.subject, "Topic");
+    CHECK(raw_room.has_subject_changed_ts);
+    CHECK(raw_room.subject_changed_ts == ts + 1);
+    xmp_rollback(tx);
+    tx = NULL;
+    xmp_room_free(&raw_room);
+    fetch_archive(&f, archive, &page);
+    CHECK(page.count == 2);
+    if (page.count == 2) {
+        size_t i;
+        const xmp_archived_message *row = NULL;
+
+        for (i = 0; i < page.count; i++) {
+            if (strcmp(page.items[i].uid, sresp.room_uid) == 0) {
+                row = &page.items[i];
+            }
+        }
+        CHECK(row != NULL);
+        if (row) {
+            CHECK_STR(row->with_jid, "alice@example.test");
+            CHECK(row->ts == ts + 1);
+            CHECK(row->body == NULL);
+            if (sbsg) {
+                CHECK(mdg_muc_build_groupchat_blobs(
+                          sbsg, arch_room, sresp.room_uid, NULL, NULL,
+                          &srbytes, &srlen, &slbytes, &sllen) == 0);
+                CHECK(slbytes == NULL);
+                CHECK(sllen == 0);
+                CHECK(row->stanza.len == srlen);
+                if (row->stanza.len == srlen && srbytes) {
+                    CHECK(memcmp(row->stanza.data, srbytes, srlen) == 0);
+                }
+            }
+        }
+    }
+    xmp_archive_page_free(&page);
+
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_subject_archive_txn(tx, f.store, &sreq, &sresp, &err) ==
+          0);
+    CHECK(sresp.outcome == MDG_MUC_OP_OK);
+    CHECK(sresp.changed == 0);
+    xmp_rollback(tx);
+    tx = NULL;
+
+    free(srbytes);
+    free(slbytes);
+    mdg_sp_free(sbsp);
+    mdg_sg_free(sbsg);
+    free(sbase);
+    mdg_sp_free(sroot);
+    free(rbytes);
+    free(lbytes);
+    mdg_sp_free(bsp);
+    mdg_sg_free(bsg);
+    free(base);
+    mdg_sp_free(root);
+    mdg_muc_archive_resp_free(&aresp);
+
+    /* sweep_txn removes only expired locked rooms. */
+    CHECK(seed_room_raw(f.store, old_room, "alice@example.test",
+                        now - 1000000, 1000, NULL, 0, 0) == 0);
+    CHECK(seed_room_raw(f.store, new_room, "alice@example.test", now,
+                        MDG_MUC_LOCK_TIMEOUT_MS, NULL, 0, 0) == 0);
+    memset(&removed, 0, sizeof removed);
+    xmp_error_clear(&err);
+    CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK && tx);
+    CHECK(mdg_muc_sweep_txn(tx, now, &removed, &err) == 0);
+    CHECK(removed.count == 1);
+    if (removed.count == 1) {
+        CHECK_STR(removed.items[0], old_room);
+    }
+    CHECK(xmp_commit(tx, &err) == XMP_OK);
+    tx = NULL;
+    xmp_string_list_free(&removed);
+    CHECK(store_room_exists(f.store, old_room, &found) == 0);
+    CHECK(!found);
+    CHECK(store_room_exists(f.store, new_room, &found) == 0);
+    CHECK(found);
+
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
+    test_room_generation_and_deadline();
+    test_reconfigure_single_tx_victim_empty();
+    test_muc_shared_txn_helpers();
     test_room_view_and_visit();
     test_target_classification();
     test_restore_and_sweep();

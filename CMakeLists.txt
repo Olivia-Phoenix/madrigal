@@ -258,7 +258,8 @@ if(MDG_BUILD_TESTS)
     add_executable(test_mdg_muc tests/mdg_unit_muc.c tests/mdg_test_support.c
         tests/mdg_test_template.c)
     target_link_libraries(test_mdg_muc PRIVATE madrigal_core xmpp_persistence
-        xmpp_auth xmppconnection xmpp_i18n op_hashtable xmpp_platform)
+        xmpp_auth xmppconnection xmpp_i18n op_hashtable xmpp_platform
+        xmpp_sqlite)
     mdg_enable_warnings(test_mdg_muc)
     add_test(NAME mdg_muc COMMAND test_mdg_muc)
 

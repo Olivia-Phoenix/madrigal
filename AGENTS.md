@@ -188,7 +188,19 @@ and `regionq` are linked PRIVATE.
   changes, room MAM delegation to `mdg_mam_handle_archive` after access
   checks, read-only `mdg_muc_room_view_get`/`mdg_muc_visit_active_rooms` for
   active rooms, service/room disco delegation before legacy room IQ handling,
-  session-end leave-all and shutdown 332 presences),
+  session-end leave-all and shutdown 332 presences; shared `mdg_muc_config`,
+  `mdg_muc_admin_item`, `mdg_muc_room_dto`, archive/subject request/response
+  DTOs and pure transaction helpers (`mdg_muc_room_claim_txn`,
+  `mdg_muc_activate_txn`, `mdg_muc_reconfigure_txn` single-tx configure +
+  conditional destroy, `mdg_muc_destroy_txn`, `mdg_muc_admin_aff_txn`,
+  `mdg_muc_leave_destroy_txn`, `mdg_muc_groupchat_archive_txn`,
+  `mdg_muc_subject_archive_txn`, `mdg_muc_sweep_txn`) plus shared groupchat
+  base/parse/blob builders; reconfigure combines config and final-empty/victim-
+  empty destroy in one transaction so failure rolls back with no RAM/output
+  change; RAM rooms track monotonic `gen` and claim lock deadline copied on
+  add and cleared on activation; test hooks `mdg_muc_test_room_gen`/
+  `mdg_muc_test_bump_room_gen`/`mdg_muc_test_room_lock_deadline`;
+  `mdg_muc_session_room_keys` declared for the M1 session-event key path),
   `mdg_presence.[ch]` (RAM-only per-session presence state, RFC 6121 presence
   rules and Appendix A subscription transitions, pending re-delivery, removal
   side effects, directed target list with geometric vector growth and a hashed

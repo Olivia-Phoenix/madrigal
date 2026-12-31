@@ -1,6 +1,7 @@
 #ifndef MDG_MUC_H
 #define MDG_MUC_H
 
+#include "mdg_async_ops.h"
 #include "mdg_mam.h"
 #include "mdg_out.h"
 #include "mdg_registry.h"
@@ -9,6 +10,7 @@
 #include "xmpp_persistence.h"
 
 #include <stddef.h>
+#include <stdint.h>
 
 #define MDG_MUC_NS "http://jabber.org/protocol/muc"
 #define MDG_MUC_USER_NS "http://jabber.org/protocol/muc#user"
@@ -23,6 +25,140 @@
 #define MDG_MUC_XML_MAX 32768u
 #define MDG_MUC_ADMIN_ITEMS_MAX 64u
 #define MDG_MUC_TEXT_MAX 1024u
+
+typedef struct {
+    int persistent, membersonly, moderated, changesubject, whois_anyone;
+    size_t maxusers;
+    int maxusers_none;
+    int has_roomname, has_roomdesc;
+    char roomname[MDG_MUC_TEXT_MAX + 1];
+    char roomdesc[MDG_MUC_TEXT_MAX + 1];
+} mdg_muc_config;
+
+typedef struct {
+    int is_aff;
+    xmp_role role;
+    xmp_affiliation aff;
+    char jid[MDG_JID_MAX];
+    int has_nick;
+    char nick[MDG_RESOURCE_MAX];
+    int has_reason;
+    char reason[MDG_MUC_TEXT_MAX + 1];
+} mdg_muc_admin_item;
+
+typedef enum {
+    MDG_MUC_OP_OK = 0,
+    MDG_MUC_OP_STORE_FAILURE,
+    MDG_MUC_OP_NOT_FOUND,
+    MDG_MUC_OP_WRONG_STATE,
+    MDG_MUC_OP_NO_MEMORY,
+    MDG_MUC_OP_OVER_CAP,
+    MDG_MUC_OP_RESERVED_NICK_REQUIRED,
+    MDG_MUC_OP_NICK_RESERVED
+} mdg_muc_outcome;
+
+typedef struct {
+    char jid[MDG_JID_MAX];
+    char archive[MDG_JID_MAX + 24];
+    xmp_room_state state;
+    int created;
+    char subject[MDG_MUC_TEXT_MAX + 1];
+    int has_subject_ts;
+    int64_t subject_ts;
+    mdg_muc_config cfg;
+    xmp_affiliation owner_aff;
+    int has_lock_deadline;
+    int64_t lock_deadline_ms;
+} mdg_muc_room_dto;
+
+typedef struct {
+    char room[MDG_JID_MAX];
+    char archive[MDG_JID_MAX + 24];
+    char sender_bare[MDG_JID_MAX];
+    int whois_anyone;
+    int64_t ts;
+    uint8_t *base_blob;
+    size_t base_len;
+    char *body;
+    char (*distinct_bares)[MDG_JID_MAX];
+    size_t distinct_count;
+} mdg_muc_archive_req;
+
+typedef struct {
+    mdg_muc_outcome outcome;
+    char room_uid[XMP_UID_BUF];
+    char (*leaf_uids)[XMP_UID_BUF];
+    size_t count;
+} mdg_muc_archive_resp;
+
+typedef struct {
+    char room[MDG_JID_MAX];
+    char archive[MDG_JID_MAX + 24];
+    char sender_bare[MDG_JID_MAX];
+    int whois_anyone;
+    int64_t ts;
+    uint8_t *base_blob;
+    size_t base_len;
+    char subject[MDG_MUC_TEXT_MAX + 1];
+} mdg_muc_subject_req;
+
+typedef struct {
+    mdg_muc_outcome outcome;
+    char room_uid[XMP_UID_BUF];
+    int changed;
+} mdg_muc_subject_resp;
+
+/* Shared pure MUC transaction helpers (open caller transaction; never touch
+ * registry/presence/RAM or commit/rollback). Helpers with an outcome return 0
+ * for MDG_MUC_OP_OK and -1 for a non-OK outcome (recorded in *outcome);
+ * helpers without an outcome return 0 on success and -1 on failure. */
+int mdg_muc_room_claim_txn(xmp_txn *tx, xmp_persistence *store,
+                           const char *room_bare, const char *owner_bare,
+                           const char *nick, int64_t now_ms,
+                           int64_t lock_timeout_ms, mdg_muc_room_dto *out,
+                           mdg_muc_outcome *outcome, xmp_error *err);
+int mdg_muc_activate_txn(xmp_txn *tx, const char *room_bare,
+                         const mdg_muc_config *cfg, xmp_error *err);
+int mdg_muc_reconfigure_txn(xmp_txn *tx, const char *room_bare,
+                            const mdg_muc_config *cfg, int destroy,
+                            xmp_error *err);
+int mdg_muc_destroy_txn(xmp_txn *tx, const char *room_bare, int *destroyed,
+                        xmp_error *err);
+int mdg_muc_admin_aff_txn(xmp_txn *tx, const char *room_bare,
+                          const mdg_muc_admin_item *items, size_t count,
+                          int will_empty, xmp_error *err);
+int mdg_muc_leave_destroy_txn(xmp_txn *tx, const char *room_bare,
+                              xmp_error *err);
+int mdg_muc_groupchat_archive_txn(xmp_txn *tx, xmp_persistence *store,
+                                  const mdg_muc_archive_req *req,
+                                  mdg_muc_archive_resp *resp,
+                                  xmp_error *err);
+int mdg_muc_subject_archive_txn(xmp_txn *tx, xmp_persistence *store,
+                                const mdg_muc_subject_req *req,
+                                mdg_muc_subject_resp *resp,
+                                xmp_error *err);
+int mdg_muc_sweep_txn(xmp_txn *tx, int64_t now_ms, xmp_string_list *removed,
+                      xmp_error *err);
+void mdg_muc_archive_resp_free(mdg_muc_archive_resp *resp);
+
+/* Shared groupchat blob helpers used by sync and async archive paths. */
+int mdg_muc_build_groupchat_base(const sp_node *root, const char *from_jid,
+                                 int whois_anyone, xmp_affiliation aff,
+                                 xmp_role role, const char *sender_full,
+                                 uint8_t **bytes, size_t *len);
+int mdg_muc_parse_sg_bytes(const uint8_t *bytes, size_t len,
+                           sp_node **sp_out, sg_node **sg_out);
+int mdg_muc_build_groupchat_blobs(const sg_node *base, const char *room_bare,
+                                  const char *room_uid,
+                                  const char *leaf_bare, const char *leaf_uid,
+                                  uint8_t **room_bytes, size_t *room_len,
+                                  uint8_t **leaf_bytes, size_t *leaf_len);
+
+/* Occupied-room keys for session-wide close/global-unavailable events.
+ * Implemented in M1. */
+typedef struct mdg_muc mdg_muc;
+size_t mdg_muc_session_room_keys(const mdg_muc *m, const mdg_session *s,
+                                 mdg_async_key *out, size_t cap);
 
 typedef struct mdg_muc_room mdg_muc_room;
 
@@ -42,7 +178,7 @@ typedef struct mdg_muc_room_view {
 typedef int (*mdg_muc_room_visit_fn)(void *ctx,
                                      const mdg_muc_room_view *view);
 
-typedef struct mdg_muc {
+struct mdg_muc {
     xmp_persistence *store;
     mdg_mam *mam;
     char local_domain[MDG_DOMAIN_MAX];
@@ -52,7 +188,8 @@ typedef struct mdg_muc {
     mdg_muc_room **rooms;
     size_t room_count;
     size_t room_cap;
-} mdg_muc;
+    uint64_t next_room_gen;
+};
 
 void mdg_muc_init(mdg_muc *m, xmp_persistence *store, mdg_mam *mam,
                   const char *local_domain, const char *muc_domain);
@@ -92,5 +229,13 @@ int mdg_muc_handle_message(mdg_muc *m, const mdg_session *sender,
 int mdg_muc_session_leave_all(mdg_muc *m, const mdg_session *session,
                               mdg_out *out);
 void mdg_muc_shutdown(mdg_muc *m, mdg_out *out);
+
+/* Test-only hooks (defined only when madrigal_core is built with
+ * MDG_TEST_HOOKS). */
+uint64_t mdg_muc_test_room_gen(const mdg_muc *m, const char *bare);
+int mdg_muc_test_bump_room_gen(mdg_muc *m, const char *bare);
+int mdg_muc_test_room_lock_deadline(const mdg_muc *m, const char *bare,
+                                    int *has_deadline,
+                                    int64_t *deadline_ms);
 
 #endif

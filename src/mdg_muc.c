@@ -46,31 +46,22 @@ typedef struct {
     xmp_affiliation affiliation;
 } mdg_muc_occupant;
 
-typedef struct {
-    int persistent;
-    int membersonly;
-    int moderated;
-    int changesubject;
-    int whois_anyone;
-    size_t maxusers;
-    int maxusers_none;
-    int has_roomname;
-    int has_roomdesc;
-    char roomname[MDG_MUC_TEXT_MAX + 1];
-    char roomdesc[MDG_MUC_TEXT_MAX + 1];
-} muc_config;
+typedef mdg_muc_config muc_config;
 
 struct mdg_muc_room {
     char bare[MDG_JID_MAX];
     char *archive;
     xmp_room_state state;
-    muc_config cfg;
+    mdg_muc_config cfg;
     char *subject;
     int has_subject_ts;
     int64_t subject_ts;
     mdg_muc_occupant *occ;
     size_t occ_count;
     size_t occ_cap;
+    uint64_t gen;
+    int has_lock_deadline;
+    int64_t lock_deadline_ms;
 };
 
 static int handle_admin_iq(mdg_muc *m, const mdg_session *sender,
@@ -272,8 +263,13 @@ static size_t room_find_index(const mdg_muc *m, const char *bare)
     return SIZE_MAX;
 }
 
-static mdg_muc_room *room_add(mdg_muc *m, const xmp_room *src,
-                              const muc_config *cfg)
+static mdg_muc_room *room_add_common(mdg_muc *m, const char *jid,
+                                     const char *archive,
+                                     xmp_room_state state,
+                                     const char *subject, int has_subject_ts,
+                                     int64_t subject_ts, const muc_config *cfg,
+                                     int has_lock_deadline,
+                                     int64_t lock_deadline_ms)
 {
     mdg_muc_room *r;
     mdg_muc_room **grown;
@@ -282,23 +278,29 @@ static mdg_muc_room *room_add(mdg_muc *m, const xmp_room *src,
     if (!r) {
         return NULL;
     }
-    copy_str(r->bare, sizeof r->bare, src->jid);
-    r->archive = dup_str(src->archive ? src->archive : "");
+    copy_str(r->bare, sizeof r->bare, jid);
+    r->archive = dup_str(archive ? archive : "");
     if (!r->archive) {
         room_free(r);
         return NULL;
     }
-    r->state = src->state;
+    r->state = state;
     r->cfg = *cfg;
-    r->has_subject_ts = src->has_subject_changed_ts ? 1 : 0;
-    r->subject_ts = src->subject_changed_ts;
-    if (src->subject && src->subject[0] != '\0') {
-        r->subject = dup_str(src->subject);
+    r->has_subject_ts = has_subject_ts ? 1 : 0;
+    r->subject_ts = subject_ts;
+    if (subject && subject[0] != '\0') {
+        r->subject = dup_str(subject);
         if (!r->subject) {
             room_free(r);
             return NULL;
         }
     }
+    r->gen = m->next_room_gen++;
+    if (m->next_room_gen == 0) {
+        m->next_room_gen = 1;
+    }
+    r->has_lock_deadline = has_lock_deadline ? 1 : 0;
+    r->lock_deadline_ms = lock_deadline_ms;
     if (m->room_count == m->room_cap) {
         size_t next = m->room_cap ? m->room_cap * 2 : 8;
 
@@ -312,6 +314,29 @@ static mdg_muc_room *room_add(mdg_muc *m, const xmp_room *src,
     }
     m->rooms[m->room_count++] = r;
     return r;
+}
+
+static mdg_muc_room *room_add(mdg_muc *m, const xmp_room *src,
+                              const muc_config *cfg)
+{
+    if (!m || !src) {
+        return NULL;
+    }
+    return room_add_common(m, src->jid, src->archive, src->state, src->subject,
+                           src->has_subject_changed_ts ? 1 : 0,
+                           src->subject_changed_ts, cfg,
+                           src->has_config_deadline_ts ? 1 : 0,
+                           src->config_deadline_ts);
+}
+
+static mdg_muc_room *room_add_dto(mdg_muc *m, const mdg_muc_room_dto *dto)
+{
+    if (!m || !dto) {
+        return NULL;
+    }
+    return room_add_common(m, dto->jid, dto->archive, dto->state, dto->subject,
+                           dto->has_subject_ts, dto->subject_ts, &dto->cfg,
+                           dto->has_lock_deadline, dto->lock_deadline_ms);
 }
 
 static mdg_muc_room *room_find(mdg_muc *m, const char *bare)
@@ -792,119 +817,73 @@ static int join_create(mdg_muc *m, const mdg_session *sender,
 {
     xmp_txn *tx = NULL;
     xmp_error err;
-    xmp_room xr;
-    xmp_room_fields fields;
-    xmp_affiliation_list alist;
-    xmp_affiliation aff = XMP_AFF_NONE;
-    bool found = false;
-    bool created = false;
     xmp_status st;
+    mdg_muc_room_dto dto;
+    mdg_muc_outcome outcome = MDG_MUC_OP_STORE_FAILURE;
     mdg_muc_room *r;
-    muc_config cfg;
     const int create_codes[2] = { 110, 201 };
     const char *id_attr = mdg_sp_attr(root, "id");
     int rc = -1;
+    xmp_affiliation aff;
+    muc_config cfg;
+    mdg_muc_outcome reservation = MDG_MUC_OP_OK;
 
-    memset(&xr, 0, sizeof xr);
-    memset(&fields, 0, sizeof fields);
-    memset(&alist, 0, sizeof alist);
+    memset(&dto, 0, sizeof dto);
     if (id_attr && id_attr[0] == '\0') {
         id_attr = NULL;
     }
-
-    for (;;) {
-        memset(&xr, 0, sizeof xr);
-        xmp_error_clear(&err);
-        st = xmp_read_begin(m->store, &tx, &err);
-        if (st != XMP_OK || !tx) {
-            mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                    "muc join read begin failed (status %d)", (int)st);
-            return presence_fail(out, sender, root, to->full, "wait",
-                                 "internal-server-error",
-                                 "muc store failure");
-        }
-        st = xmp_room_get(tx, to->bare, &xr, &found, &err);
-        if (st != XMP_OK) {
-            xmp_room_free(&xr);
-            xmp_rollback(tx);
-            mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                    "muc join room get failed (status %d)", (int)st);
-            return presence_fail(out, sender, root, to->full, "wait",
-                                 "internal-server-error",
-                                 "muc store failure");
-        }
-        if (found) {
-            xmp_error_clear(&err);
-            st = xmp_room_get_config(tx, to->bare, &fields, &err);
-            if (st == XMP_OK) {
-                xmp_error_clear(&err);
-                st = xmp_room_affiliation(tx, to->bare, sender->bare, &aff,
-                                          &err);
-            }
-            if (st == XMP_OK) {
-                xmp_error_clear(&err);
-                st = xmp_room_list_affiliations(tx, to->bare, &alist, &err);
-            }
+    if (!m->store) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc join write begin failed (status %d)", (int)XMP_UNAVAILABLE);
+        return presence_fail(out, sender, root, to->full, "wait",
+                             "internal-server-error", "muc store failure");
+    }
+    xmp_error_clear(&err);
+    st = xmp_write_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc join write begin failed (status %d)", (int)st);
+        return presence_fail(out, sender, root, to->full, "wait",
+                             "internal-server-error", "muc store failure");
+    }
+    xmp_error_clear(&err);
+    if (mdg_muc_room_claim_txn(tx, m->store, to->bare, sender->bare, nick,
+                               (int64_t)xp_wall_ms(), muc_lock_timeout_ms(),
+                               &dto, &outcome, &err) != 0) {
+        if ((outcome == MDG_MUC_OP_RESERVED_NICK_REQUIRED ||
+             outcome == MDG_MUC_OP_NICK_RESERVED) &&
+            !dto.created && dto.jid[0] != '\0') {
+            /* Preserve the sync precedence: outcast/membership/locked and
+             * re-sync checks run before the reserved-nick rejection. */
+            reservation = outcome;
+        } else {
             xmp_rollback(tx);
             tx = NULL;
-            if (st != XMP_OK) {
-                xmp_room_free(&xr);
-                xmp_room_fields_free(&fields);
-                xmp_affiliation_list_free(&alist);
-                mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                        "muc join metadata read failed (status %d)",
-                        (int)st);
-                return presence_fail(out, sender, root, to->full, "wait",
-                                     "internal-server-error",
-                                     "muc store failure");
+            if (outcome == MDG_MUC_OP_RESERVED_NICK_REQUIRED) {
+                return presence_fail(out, sender, root, to->full, "cancel",
+                                     "not-acceptable",
+                                     "reserved nickname required");
             }
-            break;
-        }
-        xmp_room_free(&xr);
-        xmp_rollback(tx);
-        tx = NULL;
-
-        xmp_error_clear(&err);
-        st = xmp_write_begin(m->store, &tx, &err);
-        if (st != XMP_OK || !tx) {
-            mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                    "muc join write begin failed (status %d)", (int)st);
+            if (outcome == MDG_MUC_OP_NICK_RESERVED) {
+                return presence_fail(out, sender, root, to->full, "cancel",
+                                     "conflict", "nickname reserved");
+            }
             return presence_fail(out, sender, root, to->full, "wait",
                                  "internal-server-error",
                                  "muc store failure");
         }
-        xmp_error_clear(&err);
-        st = xmp_room_claim(tx, to->bare, sender->bare,
-                            (int64_t)xp_wall_ms(), muc_lock_timeout_ms(),
-                            &xr, &created, &err);
-        if (st != XMP_OK) {
-            xmp_rollback(tx);
-            xmp_room_free(&xr);
-            mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                    "muc join claim failed (status %d)", (int)st);
-            return presence_fail(out, sender, root, to->full, "wait",
-                                 "internal-server-error",
-                                 "muc store failure");
-        }
+    }
+    if (dto.created) {
         xmp_error_clear(&err);
         st = xmp_commit(tx, &err);
         tx = NULL;
         if (st != XMP_OK) {
-            xmp_room_free(&xr);
             mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
                     "muc join claim commit failed (status %d)", (int)st);
             return presence_fail(out, sender, root, to->full, "wait",
-                                 "internal-server-error",
-                                 "muc store failure");
+                                 "internal-server-error", "muc store failure");
         }
-        if (!created) {
-            xmp_room_free(&xr);
-            continue;
-        }
-
-        config_defaults(&cfg);
-        r = room_add(m, &xr, &cfg);
-        xmp_room_free(&xr);
+        r = room_add_dto(m, &dto);
         if (!r) {
             return presence_fail(out, sender, root, to->full, "wait",
                                  "internal-server-error",
@@ -943,15 +922,15 @@ static int join_create(mdg_muc *m, const mdg_session *sender,
         return 0;
     }
 
-    /* Existing room path. */
+    xmp_rollback(tx);
+    tx = NULL;
+    cfg = dto.cfg;
+    aff = dto.owner_aff;
     r = room_find(m, to->bare);
-    if (xr.state == XMP_ROOM_LOCKED) {
+    if (dto.state == XMP_ROOM_LOCKED) {
         mdg_muc_occupant *self = r ? occ_find_session(r, sender) : NULL;
 
         if (!self) {
-            xmp_room_free(&xr);
-            xmp_room_fields_free(&fields);
-            xmp_affiliation_list_free(&alist);
             return presence_fail(out, sender, root, to->full, "cancel",
                                  "item-not-found", "room is locked");
         }
@@ -979,9 +958,8 @@ static int join_create(mdg_muc *m, const mdg_session *sender,
         }
     }
 
-    config_parse_fields(&fields, &cfg);
     if (!r) {
-        r = room_add(m, &xr, &cfg);
+        r = room_add_dto(m, &dto);
         if (!r) {
             rc = presence_fail(out, sender, root, to->full, "wait",
                                "internal-server-error",
@@ -999,7 +977,6 @@ static int join_create(mdg_muc *m, const mdg_session *sender,
         const int self_code_only[1] = { 110 };
 
         if (existing) {
-            /* Re-sync: other occupants, self, subject; no state change. */
             for (i = 0; i < r->occ_count; i++) {
                 mdg_muc_occupant *o = &r->occ[i];
                 char from[MDG_JID_MAX + 4];
@@ -1075,25 +1052,16 @@ static int join_create(mdg_muc *m, const mdg_session *sender,
                                "members-only room");
             goto done;
         }
-        for (i = 0; i < alist.count; i++) {
-            xmp_affiliation_entry *e = &alist.items[i];
-
-            if (!e->jid || !e->reserved_nick ||
-                e->reserved_nick[0] == '\0') {
-                continue;
-            }
-            if (strcmp(e->jid, sender->bare) == 0) {
-                if (strcmp(e->reserved_nick, nick) != 0) {
-                    rc = presence_fail(out, sender, root, to->full, "cancel",
-                                       "not-acceptable",
-                                       "reserved nickname required");
-                    goto done;
-                }
-            } else if (strcmp(e->reserved_nick, nick) == 0) {
-                rc = presence_fail(out, sender, root, to->full, "cancel",
-                                   "conflict", "nickname reserved");
-                goto done;
-            }
+        if (reservation == MDG_MUC_OP_RESERVED_NICK_REQUIRED) {
+            rc = presence_fail(out, sender, root, to->full, "cancel",
+                               "not-acceptable",
+                               "reserved nickname required");
+            goto done;
+        }
+        if (reservation == MDG_MUC_OP_NICK_RESERVED) {
+            rc = presence_fail(out, sender, root, to->full, "cancel",
+                               "conflict", "nickname reserved");
+            goto done;
         }
         if (occ_find_nick(r, nick)) {
             rc = presence_fail(out, sender, root, to->full, "cancel",
@@ -1198,16 +1166,15 @@ static int join_create(mdg_muc *m, const mdg_session *sender,
     }
 
 done:
-    xmp_room_free(&xr);
-    xmp_room_fields_free(&fields);
-    xmp_affiliation_list_free(&alist);
+    if (tx) {
+        xmp_rollback(tx);
+    }
     if (rc != 0) {
         mdg_out_free(out);
         return -1;
     }
     return 0;
 }
-
 static int handle_nick_change(mdg_muc *m, const mdg_session *sender,
                               const sp_node *root, mdg_jid *to,
                               mdg_muc_room *r, mdg_muc_occupant *occ,
@@ -1387,14 +1354,15 @@ static int leave_room(mdg_muc *m, const mdg_session *sender,
         xmp_txn *tx = NULL;
         xmp_error err;
         xmp_status st;
-        bool destroyed = false;
         muc_presence_spec sp;
 
         xmp_error_clear(&err);
         st = xmp_write_begin(m->store, &tx, &err);
         if (st == XMP_OK && tx) {
             xmp_error_clear(&err);
-            st = xmp_room_destroy(tx, r->bare, &destroyed, &err);
+            if (mdg_muc_leave_destroy_txn(tx, r->bare, &err) != 0) {
+                st = XMP_UNAVAILABLE;
+            }
         }
         if (st != XMP_OK || !tx) {
             if (tx) {
@@ -1499,13 +1467,14 @@ static int leave_room(mdg_muc *m, const mdg_session *sender,
         xmp_txn *tx = NULL;
         xmp_error err;
         xmp_status st;
-        bool destroyed = false;
 
         xmp_error_clear(&err);
         st = xmp_write_begin(m->store, &tx, &err);
         if (st == XMP_OK && tx) {
             xmp_error_clear(&err);
-            st = xmp_room_destroy(tx, r->bare, &destroyed, &err);
+            if (mdg_muc_leave_destroy_txn(tx, r->bare, &err) != 0) {
+                st = XMP_UNAVAILABLE;
+            }
         }
         if (st == XMP_OK && tx) {
             xmp_error_clear(&err);
@@ -2284,13 +2253,7 @@ static int store_activate_room(mdg_muc *m, const char *room_bare,
     xmp_txn *tx = NULL;
     xmp_error err;
     xmp_status st;
-    xmp_room_field fields[8];
-    char vals[8][MDG_MUC_TEXT_MAX + 2];
-    size_t nfields = 0;
-    xmp_room out_room;
 
-    memset(&out_room, 0, sizeof out_room);
-    config_storage(cfg, fields, vals, &nfields);
     xmp_error_clear(&err);
     st = xmp_write_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
@@ -2299,12 +2262,11 @@ static int store_activate_room(mdg_muc *m, const char *room_bare,
         return -1;
     }
     xmp_error_clear(&err);
-    st = xmp_room_set_config(tx, room_bare, fields, nfields, &out_room, &err);
-    xmp_room_free(&out_room);
-    if (st != XMP_OK) {
+    if (mdg_muc_activate_txn(tx, room_bare, cfg, &err) != 0) {
         xmp_rollback(tx);
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                "muc set_config failed (status %d)", (int)st);
+                "muc set_config failed (status %d)",
+                err.code ? (int)err.code : (int)XMP_UNAVAILABLE);
         return -1;
     }
     xmp_error_clear(&err);
@@ -2323,13 +2285,7 @@ static int store_configure_room(mdg_muc *m, const char *room_bare,
     xmp_txn *tx = NULL;
     xmp_error err;
     xmp_status st;
-    xmp_room_field fields[8];
-    char vals[8][MDG_MUC_TEXT_MAX + 2];
-    size_t nfields = 0;
-    xmp_room out_room;
 
-    memset(&out_room, 0, sizeof out_room);
-    config_storage(cfg, fields, vals, &nfields);
     xmp_error_clear(&err);
     st = xmp_write_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
@@ -2338,18 +2294,11 @@ static int store_configure_room(mdg_muc *m, const char *room_bare,
         return -1;
     }
     xmp_error_clear(&err);
-    st = xmp_room_configure(tx, room_bare, fields, nfields, &out_room, &err);
-    xmp_room_free(&out_room);
-    if (st == XMP_OK && destroy) {
-        bool destroyed = false;
-
-        xmp_error_clear(&err);
-        st = xmp_room_destroy(tx, room_bare, &destroyed, &err);
-    }
-    if (st != XMP_OK) {
+    if (mdg_muc_reconfigure_txn(tx, room_bare, cfg, destroy, &err) != 0) {
         xmp_rollback(tx);
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                "muc configure failed (status %d)", (int)st);
+                "muc configure failed (status %d)",
+                err.code ? (int)err.code : (int)XMP_UNAVAILABLE);
         return -1;
     }
     xmp_error_clear(&err);
@@ -2367,7 +2316,7 @@ static int store_destroy_room(mdg_muc *m, const char *room_bare)
     xmp_txn *tx = NULL;
     xmp_error err;
     xmp_status st;
-    bool destroyed = false;
+    int destroyed = 0;
 
     xmp_error_clear(&err);
     st = xmp_write_begin(m->store, &tx, &err);
@@ -2377,11 +2326,11 @@ static int store_destroy_room(mdg_muc *m, const char *room_bare)
         return -1;
     }
     xmp_error_clear(&err);
-    st = xmp_room_destroy(tx, room_bare, &destroyed, &err);
-    if (st != XMP_OK) {
+    if (mdg_muc_destroy_txn(tx, room_bare, &destroyed, &err) != 0) {
         xmp_rollback(tx);
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                "muc destroy failed (status %d)", (int)st);
+                "muc destroy failed (status %d)",
+                err.code ? (int)err.code : (int)XMP_UNAVAILABLE);
         return -1;
     }
     xmp_error_clear(&err);
@@ -2447,10 +2396,20 @@ static int apply_reconfigure(mdg_muc *m, mdg_muc_room *r,
     char dummy_from[MDG_JID_MAX + 4];
     size_t i;
     bool zero_occupant = r->occ_count == 0 && !cfg->persistent;
+    int all_none = 1;
+    int destroy;
 
     (void)old_from;
     (void)dummy_from;
-    if (store_configure_room(m, r->bare, cfg, zero_occupant) != 0) {
+    for (i = 0; i < r->occ_count; i++) {
+        if (r->occ[i].affiliation != XMP_AFF_NONE) {
+            all_none = 0;
+            break;
+        }
+    }
+    destroy = !cfg->persistent &&
+              (r->occ_count == 0 || (cfg->membersonly && all_none));
+    if (store_configure_room(m, r->bare, cfg, destroy) != 0) {
         if (iq_reject(out, sender, root, r->bare, "wait",
                       "internal-server-error", "muc store failure") != 0) {
             mdg_out_free(out);
@@ -2574,11 +2533,6 @@ static int apply_reconfigure(mdg_muc *m, mdg_muc_room *r,
             }
             free(v);
             if (r->occ_count == 0 && !r->cfg.persistent) {
-                if (store_destroy_room(m, r->bare) != 0) {
-                    mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                            "muc empty reconfigure destroy failed for %s",
-                            r->bare);
-                }
                 room_drop_index(m, room_find_index(m, r->bare));
                 return 0;
             }
@@ -2925,6 +2879,8 @@ static int handle_owner_iq(mdg_muc *m, const mdg_session *sender,
                 }
                 r->cfg = cfg;
                 r->state = XMP_ROOM_ACTIVE;
+                r->has_lock_deadline = 0;
+                r->lock_deadline_ms = 0;
                 if (append_iq_result(out, sender, root, room_bare) != 0) {
                     mdg_out_free(out);
                     return -1;
@@ -3393,55 +3349,694 @@ static int append_groupchat_row(xmp_txn *tx, const char *archive,
     return 0;
 }
 
+/* ---- shared MUC transaction / DTO helpers ------------------------------- */
+
+static mdg_muc_outcome outcome_from_status(xmp_status st)
+{
+    switch (st) {
+    case XMP_OK:
+        return MDG_MUC_OP_OK;
+    case XMP_NOT_FOUND:
+        return MDG_MUC_OP_NOT_FOUND;
+    case XMP_WRONG_STATE:
+        return MDG_MUC_OP_WRONG_STATE;
+    case XMP_NO_MEMORY:
+        return MDG_MUC_OP_NO_MEMORY;
+    default:
+        return MDG_MUC_OP_STORE_FAILURE;
+    }
+}
+
+static int build_groupchat_node_pair(const sg_node *base,
+                                     const char *room_bare,
+                                     const char *room_uid,
+                                     const char *leaf_bare,
+                                     const char *leaf_uid,
+                                     sg_node **room_out, sg_node **leaf_out)
+{
+    sg_node *room = NULL;
+    sg_node *leaf = NULL;
+
+    if (room_out)
+        *room_out = NULL;
+    if (leaf_out)
+        *leaf_out = NULL;
+    if (!base || !room_bare || !room_uid) {
+        return -1;
+    }
+    room = sg_clone(base);
+    if (!room || append_stanza_id(room, room_uid, room_bare) != 0) {
+        mdg_sg_free(room);
+        return -1;
+    }
+    if (leaf_bare && leaf_uid) {
+        leaf = sg_clone(room);
+        if (!leaf || append_stanza_id(leaf, leaf_uid, leaf_bare) != 0) {
+            mdg_sg_free(leaf);
+            mdg_sg_free(room);
+            return -1;
+        }
+    }
+    if (room_out)
+        *room_out = room;
+    else
+        mdg_sg_free(room);
+    if (leaf_out)
+        *leaf_out = leaf;
+    else
+        mdg_sg_free(leaf);
+    return 0;
+}
+
+int mdg_muc_build_groupchat_base(const sp_node *root, const char *from_jid,
+                                 int whois_anyone, xmp_affiliation aff,
+                                 xmp_role role, const char *sender_full,
+                                 uint8_t **bytes, size_t *len)
+{
+    sg_node *blob = NULL;
+    char *ser = NULL;
+    size_t ser_len = 0;
+
+    if (bytes)
+        *bytes = NULL;
+    if (len)
+        *len = 0;
+    if (!root || !from_jid || !bytes || !len) {
+        return -1;
+    }
+    blob = build_groupchat_blob(root, from_jid, NULL);
+    if (!blob) {
+        return -1;
+    }
+    if (whois_anyone &&
+        append_anon_item(blob, aff, role, sender_full) != 0) {
+        mdg_sg_free(blob);
+        return -1;
+    }
+    if (serialize_sg(blob, &ser, &ser_len) != 0) {
+        mdg_sg_free(blob);
+        return -1;
+    }
+    mdg_sg_free(blob);
+    *bytes = (uint8_t *)ser;
+    *len = ser_len;
+    return 0;
+}
+
+int mdg_muc_parse_sg_bytes(const uint8_t *bytes, size_t len,
+                           sp_node **sp_out, sg_node **sg_out)
+{
+    sp_node *sp = NULL;
+    sg_node *sg = NULL;
+
+    if (sp_out)
+        *sp_out = NULL;
+    if (sg_out)
+        *sg_out = NULL;
+    if (!bytes || len == 0 || !sp_out || !sg_out) {
+        return -1;
+    }
+    if (mdg_sp_parse_stanza(bytes, len, &sp) != MDG_SG_OK || !sp) {
+        mdg_sp_free(sp);
+        return -1;
+    }
+    if (mdg_sg_from_sp(sp, NULL, &sg) != MDG_SG_OK || !sg) {
+        mdg_sp_free(sp);
+        mdg_sg_free(sg);
+        return -1;
+    }
+    *sp_out = sp;
+    *sg_out = sg;
+    return 0;
+}
+
+int mdg_muc_build_groupchat_blobs(const sg_node *base, const char *room_bare,
+                                  const char *room_uid,
+                                  const char *leaf_bare, const char *leaf_uid,
+                                  uint8_t **room_bytes, size_t *room_len,
+                                  uint8_t **leaf_bytes, size_t *leaf_len)
+{
+    sg_node *room_node = NULL;
+    sg_node *leaf_node = NULL;
+    char *rbytes = NULL;
+    size_t rlen = 0;
+    char *lbytes = NULL;
+    size_t llen = 0;
+
+    if (room_bytes)
+        *room_bytes = NULL;
+    if (room_len)
+        *room_len = 0;
+    if (leaf_bytes)
+        *leaf_bytes = NULL;
+    if (leaf_len)
+        *leaf_len = 0;
+    if (!base || !room_bare || !room_uid || !room_bytes || !room_len ||
+        !leaf_bytes || !leaf_len) {
+        return -1;
+    }
+    if ((leaf_bare == NULL) != (leaf_uid == NULL)) {
+        return -1;
+    }
+    if (build_groupchat_node_pair(base, room_bare, room_uid, leaf_bare,
+                                  leaf_uid, &room_node, &leaf_node) != 0) {
+        return -1;
+    }
+    if (serialize_sg(room_node, &rbytes, &rlen) != 0) {
+        mdg_sg_free(room_node);
+        mdg_sg_free(leaf_node);
+        return -1;
+    }
+    if (leaf_node && serialize_sg(leaf_node, &lbytes, &llen) != 0) {
+        free(rbytes);
+        mdg_sg_free(room_node);
+        mdg_sg_free(leaf_node);
+        return -1;
+    }
+    mdg_sg_free(room_node);
+    mdg_sg_free(leaf_node);
+    *room_bytes = (uint8_t *)rbytes;
+    *room_len = rlen;
+    *leaf_bytes = (uint8_t *)lbytes;
+    *leaf_len = llen;
+    return 0;
+}
+
+void mdg_muc_archive_resp_free(mdg_muc_archive_resp *resp)
+{
+    if (!resp) {
+        return;
+    }
+    free(resp->leaf_uids);
+    memset(resp, 0, sizeof *resp);
+}
+
+int mdg_muc_room_claim_txn(xmp_txn *tx, xmp_persistence *store,
+                           const char *room_bare, const char *owner_bare,
+                           const char *nick, int64_t now_ms,
+                           int64_t lock_timeout_ms, mdg_muc_room_dto *out,
+                           mdg_muc_outcome *outcome, xmp_error *err)
+{
+    xmp_room xr;
+    bool created = false;
+    xmp_status st;
+    xmp_room_fields fields;
+    xmp_affiliation_list alist;
+    size_t i;
+
+    if (out)
+        memset(out, 0, sizeof *out);
+    if (outcome)
+        *outcome = MDG_MUC_OP_STORE_FAILURE;
+    if (!tx || !store || !room_bare || !owner_bare || !nick || !out ||
+        !outcome) {
+        return -1;
+    }
+    memset(&xr, 0, sizeof xr);
+    memset(&fields, 0, sizeof fields);
+    memset(&alist, 0, sizeof alist);
+    xmp_error_clear(err);
+    st = xmp_room_claim(tx, room_bare, owner_bare, now_ms, lock_timeout_ms,
+                        &xr, &created, err);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc room claim txn failed (status %d)", (int)st);
+        *outcome = outcome_from_status(st);
+        xmp_room_free(&xr);
+        return -1;
+    }
+    copy_str(out->jid, sizeof out->jid,
+             xr.jid ? xr.jid : room_bare);
+    copy_str(out->archive, sizeof out->archive,
+             xr.archive ? xr.archive : "");
+    out->state = xr.state;
+    out->created = created ? 1 : 0;
+    copy_str(out->subject, sizeof out->subject,
+             xr.subject ? xr.subject : "");
+    out->has_subject_ts = xr.has_subject_changed_ts ? 1 : 0;
+    out->subject_ts = xr.subject_changed_ts;
+    out->has_lock_deadline = xr.has_config_deadline_ts ? 1 : 0;
+    out->lock_deadline_ms = xr.config_deadline_ts;
+
+    if (created) {
+        config_defaults(&out->cfg);
+        out->owner_aff = XMP_AFF_OWNER;
+        *outcome = MDG_MUC_OP_OK;
+        xmp_room_free(&xr);
+        return 0;
+    }
+    xmp_error_clear(err);
+    st = xmp_room_get_config(tx, room_bare, &fields, err);
+    if (st == XMP_OK) {
+        config_parse_fields(&fields, &out->cfg);
+        xmp_error_clear(err);
+        st = xmp_room_affiliation(tx, room_bare, owner_bare,
+                                  &out->owner_aff, err);
+    }
+    if (st == XMP_OK) {
+        xmp_error_clear(err);
+        st = xmp_room_list_affiliations(tx, room_bare, &alist, err);
+    }
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc room claim metadata read failed (status %d)", (int)st);
+        *outcome = outcome_from_status(st);
+        xmp_room_fields_free(&fields);
+        xmp_affiliation_list_free(&alist);
+        xmp_room_free(&xr);
+        return -1;
+    }
+    for (i = 0; i < alist.count; i++) {
+        xmp_affiliation_entry *e = &alist.items[i];
+
+        if (!e->jid || !e->reserved_nick || e->reserved_nick[0] == '\0') {
+            continue;
+        }
+        if (strcmp(e->jid, owner_bare) == 0) {
+            if (strcmp(e->reserved_nick, nick) != 0) {
+                *outcome = MDG_MUC_OP_RESERVED_NICK_REQUIRED;
+                xmp_room_fields_free(&fields);
+                xmp_affiliation_list_free(&alist);
+                xmp_room_free(&xr);
+                return -1;
+            }
+        } else if (strcmp(e->reserved_nick, nick) == 0) {
+            *outcome = MDG_MUC_OP_NICK_RESERVED;
+            xmp_room_fields_free(&fields);
+            xmp_affiliation_list_free(&alist);
+            xmp_room_free(&xr);
+            return -1;
+        }
+    }
+    xmp_room_fields_free(&fields);
+    xmp_affiliation_list_free(&alist);
+    xmp_room_free(&xr);
+    *outcome = MDG_MUC_OP_OK;
+    return 0;
+}
+
+int mdg_muc_activate_txn(xmp_txn *tx, const char *room_bare,
+                         const mdg_muc_config *cfg, xmp_error *err)
+{
+    xmp_room_field fields[8];
+    char vals[8][MDG_MUC_TEXT_MAX + 2];
+    size_t nfields = 0;
+    xmp_room out_room;
+    xmp_status st;
+
+    if (!tx || !room_bare || !cfg) {
+        return -1;
+    }
+    memset(&out_room, 0, sizeof out_room);
+    config_storage((const muc_config *)cfg, fields, vals, &nfields);
+    st = xmp_room_set_config(tx, room_bare, fields, nfields, &out_room, err);
+    xmp_room_free(&out_room);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc activate txn failed (status %d)", (int)st);
+        return -1;
+    }
+    return 0;
+}
+
+int mdg_muc_reconfigure_txn(xmp_txn *tx, const char *room_bare,
+                            const mdg_muc_config *cfg, int destroy,
+                            xmp_error *err)
+{
+    xmp_room_field fields[8];
+    char vals[8][MDG_MUC_TEXT_MAX + 2];
+    size_t nfields = 0;
+    xmp_room out_room;
+    xmp_status st;
+
+    if (!tx || !room_bare || !cfg) {
+        return -1;
+    }
+    memset(&out_room, 0, sizeof out_room);
+    config_storage((const muc_config *)cfg, fields, vals, &nfields);
+    st = xmp_room_configure(tx, room_bare, fields, nfields, &out_room, err);
+    xmp_room_free(&out_room);
+    if (st == XMP_OK && destroy) {
+        bool destroyed = false;
+
+        xmp_error_clear(err);
+        st = xmp_room_destroy(tx, room_bare, &destroyed, err);
+        if (st == XMP_OK && !destroyed) {
+            xmp_error_clear(err);
+            if (err)
+                err->code = XMP_UNAVAILABLE;
+            st = XMP_UNAVAILABLE;
+        }
+    }
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc reconfigure txn failed (status %d)", (int)st);
+        return -1;
+    }
+    return 0;
+}
+
+int mdg_muc_destroy_txn(xmp_txn *tx, const char *room_bare, int *destroyed,
+                        xmp_error *err)
+{
+    bool d = false;
+    xmp_status st;
+
+    if (destroyed)
+        *destroyed = 0;
+    if (!tx || !room_bare) {
+        return -1;
+    }
+    st = xmp_room_destroy(tx, room_bare, &d, err);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc destroy txn failed (status %d)", (int)st);
+        return -1;
+    }
+    if (destroyed)
+        *destroyed = d ? 1 : 0;
+    return 0;
+}
+
+int mdg_muc_admin_aff_txn(xmp_txn *tx, const char *room_bare,
+                          const mdg_muc_admin_item *items, size_t count,
+                          int will_empty, xmp_error *err)
+{
+    size_t i;
+    xmp_status st;
+
+    if (!tx || !room_bare || (count > 0 && !items)) {
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        xmp_nick_action na;
+        const char *nick = NULL;
+
+        if (items[i].aff == XMP_AFF_OUTCAST) {
+            na = XMP_NICK_CLEAR;
+        } else if (items[i].has_nick) {
+            na = XMP_NICK_SET;
+            nick = items[i].nick;
+        } else {
+            na = XMP_NICK_KEEP;
+        }
+        xmp_error_clear(err);
+        st = xmp_room_set_affiliation(tx, room_bare, items[i].jid,
+                                      items[i].aff, na, nick, err);
+        if (st != XMP_OK) {
+            mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                    "muc admin aff txn set_affiliation failed (status %d)",
+                    (int)st);
+            return -1;
+        }
+    }
+    if (will_empty) {
+        bool destroyed = false;
+
+        xmp_error_clear(err);
+        st = xmp_room_destroy(tx, room_bare, &destroyed, err);
+        if (st != XMP_OK) {
+            mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                    "muc admin aff txn destroy failed (status %d)", (int)st);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int mdg_muc_leave_destroy_txn(xmp_txn *tx, const char *room_bare,
+                              xmp_error *err)
+{
+    bool destroyed = false;
+    xmp_status st;
+
+    if (!tx || !room_bare) {
+        return -1;
+    }
+    st = xmp_room_destroy(tx, room_bare, &destroyed, err);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc leave destroy txn failed (status %d)", (int)st);
+        return -1;
+    }
+    return 0;
+}
+
+int mdg_muc_groupchat_archive_txn(xmp_txn *tx, xmp_persistence *store,
+                                  const mdg_muc_archive_req *req,
+                                  mdg_muc_archive_resp *resp,
+                                  xmp_error *err)
+{
+    sp_node *sp = NULL;
+    sg_node *base_sg = NULL;
+    sg_node *room_node = NULL;
+    sg_node *leaf_node = NULL;
+    char *room_bytes = NULL;
+    size_t room_len = 0;
+    char *leaf_bytes = NULL;
+    size_t leaf_len = 0;
+    char (*leaf_uids)[XMP_UID_BUF] = NULL;
+    xmp_status st;
+    size_t i;
+    mdg_muc_outcome fail_outcome = MDG_MUC_OP_STORE_FAILURE;
+
+    if (resp) {
+        memset(resp, 0, sizeof *resp);
+        resp->outcome = MDG_MUC_OP_STORE_FAILURE;
+    }
+    if (!tx || !store || !req || !resp || !req->room[0] ||
+        !req->archive[0] || !req->sender_bare[0] || !req->base_blob ||
+        req->base_len == 0 || (req->distinct_count > 0 &&
+                               !req->distinct_bares)) {
+        return -1;
+    }
+    if (mdg_muc_parse_sg_bytes(req->base_blob, req->base_len, &sp,
+                               &base_sg) != 0) {
+        fail_outcome = MDG_MUC_OP_NO_MEMORY;
+        goto fail;
+    }
+    mdg_sp_free(sp);
+    sp = NULL;
+    xmp_error_clear(err);
+    st = xmp_new_uid(store, resp->room_uid, err);
+    if (st != XMP_OK) {
+        fail_outcome = outcome_from_status(st);
+        if (fail_outcome == MDG_MUC_OP_OK)
+            fail_outcome = MDG_MUC_OP_STORE_FAILURE;
+        goto fail;
+    }
+    if (req->distinct_count > 0) {
+        leaf_uids = calloc(req->distinct_count, sizeof *leaf_uids);
+        if (!leaf_uids) {
+            fail_outcome = MDG_MUC_OP_NO_MEMORY;
+            goto fail;
+        }
+    }
+    for (i = 0; i < req->distinct_count; i++) {
+        xmp_error_clear(err);
+        st = xmp_new_uid(store, leaf_uids[i], err);
+        if (st != XMP_OK) {
+            fail_outcome = outcome_from_status(st);
+            if (fail_outcome == MDG_MUC_OP_OK)
+                fail_outcome = MDG_MUC_OP_STORE_FAILURE;
+            goto fail;
+        }
+    }
+    if (build_groupchat_node_pair(base_sg, req->room, resp->room_uid, NULL,
+                                  NULL, &room_node, NULL) != 0 ||
+        serialize_sg(room_node, &room_bytes, &room_len) != 0) {
+        fail_outcome = MDG_MUC_OP_NO_MEMORY;
+        goto fail;
+    }
+    xmp_error_clear(err);
+    if (append_groupchat_row(tx, req->archive, resp->room_uid,
+                             req->sender_bare, req->ts, room_bytes, room_len,
+                             req->body, NULL, err) != 0) {
+        fail_outcome = outcome_from_status(err ? err->code : XMP_UNAVAILABLE);
+        if (fail_outcome == MDG_MUC_OP_OK)
+            fail_outcome = MDG_MUC_OP_STORE_FAILURE;
+        goto fail;
+    }
+    for (i = 0; i < req->distinct_count; i++) {
+        xmp_mirror_ref mirror;
+
+        mdg_sg_free(leaf_node);
+        leaf_node = NULL;
+        free(leaf_bytes);
+        leaf_bytes = NULL;
+        if (build_groupchat_node_pair(base_sg, req->room, resp->room_uid,
+                                      req->distinct_bares[i], leaf_uids[i],
+                                      NULL, &leaf_node) != 0 ||
+            serialize_sg(leaf_node, &leaf_bytes, &leaf_len) != 0) {
+            fail_outcome = MDG_MUC_OP_NO_MEMORY;
+            goto fail;
+        }
+        memset(&mirror, 0, sizeof mirror);
+        mirror.archive = req->archive;
+        copy_str(mirror.uid, sizeof mirror.uid, resp->room_uid);
+        xmp_error_clear(err);
+        if (append_groupchat_row(tx, req->distinct_bares[i], leaf_uids[i],
+                                 req->room, req->ts, leaf_bytes, leaf_len,
+                                 req->body, &mirror, err) != 0) {
+            fail_outcome =
+                outcome_from_status(err ? err->code : XMP_UNAVAILABLE);
+            if (fail_outcome == MDG_MUC_OP_OK)
+                fail_outcome = MDG_MUC_OP_STORE_FAILURE;
+            goto fail;
+        }
+    }
+    free(room_bytes);
+    free(leaf_bytes);
+    mdg_sg_free(room_node);
+    mdg_sg_free(leaf_node);
+    mdg_sg_free(base_sg);
+    resp->outcome = MDG_MUC_OP_OK;
+    resp->leaf_uids = leaf_uids;
+    resp->count = req->distinct_count;
+    return 0;
+
+fail:
+    mdg_sp_free(sp);
+    mdg_sg_free(base_sg);
+    mdg_sg_free(room_node);
+    mdg_sg_free(leaf_node);
+    free(room_bytes);
+    free(leaf_bytes);
+    free(leaf_uids);
+    memset(resp, 0, sizeof *resp);
+    resp->outcome = fail_outcome;
+    return -1;
+}
+
+int mdg_muc_subject_archive_txn(xmp_txn *tx, xmp_persistence *store,
+                                const mdg_muc_subject_req *req,
+                                mdg_muc_subject_resp *resp,
+                                xmp_error *err)
+{
+    sp_node *sp = NULL;
+    sg_node *base_sg = NULL;
+    sg_node *room_node = NULL;
+    char *room_bytes = NULL;
+    size_t room_len = 0;
+    xmp_status st;
+    bool changed = false;
+    mdg_muc_outcome fail_outcome = MDG_MUC_OP_STORE_FAILURE;
+
+    if (resp) {
+        memset(resp, 0, sizeof *resp);
+        resp->outcome = MDG_MUC_OP_STORE_FAILURE;
+    }
+    if (!tx || !store || !req || !resp || !req->room[0] ||
+        !req->archive[0] || !req->sender_bare[0] || !req->base_blob ||
+        req->base_len == 0 || strlen(req->subject) > MDG_MUC_TEXT_MAX) {
+        return -1;
+    }
+    if (mdg_muc_parse_sg_bytes(req->base_blob, req->base_len, &sp,
+                               &base_sg) != 0) {
+        fail_outcome = MDG_MUC_OP_NO_MEMORY;
+        goto fail;
+    }
+    mdg_sp_free(sp);
+    sp = NULL;
+    xmp_error_clear(err);
+    st = xmp_new_uid(store, resp->room_uid, err);
+    if (st != XMP_OK) {
+        fail_outcome = outcome_from_status(st);
+        if (fail_outcome == MDG_MUC_OP_OK)
+            fail_outcome = MDG_MUC_OP_STORE_FAILURE;
+        goto fail;
+    }
+    if (build_groupchat_node_pair(base_sg, req->room, resp->room_uid, NULL,
+                                  NULL, &room_node, NULL) != 0 ||
+        serialize_sg(room_node, &room_bytes, &room_len) != 0) {
+        fail_outcome = MDG_MUC_OP_NO_MEMORY;
+        goto fail;
+    }
+    xmp_error_clear(err);
+    st = xmp_room_set_subject(tx, req->room, req->subject, req->ts, &changed,
+                              err);
+    if (st != XMP_OK) {
+        fail_outcome = outcome_from_status(st);
+        goto fail;
+    }
+    xmp_error_clear(err);
+    if (append_groupchat_row(tx, req->archive, resp->room_uid,
+                             req->sender_bare, req->ts, room_bytes, room_len,
+                             NULL, NULL, err) != 0) {
+        fail_outcome = outcome_from_status(err ? err->code : XMP_UNAVAILABLE);
+        if (fail_outcome == MDG_MUC_OP_OK)
+            fail_outcome = MDG_MUC_OP_STORE_FAILURE;
+        goto fail;
+    }
+    free(room_bytes);
+    mdg_sg_free(room_node);
+    mdg_sg_free(base_sg);
+    resp->outcome = MDG_MUC_OP_OK;
+    resp->changed = changed ? 1 : 0;
+    return 0;
+
+fail:
+    mdg_sp_free(sp);
+    mdg_sg_free(base_sg);
+    mdg_sg_free(room_node);
+    free(room_bytes);
+    memset(resp, 0, sizeof *resp);
+    resp->outcome = fail_outcome;
+    return -1;
+}
+
+int mdg_muc_sweep_txn(xmp_txn *tx, int64_t now_ms, xmp_string_list *removed,
+                      xmp_error *err)
+{
+    xmp_status st;
+
+    if (!tx || !removed) {
+        return -1;
+    }
+    st = xmp_room_sweep_expired(tx, now_ms, removed, err);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc sweep txn failed (status %d)", (int)st);
+        return -1;
+    }
+    return 0;
+}
+
 static int handle_groupchat_body(mdg_muc *m, const mdg_session *sender,
                                  const sp_node *root, mdg_muc_room *r,
                                  const mdg_muc_occupant *occ,
                                  const char *body_text, mdg_out *out)
 {
     size_t n = r->occ_count;
-    const char **distinct = NULL;
+    char (*distinct)[MDG_JID_MAX] = NULL;
     size_t *occ_idx = NULL;
-    char (*leaf_uids)[XMP_UID_BUF] = NULL;
-    sg_node **leaf_blobs = NULL;
     size_t dcount = 0;
     char from[MDG_JID_MAX + 4];
-    char room_uid[XMP_UID_BUF];
-    sg_node *blob = NULL;
-    char *room_bytes = NULL;
-    size_t room_len = 0;
+    uint8_t *base_bytes = NULL;
+    size_t base_len = 0;
+    mdg_muc_archive_req req;
+    mdg_muc_archive_resp resp;
     xmp_txn *tx = NULL;
     xmp_error err;
     xmp_status st;
     int64_t now = (int64_t)xp_wall_ms();
     size_t i;
     int rc = -1;
+    sp_node *base_sp = NULL;
+    sg_node *base_sg = NULL;
+    sg_node **leaf_nodes = NULL;
 
+    memset(&req, 0, sizeof req);
+    memset(&resp, 0, sizeof resp);
     if (build_from_jid(from, sizeof from, r->bare, occ->nick) != 0) {
         return -1;
     }
-    distinct = calloc(n, sizeof *distinct);
-    occ_idx = calloc(n, sizeof *occ_idx);
-    leaf_uids = calloc(n, sizeof *leaf_uids);
-    leaf_blobs = calloc(n, sizeof *leaf_blobs);
-    if (!distinct || !occ_idx || !leaf_uids || !leaf_blobs) {
-        goto done;
-    }
-    blob = build_groupchat_blob(root, from, NULL);
-    if (!blob) {
-        goto done;
-    }
-    if (r->cfg.whois_anyone &&
-        append_anon_item(blob, occ->affiliation, occ->role,
-                         sender->full) != 0) {
-        goto done;
-    }
-    xmp_error_clear(&err);
-    if (xmp_new_uid(m->store, room_uid, &err) != XMP_OK) {
-        goto done;
-    }
-    if (append_stanza_id(blob, room_uid, r->bare) != 0 ||
-        serialize_sg(blob, &room_bytes, &room_len) != 0) {
-        goto done;
+    if (n > 0) {
+        distinct = calloc(n, sizeof *distinct);
+        occ_idx = calloc(n, sizeof *occ_idx);
+        if (!distinct || !occ_idx) {
+            goto done;
+        }
     }
     for (i = 0; i < n; i++) {
         const char *bare = r->occ[i].session->bare;
@@ -3456,22 +4051,27 @@ static int handle_groupchat_body(mdg_muc *m, const mdg_session *sender,
             }
         }
         if (!found) {
-            distinct[dcount] = bare;
+            copy_str(distinct[dcount], MDG_JID_MAX, bare);
             occ_idx[i] = dcount;
             dcount++;
         }
     }
-    for (i = 0; i < dcount; i++) {
-        xmp_error_clear(&err);
-        if (xmp_new_uid(m->store, leaf_uids[i], &err) != XMP_OK) {
-            goto done;
-        }
-        leaf_blobs[i] = sg_clone(blob);
-        if (!leaf_blobs[i] ||
-            append_stanza_id(leaf_blobs[i], leaf_uids[i], distinct[i]) != 0) {
-            goto done;
-        }
+    if (mdg_muc_build_groupchat_base(root, from, r->cfg.whois_anyone,
+                                     occ->affiliation, occ->role,
+                                     sender->full, &base_bytes,
+                                     &base_len) != 0) {
+        goto done;
     }
+    copy_str(req.room, sizeof req.room, r->bare);
+    copy_str(req.archive, sizeof req.archive, r->archive);
+    copy_str(req.sender_bare, sizeof req.sender_bare, sender->bare);
+    req.whois_anyone = r->cfg.whois_anyone;
+    req.ts = now;
+    req.base_blob = base_bytes;
+    req.base_len = base_len;
+    req.body = (char *)(void *)body_text;
+    req.distinct_bares = distinct;
+    req.distinct_count = dcount;
 
     xmp_error_clear(&err);
     st = xmp_write_begin(m->store, &tx, &err);
@@ -3481,34 +4081,11 @@ static int handle_groupchat_body(mdg_muc *m, const mdg_session *sender,
         goto store_fail;
     }
     xmp_error_clear(&err);
-    if (append_groupchat_row(tx, r->archive, room_uid, sender->bare, now,
-                             room_bytes, room_len, body_text, NULL, &err) !=
-        0) {
+    if (mdg_muc_groupchat_archive_txn(tx, m->store, &req, &resp, &err) != 0) {
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                "muc room archive append failed");
+                "muc groupchat archive failed (status %d)",
+                err.code ? (int)err.code : (int)XMP_UNAVAILABLE);
         goto store_fail;
-    }
-    for (i = 0; i < dcount; i++) {
-        char *bytes = NULL;
-        size_t len = 0;
-        xmp_mirror_ref mirror;
-
-        if (serialize_sg(leaf_blobs[i], &bytes, &len) != 0) {
-            free(bytes);
-            goto store_fail;
-        }
-        memset(&mirror, 0, sizeof mirror);
-        mirror.archive = r->archive;
-        copy_str(mirror.uid, sizeof mirror.uid, room_uid);
-        xmp_error_clear(&err);
-        st = append_groupchat_row(tx, distinct[i], leaf_uids[i], r->bare, now,
-                                  bytes, len, body_text, &mirror, &err);
-        free(bytes);
-        if (st != 0) {
-            mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                    "muc mirror archive append failed for %s", distinct[i]);
-            goto store_fail;
-        }
     }
     xmp_error_clear(&err);
     st = xmp_commit(tx, &err);
@@ -3518,9 +4095,27 @@ static int handle_groupchat_body(mdg_muc *m, const mdg_session *sender,
                 "muc message commit failed (status %d)", (int)st);
         goto store_fail;
     }
-
+    if (mdg_muc_parse_sg_bytes(base_bytes, base_len, &base_sp,
+                               &base_sg) != 0) {
+        goto done;
+    }
+    mdg_sp_free(base_sp);
+    base_sp = NULL;
+    if (dcount > 0) {
+        leaf_nodes = calloc(dcount, sizeof *leaf_nodes);
+        if (!leaf_nodes) {
+            goto done;
+        }
+        for (i = 0; i < dcount; i++) {
+            if (build_groupchat_node_pair(base_sg, r->bare, resp.room_uid,
+                                          distinct[i], resp.leaf_uids[i],
+                                          NULL, &leaf_nodes[i]) != 0) {
+                goto done;
+            }
+        }
+    }
     for (i = 0; i < n; i++) {
-        sg_node *wire = sg_clone(leaf_blobs[occ_idx[i]]);
+        sg_node *wire = sg_clone(leaf_nodes[occ_idx[i]]);
 
         if (!wire ||
             node_add_attr(wire, "to", r->occ[i].session->full) != 0) {
@@ -3549,17 +4144,18 @@ store_fail:
         rc = 0;
     }
 done:
-    free(room_bytes);
-    if (leaf_blobs) {
-        for (i = 0; i < n; i++) {
-            mdg_sg_free(leaf_blobs[i]);
+    if (leaf_nodes) {
+        for (i = 0; i < dcount; i++) {
+            mdg_sg_free(leaf_nodes[i]);
         }
     }
-    free(leaf_blobs);
-    free(leaf_uids);
+    free(leaf_nodes);
+    mdg_sg_free(base_sg);
+    mdg_sp_free(base_sp);
+    free(base_bytes);
     free(occ_idx);
-    free((void *)distinct);
-    mdg_sg_free(blob);
+    free(distinct);
+    mdg_muc_archive_resp_free(&resp);
     return rc;
 }
 
@@ -3569,18 +4165,22 @@ static int handle_groupchat_subject(mdg_muc *m, const mdg_session *sender,
                                     const char *subject_text, mdg_out *out)
 {
     char from[MDG_JID_MAX + 4];
-    char room_uid[XMP_UID_BUF];
-    sg_node *blob = NULL;
-    char *room_bytes = NULL;
-    size_t room_len = 0;
+    uint8_t *base_bytes = NULL;
+    size_t base_len = 0;
+    mdg_muc_subject_req req;
+    mdg_muc_subject_resp resp;
     xmp_txn *tx = NULL;
     xmp_error err;
     xmp_status st;
-    bool changed = false;
     int64_t now = (int64_t)xp_wall_ms();
     size_t i;
     int rc = -1;
+    sp_node *base_sp = NULL;
+    sg_node *base_sg = NULL;
+    sg_node *room_node = NULL;
 
+    memset(&req, 0, sizeof req);
+    memset(&resp, 0, sizeof resp);
     if (strlen(subject_text) > MDG_MUC_TEXT_MAX) {
         if (message_fail(out, sender, root, r->bare, "modify", "bad-request",
                          "subject too long") != 0) {
@@ -3591,21 +4191,21 @@ static int handle_groupchat_subject(mdg_muc *m, const mdg_session *sender,
     if (build_from_jid(from, sizeof from, r->bare, occ->nick) != 0) {
         return -1;
     }
-    blob = build_groupchat_blob(root, from, NULL);
-    if (!blob) {
+    if (mdg_muc_build_groupchat_base(root, from, r->cfg.whois_anyone,
+                                     occ->affiliation, occ->role,
+                                     sender->full, &base_bytes,
+                                     &base_len) != 0) {
         goto done;
     }
-    if (r->cfg.whois_anyone &&
-        append_anon_item(blob, occ->affiliation, occ->role,
-                         sender->full) != 0) {
-        goto done;
-    }
-    xmp_error_clear(&err);
-    if (xmp_new_uid(m->store, room_uid, &err) != XMP_OK ||
-        append_stanza_id(blob, room_uid, r->bare) != 0 ||
-        serialize_sg(blob, &room_bytes, &room_len) != 0) {
-        goto done;
-    }
+    copy_str(req.room, sizeof req.room, r->bare);
+    copy_str(req.archive, sizeof req.archive, r->archive);
+    copy_str(req.sender_bare, sizeof req.sender_bare, sender->bare);
+    req.whois_anyone = r->cfg.whois_anyone;
+    req.ts = now;
+    req.base_blob = base_bytes;
+    req.base_len = base_len;
+    copy_str(req.subject, sizeof req.subject, subject_text);
+
     xmp_error_clear(&err);
     st = xmp_write_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
@@ -3614,17 +4214,10 @@ static int handle_groupchat_subject(mdg_muc *m, const mdg_session *sender,
         goto store_fail;
     }
     xmp_error_clear(&err);
-    st = xmp_room_set_subject(tx, r->bare, subject_text, now, &changed, &err);
-    if (st != XMP_OK) {
+    if (mdg_muc_subject_archive_txn(tx, m->store, &req, &resp, &err) != 0) {
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                "muc subject store failed (status %d)", (int)st);
-        goto store_fail;
-    }
-    xmp_error_clear(&err);
-    if (append_groupchat_row(tx, r->archive, room_uid, sender->bare, now,
-                             room_bytes, room_len, NULL, NULL, &err) != 0) {
-        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                "muc subject archive append failed");
+                "muc subject store failed (status %d)",
+                err.code ? (int)err.code : (int)XMP_UNAVAILABLE);
         goto store_fail;
     }
     xmp_error_clear(&err);
@@ -3642,8 +4235,18 @@ static int handle_groupchat_subject(mdg_muc *m, const mdg_session *sender,
     }
     r->has_subject_ts = 1;
     r->subject_ts = now;
+    if (mdg_muc_parse_sg_bytes(base_bytes, base_len, &base_sp,
+                               &base_sg) != 0) {
+        goto done;
+    }
+    mdg_sp_free(base_sp);
+    base_sp = NULL;
+    if (build_groupchat_node_pair(base_sg, r->bare, resp.room_uid, NULL, NULL,
+                                  &room_node, NULL) != 0) {
+        goto done;
+    }
     for (i = 0; i < r->occ_count; i++) {
-        sg_node *wire = sg_clone(blob);
+        sg_node *wire = sg_clone(room_node);
 
         if (!wire ||
             node_add_attr(wire, "to", r->occ[i].session->full) != 0) {
@@ -3659,6 +4262,7 @@ static int handle_groupchat_subject(mdg_muc *m, const mdg_session *sender,
             r->bare);
     rc = 0;
     goto done;
+
 store_fail:
     if (tx) {
         xmp_rollback(tx);
@@ -3671,11 +4275,12 @@ store_fail:
         rc = 0;
     }
 done:
-    free(room_bytes);
-    mdg_sg_free(blob);
+    mdg_sg_free(room_node);
+    mdg_sg_free(base_sg);
+    mdg_sp_free(base_sp);
+    free(base_bytes);
     return rc;
 }
-
 static int handle_groupchat_plain(mdg_muc *m, const mdg_session *sender,
                                   const sp_node *root, mdg_muc_room *r,
                                   const mdg_muc_occupant *occ, mdg_out *out)
@@ -3881,16 +4486,7 @@ int mdg_muc_handle_message(mdg_muc *m, const mdg_session *sender,
 
 /* ---- moderation / admin lists ------------------------------------------- */
 
-typedef struct {
-    int is_aff;
-    xmp_role role;
-    xmp_affiliation aff;
-    char jid[MDG_JID_MAX];
-    int has_nick;
-    char nick[MDG_RESOURCE_MAX];
-    int has_reason;
-    char reason[MDG_MUC_TEXT_MAX + 1];
-} muc_admin_item;
+typedef mdg_muc_admin_item muc_admin_item;
 
 static int aff_rank(xmp_affiliation a)
 {
@@ -4584,41 +5180,17 @@ static int apply_aff_items(mdg_muc *m, mdg_muc_room *r,
         return admin_error(out, sender, root, r->bare, "wait",
                            "internal-server-error", "muc store failure");
     }
-    for (i = 0; i < count; i++) {
-        xmp_nick_action na;
-        const char *nick = NULL;
-
-        if (items[i].aff == XMP_AFF_OUTCAST) {
-            na = XMP_NICK_CLEAR;
-        } else if (items[i].has_nick) {
-            na = XMP_NICK_SET;
-            nick = items[i].nick;
-        } else {
-            na = XMP_NICK_KEEP;
-        }
-        xmp_error_clear(&err);
-        st = xmp_room_set_affiliation(tx, r->bare, items[i].jid,
-                                      items[i].aff, na, nick, &err);
-        if (st != XMP_OK) {
-            xmp_rollback(tx);
-            mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                    "muc admin set_affiliation failed (status %d)", (int)st);
-            return admin_error(out, sender, root, r->bare, "wait",
-                               "internal-server-error", "muc store failure");
-        }
+    xmp_error_clear(&err);
+    if (mdg_muc_admin_aff_txn(tx, r->bare, items, count, will_empty,
+                              &err) != 0) {
+        xmp_rollback(tx);
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc admin aff batch failed (status %d)",
+                err.code ? (int)err.code : (int)XMP_UNAVAILABLE);
+        return admin_error(out, sender, root, r->bare, "wait",
+                           "internal-server-error", "muc store failure");
     }
     if (will_empty) {
-        bool destroyed = false;
-
-        xmp_error_clear(&err);
-        st = xmp_room_destroy(tx, r->bare, &destroyed, &err);
-        if (st != XMP_OK) {
-            xmp_rollback(tx);
-            mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                    "muc admin room destroy failed (status %d)", (int)st);
-            return admin_error(out, sender, root, r->bare, "wait",
-                               "internal-server-error", "muc store failure");
-        }
         store_done = 1;
     }
     xmp_error_clear(&err);
@@ -4973,6 +5545,7 @@ void mdg_muc_init(mdg_muc *m, xmp_persistence *store, mdg_mam *mam,
     copy_str(m->local_domain, sizeof m->local_domain, local_domain);
     copy_str(m->muc_domain, sizeof m->muc_domain, muc_domain);
     m->enabled = muc_domain && muc_domain[0] != '\0';
+    m->next_room_gen = 1;
 }
 
 void mdg_muc_destroy(mdg_muc *m)
@@ -5026,10 +5599,10 @@ int mdg_muc_restore(mdg_muc *m)
                 "muc restore write begin failed (status %d)", (int)st);
         return -1;
     }
-    st = xmp_room_sweep_expired(tx, (int64_t)xp_wall_ms(), &removed, &err);
-    if (st != XMP_OK) {
+    if (mdg_muc_sweep_txn(tx, (int64_t)xp_wall_ms(), &removed, &err) != 0) {
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                "muc restore sweep failed (status %d)", (int)st);
+                "muc restore sweep failed (status %d)",
+                err.code ? (int)err.code : (int)XMP_UNAVAILABLE);
         xmp_string_list_free(&removed);
         xmp_rollback(tx);
         return -1;
@@ -5076,14 +5649,15 @@ int mdg_muc_restore(mdg_muc *m)
                 return -1;
             }
         } else {
-            bool destroyed = false;
+            int destroyed = 0;
 
             xmp_error_clear(&err);
-            st = xmp_room_destroy(tx, list.items[i].jid, &destroyed, &err);
-            if (st != XMP_OK) {
+            if (mdg_muc_destroy_txn(tx, list.items[i].jid, &destroyed,
+                                    &err) != 0) {
                 mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
                         "muc restore destroy failed for %s (status %d)",
-                        list.items[i].jid, (int)st);
+                        list.items[i].jid,
+                        err.code ? (int)err.code : (int)XMP_UNAVAILABLE);
                 xmp_room_list_free(&list);
                 rooms_truncate(m, before);
                 xmp_rollback(tx);
@@ -5125,10 +5699,10 @@ int mdg_muc_sweep(mdg_muc *m, int64_t now_ms, mdg_out *out)
                 "muc sweep write begin failed (status %d)", (int)st);
         return -1;
     }
-    st = xmp_room_sweep_expired(tx, now_ms, &removed, &err);
-    if (st != XMP_OK) {
+    if (mdg_muc_sweep_txn(tx, now_ms, &removed, &err) != 0) {
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                "muc sweep failed (status %d)", (int)st);
+                "muc sweep failed (status %d)",
+                err.code ? (int)err.code : (int)XMP_UNAVAILABLE);
         xmp_string_list_free(&removed);
         xmp_rollback(tx);
         return -1;
@@ -5264,3 +5838,51 @@ int mdg_muc_visit_active_rooms(const mdg_muc *m,
     }
     return 0;
 }
+
+#ifdef MDG_TEST_HOOKS
+uint64_t mdg_muc_test_room_gen(const mdg_muc *m, const char *bare)
+{
+    size_t idx;
+
+    if (!m || !bare) {
+        return 0;
+    }
+    idx = room_find_index(m, bare);
+    return idx == SIZE_MAX ? 0 : m->rooms[idx]->gen;
+}
+
+int mdg_muc_test_bump_room_gen(mdg_muc *m, const char *bare)
+{
+    size_t idx;
+
+    if (!m || !bare) {
+        return -1;
+    }
+    idx = room_find_index(m, bare);
+    if (idx == SIZE_MAX) {
+        return -1;
+    }
+    m->rooms[idx]->gen = m->next_room_gen++;
+    if (m->next_room_gen == 0) {
+        m->next_room_gen = 1;
+    }
+    return 0;
+}
+
+int mdg_muc_test_room_lock_deadline(const mdg_muc *m, const char *bare,
+                                    int *has_deadline, int64_t *deadline_ms)
+{
+    size_t idx;
+
+    if (!m || !bare || !has_deadline || !deadline_ms) {
+        return -1;
+    }
+    idx = room_find_index(m, bare);
+    if (idx == SIZE_MAX) {
+        return -1;
+    }
+    *has_deadline = m->rooms[idx]->has_lock_deadline;
+    *deadline_ms = m->rooms[idx]->lock_deadline_ms;
+    return 0;
+}
+#endif
