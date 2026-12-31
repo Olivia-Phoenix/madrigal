@@ -79,9 +79,12 @@ and `regionq` are linked PRIVATE.
   glue: borrowed persistence handle + one xmp_async service/consumer in
   worker/mailbox mode only, reader_threads=1, completion wake = xp_io_wake on
   the state-owner loop; generic op-descriptor framework `mdg_async_ops.h`
-  defines `mdg_async_kind`, ordering keys `mdg_async_key` (`GLOBAL`/`ACCOUNT`/
-  `ROOM`, max 4; account/room key exact match, global or zero-key write blocks
-  all), `mdg_async_pending_view` (token, kind, conn, session serial, bare/full,
+  defines `mdg_async_kind` (including `MUC_CONFIG`/`MUC_ARCHIVE`/`MUC_LEAVE_BG`/
+  `MUC_SWEEP` kinds; MUC descriptors register from M2), ordering keys
+  `mdg_async_key` (`GLOBAL`/`ACCOUNT`/`ROOM`/`ARCHIVE`, max 4; account/room
+  exact value match, zero-length `ARCHIVE` matches only `ARCHIVE`, global or
+  zero-key write blocks all), `mdg_async_pending_view` (token, kind, conn,
+  session serial, bare/full,
   op_ctx, expired/detached flags, cloned root) and `mdg_async_op_desc` (service
   op, request/response caps, timeout_enabled, exec, continue_completion with
   `reply_allowed`, on_timeout); requests carry a validated generic envelope
@@ -96,7 +99,9 @@ and `regionq` are linked PRIVATE.
   conn_dropped marks detached and drops deferred stanzas; late completion runs
   continue_completion with reply_allowed=0 then frees op_ctx and releases
   keys); `mdg_async_writes_pending` and `mdg_async_keys_blocked` feed the Task
-  2 write gate; unknown/duplicate completion tokens are ignored;
+  2 write gate; optional `muc`, `session_current`, and `session_leave_done`
+  callbacks plus getters/forwarders let MUC continuations resolve live MUC and
+  session state on the state owner; unknown/duplicate completion tokens are ignored;
   `mdg_async_wire.[ch]` provides bounded little-endian u32/u64 and
   length-prefixed string/bytes pack/unpack with overflow/truncation rejection
   and no partial put; `mdg_roster_async.[ch]` owns the roster-get descriptor
@@ -127,9 +132,15 @@ and `regionq` are linked PRIVATE.
   `acct` account key), `mdg_write_gate.[ch]` (Phase 4.3 Task 2 state-owner write-ordering gate:
   global transitional mode blocks new worker events while
   `mdg_async_writes_pending() > 0` including expired pending writes; keyed-mode
-  foundation uses `mdg_async_keys_blocked` for account/room keys from
-  `mdg_write_keys_for_stanza` (sender account + addressed bare account/room,
-  deduped, max 4); bounded FIFO 256 actions / 1 MiB, FIFO-prefix replay stops
+  foundation uses `mdg_async_keys_blocked` for account/room/archive keys:
+  `mdg_write_keys_for_stanza` returns sender account + addressed bare
+  account/room (deduped, max 4) plus `ARCHIVE` for MAM IQs with a direct
+  `urn:xmpp:mam:2` `query`/`metadata`/`prefs` child; `mdg_write_keys_for_event`
+  adds occupied-room keys from `mdg_muc_session_room_keys` for close/ready/
+  drain/session-end (`root == NULL`) and non-MUC global unavailable presence,
+  collapsing >4 keys to one `GLOBAL`; `mdg_write_keys_for_bind` returns the
+  unbound `acct` key (`authcid@domain`); worker gate events (stanza/close/
+  ready/drain/bind) use these helpers; bounded FIFO 256 actions / 1 MiB, FIFO-prefix replay stops
   when an action submits a write; overflow fails closed by returning error,
   marking offending conn for close after pending writes clear and dropping only
   that conn's queued actions; action ownership held until replay/drop/destroy
@@ -200,7 +211,8 @@ and `regionq` are linked PRIVATE.
   change; RAM rooms track monotonic `gen` and claim lock deadline copied on
   add and cleared on activation; test hooks `mdg_muc_test_room_gen`/
   `mdg_muc_test_bump_room_gen`/`mdg_muc_test_room_lock_deadline`;
-  `mdg_muc_session_room_keys` declared for the M1 session-event key path),
+  `mdg_muc_session_room_keys` emits deduped occupied `ROOM` keys for a session
+  and returns `SIZE_MAX` on cap overflow for GLOBAL collapse),
   `mdg_presence.[ch]` (RAM-only per-session presence state, RFC 6121 presence
   rules and Appendix A subscription transitions, pending re-delivery, removal
   side effects, directed target list with geometric vector growth and a hashed

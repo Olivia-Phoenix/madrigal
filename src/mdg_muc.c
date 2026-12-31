@@ -5774,6 +5774,57 @@ size_t mdg_muc_occupant_count(const mdg_muc *m, const char *room_bare)
     return m->rooms[idx]->occ_count;
 }
 
+size_t mdg_muc_session_room_keys(const mdg_muc *m, const mdg_session *s,
+                                 mdg_async_key *out, size_t cap)
+{
+    size_t count = 0;
+    size_t i;
+
+    if (!m || !s)
+        return 0;
+    if (cap > 0 && !out)
+        return 0;
+    for (i = 0; i < m->room_count; i++) {
+        const mdg_muc_room *r = m->rooms[i];
+        size_t j;
+        size_t len;
+        int occupies = 0;
+        int duplicate = 0;
+
+        if (!r || r->bare[0] == '\0')
+            continue;
+        for (j = 0; j < r->occ_count; j++) {
+            if (r->occ[j].session == s) {
+                occupies = 1;
+                break;
+            }
+        }
+        if (!occupies)
+            continue;
+        for (j = 0; j < count; j++) {
+            if (out[j].kind == MDG_ASYNC_KEY_ROOM &&
+                out[j].len == strlen(r->bare) &&
+                strcmp(out[j].value, r->bare) == 0) {
+                duplicate = 1;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+        if (count >= cap || out == NULL)
+            return SIZE_MAX;
+        len = strlen(r->bare);
+        if (len == 0 || len >= MDG_JID_MAX || len > UINT16_MAX)
+            continue;
+        memset(&out[count], 0, sizeof out[count]);
+        out[count].kind = MDG_ASYNC_KEY_ROOM;
+        out[count].len = (uint16_t)len;
+        memcpy(out[count].value, r->bare, len + 1u);
+        count++;
+    }
+    return count;
+}
+
 static void fill_room_view(const mdg_muc_room *r, mdg_muc_room_view *view)
 {
     memset(view, 0, sizeof *view);

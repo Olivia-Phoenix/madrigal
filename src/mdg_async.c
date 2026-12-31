@@ -297,9 +297,11 @@ int mdg_async_key_valid(const mdg_async_key *k)
     if (!k)
         return 0;
     if (k->kind != MDG_ASYNC_KEY_GLOBAL &&
-        k->kind != MDG_ASYNC_KEY_ACCOUNT && k->kind != MDG_ASYNC_KEY_ROOM)
+        k->kind != MDG_ASYNC_KEY_ACCOUNT && k->kind != MDG_ASYNC_KEY_ROOM &&
+        k->kind != MDG_ASYNC_KEY_ARCHIVE)
         return 0;
-    if (k->kind == MDG_ASYNC_KEY_GLOBAL)
+    if (k->kind == MDG_ASYNC_KEY_GLOBAL ||
+        k->kind == MDG_ASYNC_KEY_ARCHIVE)
         return k->len == 0;
     if (k->len == 0 || (size_t)k->len >= sizeof(k->value))
         return 0;
@@ -323,7 +325,8 @@ static int copy_keys(mdg_async_pending *p, const mdg_async_key *keys,
         memset(&p->keys[i], 0, sizeof p->keys[i]);
         p->keys[i].kind = keys[i].kind;
         p->keys[i].len = keys[i].len;
-        if (keys[i].kind != MDG_ASYNC_KEY_GLOBAL) {
+        if (keys[i].kind != MDG_ASYNC_KEY_GLOBAL &&
+            keys[i].kind != MDG_ASYNC_KEY_ARCHIVE) {
             memcpy(p->keys[i].value, keys[i].value,
                    (size_t)keys[i].len + 1u);
         }
@@ -1052,6 +1055,29 @@ struct mdg_message *mdg_async_messages(mdg_async *a)
     if (!a || !a->cb.messages)
         return NULL;
     return a->cb.messages(a->cb.ctx);
+}
+
+struct mdg_muc *mdg_async_muc(mdg_async *a)
+{
+    if (!a || !a->cb.muc)
+        return NULL;
+    return a->cb.muc(a->cb.ctx);
+}
+
+mdg_session *mdg_async_session_current(mdg_async *a, mdg_conn_id conn,
+                                       uint64_t session_serial,
+                                       const char *full)
+{
+    if (!a || !a->cb.session_current)
+        return NULL;
+    return a->cb.session_current(a->cb.ctx, conn, session_serial, full);
+}
+
+void mdg_async_session_leave_done(mdg_async *a, mdg_conn_id conn,
+                                  uint64_t session_serial, const char *full)
+{
+    if (a && a->cb.session_leave_done)
+        a->cb.session_leave_done(a->cb.ctx, conn, session_serial, full);
 }
 
 xmp_persistence *mdg_async_store(const mdg_async *a)

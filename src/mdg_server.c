@@ -2055,6 +2055,48 @@ static struct mdg_message *mdg_server_async_messages(void *ctx)
     return srv ? &srv->messages : NULL;
 }
 
+static struct mdg_muc *mdg_server_async_muc(void *ctx)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+
+    return srv ? &srv->muc : NULL;
+}
+
+static mdg_session *mdg_server_async_session_current(void *ctx,
+                                                     mdg_conn_id conn,
+                                                     uint64_t session_serial,
+                                                     const char *full)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+    uint32_t worker = 0;
+    void *user = NULL;
+    mdg_session *session;
+
+    if (!srv || !srv->state_owner || conn == MDG_WM_CONN_NONE || !full)
+        return NULL;
+    if (mdg_state_owner_conn_lookup(srv->state_owner, conn, &worker,
+                                    &user) != 0 ||
+        !user)
+        return NULL;
+    session = (mdg_session *)user;
+    if (!mdg_server_worker_session_current(srv, session))
+        return NULL;
+    if (session->serial != session_serial ||
+        strcmp(session->full, full) != 0)
+        return NULL;
+    return session;
+}
+
+static void mdg_server_async_session_leave_done(void *ctx, mdg_conn_id conn,
+                                                uint64_t session_serial,
+                                                const char *full)
+{
+    (void)ctx;
+    (void)conn;
+    (void)session_serial;
+    (void)full;
+}
+
 static int mdg_server_async_offline_drain_update(void *ctx, mdg_conn_id conn,
                                                  uint64_t session_serial,
                                                  const char *bare,
@@ -2359,17 +2401,29 @@ static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
         void *user = NULL;
 
         memset(keys, 0, sizeof keys);
-        if (mdg_state_owner_conn_lookup(srv->state_owner, msg->hdr.conn,
-                                        &stored_worker, &user) == 0 &&
-            user) {
-            const mdg_session *session = (const mdg_session *)user;
-
-            if (msg->hdr.kind == (uint32_t)MDG_WM_STANZA) {
-                key_count = mdg_write_keys_for_stanza(
-                    session, mdg_wm_stanza_sp_root(msg), keys);
+        if (msg->hdr.kind == (uint32_t)MDG_WM_BIND_REQ) {
+            if (mdg_state_owner_conn_lookup(srv->state_owner,
+                                            msg->hdr.conn, &stored_worker,
+                                            &user) == 0 &&
+                user) {
+                key_count = mdg_write_keys_for_event(
+                    &srv->muc, (const mdg_session *)user, NULL, keys);
             } else {
-                key_count = mdg_write_keys_for_stanza(session, NULL, keys);
+                key_count = mdg_write_keys_for_bind(
+                    mdg_wm_bind_req_authcid(msg), srv->cfg.domain, keys);
             }
+        } else if (mdg_state_owner_conn_lookup(srv->state_owner,
+                                               msg->hdr.conn, &stored_worker,
+                                               &user) == 0 &&
+                   user) {
+            const mdg_session *session = (const mdg_session *)user;
+            const sp_node *root =
+                msg->hdr.kind == (uint32_t)MDG_WM_STANZA
+                    ? mdg_wm_stanza_sp_root(msg)
+                    : NULL;
+
+            key_count = mdg_write_keys_for_event(&srv->muc, session, root,
+                                                 keys);
         }
         if (mdg_write_gate_blocked(srv->write_gate, keys, key_count)) {
             rq_arena *arena = owner
@@ -3078,6 +3132,9 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
             acb.presence = mdg_server_async_presence;
             acb.roster = mdg_server_async_roster;
             acb.messages = mdg_server_async_messages;
+            acb.muc = mdg_server_async_muc;
+            acb.session_current = mdg_server_async_session_current;
+            acb.session_leave_done = mdg_server_async_session_leave_done;
             acb.offline_drain_update =
                 mdg_server_async_offline_drain_update;
             srv->async = mdg_async_create(

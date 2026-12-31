@@ -1,6 +1,8 @@
 #include "mdg_write_gate.h"
 
 #include "mdg_async.h"
+#include "mdg_mam.h"
+#include "mdg_muc.h"
 #include "mdg_stanza.h"
 #include "mdg_test_support.h"
 #include "mdg_test_template.h"
@@ -632,6 +634,341 @@ static void test_key_extraction(void)
     CHECK(mdg_write_keys_for_stanza(NULL, NULL, keys) == 0);
 }
 
+static sp_node *parse_gate_xml(const char *xml)
+{
+    sp_node *root = NULL;
+
+    if (mdg_sp_parse_stanza(xml, strlen(xml), &root) != MDG_SG_OK)
+        return NULL;
+    return root;
+}
+
+static uint64_t fixture_add_write_keys(fixture *f, mdg_conn_id conn,
+                                       const mdg_async_key *keys,
+                                       size_t key_count)
+{
+    sp_node *root = NULL;
+    uint64_t token;
+    static const char xml[] =
+        "<iq type='set' id='w1'><q xmlns='urn:mdg:test'/></iq>";
+
+    if (mdg_sp_parse_stanza(xml, sizeof xml - 1, &root) != MDG_SG_OK ||
+        !root)
+        return 0;
+    token = mdg_async_test_add_pending(
+        f->async, &g_pending_write_desc, conn, 1, "alice@example.test",
+        "alice@example.test/r1", root, keys, key_count, NULL, NULL);
+    mdg_sp_free(root);
+    return token;
+}
+
+static void make_gate_session(mdg_session *s, const char *local,
+                              const char *domain, const char *resource,
+                              int *conn_marker)
+{
+    memset(s, 0, sizeof *s);
+    s->conn = (mdg_conn_token)conn_marker;
+    snprintf(s->localpart, sizeof s->localpart, "%s", local);
+    snprintf(s->domain, sizeof s->domain, "%s", domain);
+    snprintf(s->resource, sizeof s->resource, "%s", resource);
+    snprintf(s->bare, sizeof s->bare, "%s@%s", local, domain);
+    snprintf(s->full, sizeof s->full, "%s@%s/%s", local, domain, resource);
+    s->active = 1;
+}
+
+static void muc_join_locked(mdg_muc *muc, const mdg_session *s,
+                            const char *room, const char *nick)
+{
+    char xml[512];
+    sp_node *root;
+    mdg_out out;
+
+    snprintf(xml, sizeof xml,
+             "<presence to='%s/%s'>"
+             "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+             room, nick);
+    root = parse_gate_xml(xml);
+    CHECK(root != NULL);
+    if (!root)
+        return;
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_muc_handle_presence(muc, s, root, &out) == 0);
+    CHECK(out.count >= 1);
+    mdg_out_free(&out);
+    mdg_sp_free(root);
+}
+
+static void test_muc_event_keys(void)
+{
+    fixture f;
+    mdg_mam mam;
+    mdg_muc muc;
+    mdg_session alice;
+    mdg_session bob;
+    mdg_async_key keys[MDG_ASYNC_MAX_KEYS];
+    sp_node *root = NULL;
+    size_t n;
+    int conn_alice = 0;
+    int conn_bob = 0;
+    static const char *mam_xmls[] = {
+        "<iq type='get' id='m1'><query xmlns='urn:xmpp:mam:2'/></iq>",
+        "<iq type='get' id='m2'><metadata xmlns='urn:xmpp:mam:2'/></iq>",
+        "<iq type='set' id='m3'><prefs xmlns='urn:xmpp:mam:2'/></iq>"
+    };
+    size_t i;
+
+    fixture_init(&f);
+    if (!f.store) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_gate_session(&alice, "alice", "example.test", "r1", &conn_alice);
+    make_gate_session(&bob, "bob", "example.test", "r1", &conn_bob);
+    mdg_mam_init(&mam, f.store);
+    mdg_muc_init(&muc, f.store, &mam, "example.test",
+                 "conference.example.test");
+    muc_join_locked(&muc, &alice, "r1@conference.example.test", "n1");
+    muc_join_locked(&muc, &alice, "r2@conference.example.test", "n1");
+
+    /* Room-targeted stanza: sender account + addressed account/room. */
+    root = parse_gate_xml(
+        "<message to='r1@conference.example.test/n1' type='groupchat'>"
+        "<body>x</body></message>");
+    CHECK(root != NULL);
+    if (root) {
+        n = mdg_write_keys_for_event(&muc, &alice, root, keys);
+        CHECK(n == 3);
+        CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ACCOUNT,
+                        "alice@example.test"));
+        CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ACCOUNT,
+                        "r1@conference.example.test"));
+        CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ROOM,
+                        "r1@conference.example.test"));
+        CHECK(!keys_have(keys, n, MDG_ASYNC_KEY_ROOM,
+                         "r2@conference.example.test"));
+        mdg_sp_free(root);
+        root = NULL;
+    }
+    /* Addressed bare equal to the sender account dedupes account keys. */
+    root = parse_gate_xml("<message to='alice@example.test'/>");
+    CHECK(root != NULL);
+    if (root) {
+        n = mdg_write_keys_for_stanza(&alice, root, keys);
+        CHECK(n == 2);
+        CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ACCOUNT,
+                        "alice@example.test"));
+        CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ROOM, "alice@example.test"));
+        mdg_sp_free(root);
+        root = NULL;
+    }
+
+    /* MAM IQ direct query/metadata/prefs adds the archive key. */
+    for (i = 0; i < sizeof mam_xmls / sizeof mam_xmls[0]; i++) {
+        root = parse_gate_xml(mam_xmls[i]);
+        CHECK(root != NULL);
+        if (!root)
+            continue;
+        n = mdg_write_keys_for_stanza(&alice, root, keys);
+        CHECK(n == 2);
+        CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ACCOUNT,
+                        "alice@example.test"));
+        CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ARCHIVE, ""));
+        n = mdg_write_keys_for_event(&muc, &alice, root, keys);
+        CHECK(n == 2);
+        CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ARCHIVE, ""));
+        mdg_sp_free(root);
+        root = NULL;
+    }
+    {
+        static const char *non_mam[] = {
+            "<iq type='get' id='n1'><query xmlns='urn:other'/></iq>",
+            "<iq type='get' id='n2'><foo>"
+            "<query xmlns='urn:xmpp:mam:2'/></foo></iq>"
+        };
+
+        for (i = 0; i < sizeof non_mam / sizeof non_mam[0]; i++) {
+            root = parse_gate_xml(non_mam[i]);
+            CHECK(root != NULL);
+            if (!root)
+                continue;
+            n = mdg_write_keys_for_stanza(&alice, root, keys);
+            CHECK(n == 1);
+            CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ACCOUNT,
+                            "alice@example.test"));
+            mdg_sp_free(root);
+            root = NULL;
+        }
+    }
+
+    /* Global unavailable and close events add occupied room keys. */
+    root = parse_gate_xml("<presence type='unavailable'/>");
+    CHECK(root != NULL);
+    if (root) {
+        n = mdg_write_keys_for_event(&muc, &alice, root, keys);
+        CHECK(n == 3);
+        CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ACCOUNT,
+                        "alice@example.test"));
+        CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ROOM,
+                        "r1@conference.example.test"));
+        CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ROOM,
+                        "r2@conference.example.test"));
+        mdg_sp_free(root);
+        root = NULL;
+    }
+    /* A MUC-targeted unavailable is not a global unavailable event. */
+    root = parse_gate_xml(
+        "<presence type='unavailable' "
+        "to='r1@conference.example.test/n1'/>");
+    CHECK(root != NULL);
+    if (root) {
+        n = mdg_write_keys_for_event(&muc, &alice, root, keys);
+        CHECK(n == 3);
+        CHECK(!keys_have(keys, n, MDG_ASYNC_KEY_ROOM,
+                         "r2@conference.example.test"));
+        mdg_sp_free(root);
+        root = NULL;
+    }
+    n = mdg_write_keys_for_event(&muc, &alice, NULL, keys);
+    CHECK(n == 3);
+    CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ACCOUNT, "alice@example.test"));
+    CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ROOM,
+                    "r1@conference.example.test"));
+    CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ROOM,
+                    "r2@conference.example.test"));
+    n = mdg_write_keys_for_event(&muc, &bob, NULL, keys);
+    CHECK(n == 1);
+    CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ACCOUNT, "bob@example.test"));
+
+    /* More than four keys collapses the whole set to GLOBAL. */
+    muc_join_locked(&muc, &alice, "r3@conference.example.test", "n1");
+    muc_join_locked(&muc, &alice, "r4@conference.example.test", "n1");
+    n = mdg_write_keys_for_event(&muc, &alice, NULL, keys);
+    CHECK(n == 1);
+    CHECK(keys[0].kind == MDG_ASYNC_KEY_GLOBAL);
+    CHECK(keys[0].len == 0);
+    /* A non-global stanza still carries its normal keys only. */
+    root = parse_gate_xml(
+        "<message to='r1@conference.example.test/n1' type='groupchat'>"
+        "<body>x</body></message>");
+    CHECK(root != NULL);
+    if (root) {
+        n = mdg_write_keys_for_event(&muc, &alice, root, keys);
+        CHECK(n == 3);
+        CHECK(keys[0].kind != MDG_ASYNC_KEY_GLOBAL);
+        CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ROOM,
+                        "r1@conference.example.test"));
+        mdg_sp_free(root);
+        root = NULL;
+    }
+
+    /* Bind authcid/domain yields one account key. */
+    n = mdg_write_keys_for_bind("alice", "example.test", keys);
+    CHECK(n == 1);
+    CHECK(keys_have(keys, n, MDG_ASYNC_KEY_ACCOUNT, "alice@example.test"));
+    CHECK(mdg_write_keys_for_bind(NULL, "example.test", keys) == 0);
+    CHECK(mdg_write_keys_for_bind("alice", NULL, keys) == 0);
+    CHECK(mdg_write_keys_for_bind("", "example.test", keys) == 0);
+    CHECK(mdg_write_keys_for_bind("alice", "", keys) == 0);
+
+    mdg_muc_destroy(&muc);
+    fixture_destroy(&f);
+}
+
+static void test_gate_archive_key_blocks_only_archive_requests(void)
+{
+    fixture f;
+    gate_ctx ctx;
+    mdg_write_gate *gate;
+    mdg_async_key archive_key;
+    mdg_async_key room_key;
+    mdg_async_key account_key;
+    mdg_session alice;
+    sp_node *mam_root = NULL;
+    sp_node *room_root = NULL;
+    mdg_async_key mam_keys[MDG_ASYNC_MAX_KEYS];
+    mdg_async_key room_msg_keys[MDG_ASYNC_MAX_KEYS];
+    size_t n;
+    uint64_t t1;
+    uint64_t t2;
+    int conn_alice = 0;
+    static const int expect_room[1] = { 1 };
+    static const int expect_both[2] = { 1, 2 };
+
+    fixture_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    memset(&ctx, 0, sizeof ctx);
+    gate = mdg_write_gate_create(f.async);
+    CHECK(gate != NULL);
+    if (!gate) {
+        fixture_destroy(&f);
+        return;
+    }
+    mdg_write_gate_set_global(gate, 0);
+    make_key(&archive_key, MDG_ASYNC_KEY_ARCHIVE, "");
+    make_key(&room_key, MDG_ASYNC_KEY_ROOM, "room@conference.example.test");
+    make_key(&account_key, MDG_ASYNC_KEY_ACCOUNT, "alice@example.test");
+    make_gate_session(&alice, "alice", "example.test", "r1", &conn_alice);
+    mam_root = parse_gate_xml(
+        "<iq type='get' id='mq'><query xmlns='urn:xmpp:mam:2'/></iq>");
+    room_root = parse_gate_xml(
+        "<message to='room@conference.example.test/n1' type='groupchat'>"
+        "<body>x</body></message>");
+    CHECK(mam_root != NULL && room_root != NULL);
+    n = mdg_write_keys_for_stanza(&alice, mam_root, mam_keys);
+    CHECK(n == 2);
+    CHECK(keys_have(mam_keys, n, MDG_ASYNC_KEY_ARCHIVE, ""));
+    n = mdg_write_keys_for_stanza(&alice, room_root, room_msg_keys);
+    CHECK(n == 3);
+    CHECK(!keys_have(room_msg_keys, n, MDG_ASYNC_KEY_ARCHIVE, ""));
+
+    t1 = fixture_add_write_keys(&f, (mdg_conn_id)0x90, &archive_key, 1);
+    CHECK(t1 != 0);
+    CHECK(mdg_write_gate_blocked(gate, mam_keys, 2) == 1);
+    CHECK(mdg_write_gate_blocked(gate, room_msg_keys, 3) == 0);
+    CHECK(mdg_write_gate_blocked(gate, &room_key, 1) == 0);
+    CHECK(mdg_write_gate_blocked(gate, &account_key, 1) == 0);
+    CHECK(mdg_write_gate_blocked(gate, NULL, 0) == 0);
+
+    /* Unrelated room action dispatches while archive write is pending. */
+    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x91, &room_key, 1, 1, 64) ==
+          0);
+    mdg_write_gate_replay(gate);
+    CHECK(check_order(&ctx, expect_room, 1));
+    CHECK(mdg_write_gate_count(gate) == 0);
+
+    /* MAM IQ action waits for the archive key. */
+    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x92, mam_keys, 2, 2, 64) ==
+          0);
+    mdg_write_gate_replay(gate);
+    CHECK(ctx.order_count == 1);
+    CHECK(mdg_write_gate_count(gate) == 1);
+
+    /* Two pending ARCHIVE writes may coexist; both keep the key. */
+    t2 = fixture_add_write_keys(&f, (mdg_conn_id)0x93, &archive_key, 1);
+    CHECK(t2 != 0);
+    CHECK(mdg_async_writes_pending(f.async) == 2);
+    fixture_complete(&f, t1);
+    CHECK(mdg_async_writes_pending(f.async) == 1);
+    CHECK(mdg_async_keys_blocked(f.async, mam_keys, 2) == 1);
+    mdg_write_gate_replay(gate);
+    CHECK(ctx.order_count == 1);
+    fixture_complete(&f, t2);
+    CHECK(mdg_async_writes_pending(f.async) == 0);
+    CHECK(mdg_async_keys_blocked(f.async, mam_keys, 2) == 0);
+    mdg_write_gate_replay(gate);
+    CHECK(check_order(&ctx, expect_both, 2));
+    CHECK(mdg_write_gate_count(gate) == 0);
+    CHECK(ctx.free_count == 2);
+
+    mdg_sp_free(mam_root);
+    mdg_sp_free(room_root);
+    mdg_write_gate_destroy(gate);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -645,6 +982,8 @@ int main(void)
     test_stale_action_skipped();
     test_replay_stops_on_submit();
     test_key_extraction();
+    test_muc_event_keys();
+    test_gate_archive_key_blocks_only_archive_requests();
     xp_io_global_cleanup();
     if (g_failures) {
         fprintf(stderr, "mdg_unit_write_gate: %d failure(s)\n", g_failures);

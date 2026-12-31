@@ -92,9 +92,24 @@ size_t mdg_write_gate_bytes(const mdg_write_gate *g);
 
 /* Over-approximates ordering keys for an inbound stanza: sender account key
  * plus, when `to` parses as a local-looking full/bare JID, both account and
- * room keys for its canonically parsed bare JID (deduplicated). Returns the
- * number of keys written to out (0 on invalid args). */
+ * room keys for its canonically parsed bare JID (deduplicated), plus the
+ * archive key for a MAM IQ carrying a direct query/metadata/prefs child in
+ * urn:xmpp:mam:2. Returns the number of keys written to out (0 on invalid
+ * args). */
 size_t mdg_write_keys_for_stanza(const mdg_session *s, const sp_node *root,
                                  mdg_async_key out[MDG_ASYNC_MAX_KEYS]);
+
+/* Event ordering keys: stanza/event base keys plus occupied MUC room keys for
+ * session-wide close/ready/session-end (root == NULL) or global unavailable
+ * presence attempts. More than MDG_ASYNC_MAX_KEYS keys collapse to a single
+ * GLOBAL key. */
+size_t mdg_write_keys_for_event(const struct mdg_muc *muc,
+                                const mdg_session *s, const sp_node *root,
+                                mdg_async_key out[MDG_ASYNC_MAX_KEYS]);
+
+/* Bind account key: one ACCOUNT key for `<authcid>@<domain>`. Returns 0 on
+ * invalid/oversize inputs. */
+size_t mdg_write_keys_for_bind(const char *authcid, const char *domain,
+                               mdg_async_key out[MDG_ASYNC_MAX_KEYS]);
 
 #endif

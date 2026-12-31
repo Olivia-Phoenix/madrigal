@@ -4,6 +4,7 @@
 #include "mdg_async_ops.h"
 #include "mdg_conn.h"
 #include "mdg_out.h"
+#include "mdg_registry.h"
 #include "mdg_roster_async.h"
 #include "mdg_worker_msg.h"
 #include "xmpp_persistence.h"
@@ -16,6 +17,7 @@ typedef struct xp_io xp_io;
 struct mdg_presence;
 struct mdg_roster;
 struct mdg_message;
+struct mdg_muc;
 
 /*
  * Internal async DB service glue for madrigal's state-owner mode.
@@ -82,6 +84,16 @@ typedef struct mdg_async_callbacks {
     struct mdg_presence *(*presence)(void *ctx);
     struct mdg_roster *(*roster)(void *ctx);
     struct mdg_message *(*messages)(void *ctx);
+    /* MUC state on the state owner (optional/NULL in pure async unit tests). */
+    struct mdg_muc *(*muc)(void *ctx);
+    /* Resolves the current live session for an async continuation. */
+    mdg_session *(*session_current)(void *ctx, mdg_conn_id conn,
+                                    uint64_t session_serial,
+                                    const char *full);
+    /* Session leave-chain completion notification (optional; no-op until the
+     * M6 deferred session release path). */
+    void (*session_leave_done)(void *ctx, mdg_conn_id conn,
+                               uint64_t session_serial, const char *full);
     /* State-owner update after an async offline-take completion: add the
      * session to the worker drain pull list when has_more && current &&
      * available, otherwise remove it. Optional (may be NULL in unit tests). */
@@ -141,6 +153,12 @@ int mdg_async_push_roster(mdg_async *a, const char *owner_bare,
 struct mdg_presence *mdg_async_presence(mdg_async *a);
 struct mdg_roster *mdg_async_roster(mdg_async *a);
 struct mdg_message *mdg_async_messages(mdg_async *a);
+struct mdg_muc *mdg_async_muc(mdg_async *a);
+mdg_session *mdg_async_session_current(mdg_async *a, mdg_conn_id conn,
+                                       uint64_t session_serial,
+                                       const char *full);
+void mdg_async_session_leave_done(mdg_async *a, mdg_conn_id conn,
+                                  uint64_t session_serial, const char *full);
 xmp_persistence *mdg_async_store(const mdg_async *a);
 int mdg_async_offline_drain_update(mdg_async *a, mdg_conn_id conn,
                                    uint64_t session_serial, const char *bare,

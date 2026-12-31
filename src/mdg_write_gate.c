@@ -2,6 +2,7 @@
 
 #include "mdg_jid.h"
 #include "mdg_log.h"
+#include "mdg_muc.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -47,7 +48,8 @@ static int copy_keys(mdg_gate_node *n, const mdg_async_key *keys,
         memset(&n->keys[i], 0, sizeof n->keys[i]);
         n->keys[i].kind = keys[i].kind;
         n->keys[i].len = keys[i].len;
-        if (keys[i].kind != MDG_ASYNC_KEY_GLOBAL) {
+        if (keys[i].kind != MDG_ASYNC_KEY_GLOBAL &&
+            keys[i].kind != MDG_ASYNC_KEY_ARCHIVE) {
             memcpy(n->keys[i].value, keys[i].value,
                    (size_t)keys[i].len + 1u);
         }
@@ -335,6 +337,34 @@ static int add_stanza_key(mdg_async_key out[MDG_ASYNC_MAX_KEYS], size_t *n,
     return 1;
 }
 
+static void set_global_key(mdg_async_key out[MDG_ASYNC_MAX_KEYS])
+{
+    memset(out, 0, MDG_ASYNC_MAX_KEYS * sizeof out[0]);
+    out[0].kind = MDG_ASYNC_KEY_GLOBAL;
+    out[0].len = 0;
+}
+
+static int is_mam_iq_root(const sp_node *root)
+{
+    size_t i;
+
+    if (!root || !root->local || strcmp(root->local, "iq") != 0)
+        return 0;
+    if (root->child_count > 0 && !root->children)
+        return 0;
+    for (i = 0; i < root->child_count; i++) {
+        const sp_node *c = &root->children[i];
+
+        if (!c->ns || strcmp(c->ns, "urn:xmpp:mam:2") != 0 || !c->local)
+            continue;
+        if (strcmp(c->local, "query") == 0 ||
+            strcmp(c->local, "metadata") == 0 ||
+            strcmp(c->local, "prefs") == 0)
+            return 1;
+    }
+    return 0;
+}
+
 size_t mdg_write_keys_for_stanza(const mdg_session *s, const sp_node *root,
                                  mdg_async_key out[MDG_ASYNC_MAX_KEYS])
 {
@@ -360,5 +390,102 @@ size_t mdg_write_keys_for_stanza(const mdg_session *s, const sp_node *root,
             (void)add_stanza_key(out, &n, MDG_ASYNC_KEY_ROOM, parsed.bare);
         }
     }
+    if (is_mam_iq_root(root)) {
+        if (n >= MDG_ASYNC_MAX_KEYS) {
+            set_global_key(out);
+            return 1;
+        }
+        out[n].kind = MDG_ASYNC_KEY_ARCHIVE;
+        out[n].len = 0;
+        n++;
+    }
+    return n;
+}
+
+static int is_global_unavailable_presence(const struct mdg_muc *muc,
+                                          const sp_node *root)
+{
+    const char *type;
+
+    if (!root || !root->local || strcmp(root->local, "presence") != 0)
+        return 0;
+    type = mdg_sp_attr(root, "type");
+    if (!type || strcmp(type, "unavailable") != 0)
+        return 0;
+    if (muc && mdg_muc_is_target(muc, root))
+        return 0;
+    return 1;
+}
+
+size_t mdg_write_keys_for_event(const struct mdg_muc *muc,
+                                const mdg_session *s, const sp_node *root,
+                                mdg_async_key out[MDG_ASYNC_MAX_KEYS])
+{
+    mdg_async_key room_keys[MDG_ASYNC_MAX_KEYS];
+    size_t n;
+    size_t room_n;
+    size_t i;
+
+    if (!out)
+        return 0;
+    n = mdg_write_keys_for_stanza(s, root, out);
+    if (!muc || !s)
+        return n;
+    if (!(root == NULL || is_global_unavailable_presence(muc, root)))
+        return n;
+    room_n = mdg_muc_session_room_keys(muc, s, room_keys,
+                                       MDG_ASYNC_MAX_KEYS);
+    if (room_n == SIZE_MAX) {
+        set_global_key(out);
+        return 1;
+    }
+    for (i = 0; i < room_n; i++) {
+        size_t j;
+        int duplicate = 0;
+
+        for (j = 0; j < n; j++) {
+            if (out[j].kind == room_keys[i].kind &&
+                out[j].len == room_keys[i].len &&
+                (room_keys[i].len == 0 ||
+                 memcmp(out[j].value, room_keys[i].value,
+                        (size_t)room_keys[i].len) == 0)) {
+                duplicate = 1;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+        if (n >= MDG_ASYNC_MAX_KEYS) {
+            set_global_key(out);
+            return 1;
+        }
+        out[n++] = room_keys[i];
+    }
+    return n;
+}
+
+size_t mdg_write_keys_for_bind(const char *authcid, const char *domain,
+                               mdg_async_key out[MDG_ASYNC_MAX_KEYS])
+{
+    char bare[MDG_JID_MAX];
+    size_t alen;
+    size_t dlen;
+    size_t n = 0;
+
+    if (!out)
+        return 0;
+    memset(out, 0, MDG_ASYNC_MAX_KEYS * sizeof out[0]);
+    if (!authcid || !authcid[0] || !domain || !domain[0])
+        return 0;
+    alen = strlen(authcid);
+    dlen = strlen(domain);
+    if (alen > SIZE_MAX - dlen - 2u)
+        return 0;
+    if (alen + 1u + dlen >= sizeof bare)
+        return 0;
+    memcpy(bare, authcid, alen);
+    bare[alen] = '@';
+    memcpy(bare + alen + 1u, domain, dlen + 1u);
+    (void)add_stanza_key(out, &n, MDG_ASYNC_KEY_ACCOUNT, bare);
     return n;
 }

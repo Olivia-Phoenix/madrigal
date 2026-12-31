@@ -1319,6 +1319,110 @@ static void test_write_detach_and_duplicate(void)
     CHECK(ctx.cont_calls == 0 && ctx.timeout_calls == 0);
 }
 
+static void test_archive_key_valid_and_intersects(void)
+{
+    fixture f;
+    test_op_ctx ctx1;
+    test_op_ctx ctx2;
+    test_op_ctx ctx3;
+    sp_node *root;
+    mdg_async_key archive_key;
+    mdg_async_key probe;
+    mdg_async_key keys[2];
+    uint64_t t1;
+    uint64_t t2;
+    uint64_t t3;
+    unsigned char payload[2] = { 0xaa, 0xbb };
+
+    fixture_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    root = parse_xml(ROSTER_GET_XML);
+    CHECK(root != NULL);
+    make_key(&archive_key, MDG_ASYNC_KEY_ARCHIVE, "");
+    CHECK(mdg_async_key_valid(&archive_key));
+    {
+        mdg_async_key bad = archive_key;
+
+        bad.len = 1;
+        bad.value[0] = 'x';
+        bad.value[1] = '\0';
+        CHECK(!mdg_async_key_valid(&bad));
+        bad = archive_key;
+        bad.kind = 99;
+        CHECK(!mdg_async_key_valid(&bad));
+        make_key(&probe, MDG_ASYNC_KEY_ACCOUNT, "alice@example.test");
+        CHECK(mdg_async_key_valid(&probe));
+        make_key(&probe, MDG_ASYNC_KEY_GLOBAL, "");
+        CHECK(mdg_async_key_valid(&probe));
+    }
+
+    memset(&ctx1, 0, sizeof ctx1);
+    memset(&ctx2, 0, sizeof ctx2);
+    mdg_async_test_set_timeout_ms(f.async, 5000);
+    keys[0] = archive_key;
+    t1 = mdg_async_test_add_pending(
+        f.async, &g_test_write_desc, (mdg_conn_id)0x81, 31,
+        "alice@example.test", "alice@example.test/r1", root, keys, 1, &ctx1,
+        test_free_op_ctx);
+    t2 = mdg_async_test_add_pending(
+        f.async, &g_test_write_desc, (mdg_conn_id)0x82, 32,
+        "bob@example.test", "bob@example.test/r1", root, keys, 1, &ctx2,
+        test_free_op_ctx);
+    CHECK(t1 != 0 && t2 != 0);
+    CHECK(mdg_async_writes_pending(f.async) == 2);
+
+    make_key(&probe, MDG_ASYNC_KEY_ARCHIVE, "");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 1);
+    make_key(&probe, MDG_ASYNC_KEY_ACCOUNT, "alice@example.test");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 0);
+    make_key(&probe, MDG_ASYNC_KEY_ROOM, "room@conference.test");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 0);
+    make_key(&probe, MDG_ASYNC_KEY_GLOBAL, "");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 1);
+
+    /* Timeout keeps both archive keys until late completion. */
+    mdg_async_test_expire_pending(f.async);
+    mdg_async_poll(f.async);
+    CHECK(ctx1.timeout_calls == 1 && ctx2.timeout_calls == 1);
+    CHECK(mdg_async_writes_pending(f.async) == 2);
+    make_key(&probe, MDG_ASYNC_KEY_ARCHIVE, "");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 1);
+    mdg_async_test_complete(f.async, t1, XMP_OK, NULL, payload,
+                            sizeof payload);
+    CHECK(ctx1.free_calls == 1 && ctx1.cont_calls == 1);
+    CHECK(ctx1.last_reply_allowed == 0 && ctx1.last_expired == 1);
+    CHECK(mdg_async_writes_pending(f.async) == 1);
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 1);
+    mdg_async_test_complete(f.async, t2, XMP_OK, NULL, payload,
+                            sizeof payload);
+    CHECK(ctx2.free_calls == 1 && ctx2.cont_calls == 1);
+    CHECK(mdg_async_writes_pending(f.async) == 0);
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 0);
+
+    /* A pending GLOBAL write still blocks archive and other key kinds. */
+    memset(&ctx3, 0, sizeof ctx3);
+    make_key(&keys[0], MDG_ASYNC_KEY_GLOBAL, "");
+    t3 = mdg_async_test_add_pending(
+        f.async, &g_test_write_desc, (mdg_conn_id)0x83, 33,
+        "alice@example.test", "alice@example.test/r1", root, keys, 1, &ctx3,
+        test_free_op_ctx);
+    CHECK(t3 != 0);
+    make_key(&probe, MDG_ASYNC_KEY_ARCHIVE, "");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 1);
+    make_key(&probe, MDG_ASYNC_KEY_ROOM, "room@conference.test");
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 1);
+    mdg_async_test_complete(f.async, t3, XMP_OK, NULL, payload,
+                            sizeof payload);
+    CHECK(ctx3.free_calls == 1);
+    CHECK(mdg_async_keys_blocked(f.async, &probe, 1) == 0);
+
+    mdg_sp_free(root);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -1335,6 +1439,7 @@ int main(void)
     test_generic_pending_roundtrip();
     test_write_timeout_keeps_entry();
     test_write_detach_and_duplicate();
+    test_archive_key_valid_and_intersects();
     xp_io_global_cleanup();
     if (g_failures) {
         fprintf(stderr, "mdg_unit_async: %d failure(s)\n", g_failures);

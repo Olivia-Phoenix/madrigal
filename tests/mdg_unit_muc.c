@@ -5468,11 +5468,105 @@ static void test_muc_shared_txn_helpers(void)
     fixture_destroy(&f);
 }
 
+static int room_key_present(const mdg_async_key *keys, size_t n,
+                            const char *room)
+{
+    size_t len = strlen(room);
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        if (keys[i].kind == MDG_ASYNC_KEY_ROOM && keys[i].len == len &&
+            strcmp(keys[i].value, room) == 0 &&
+            mdg_async_key_valid(&keys[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_muc_session_room_keys(void)
+{
+    fixture f;
+    mdg_out out;
+    mdg_async_key keys[MDG_ASYNC_MAX_KEYS];
+    mdg_session alice_other;
+    int other_conn = 0;
+    size_t n;
+    const char *room1 = "kr1@conference.example.test";
+    const char *room2 = "kr2@conference.example.test";
+    const char *room3 = "kr3@conference.example.test";
+
+    if (fixture_init(&f) != 0) {
+        return;
+    }
+    join_ok(&f, &f.alice_r1, room1, "a1", &out);
+    drop_out(&out);
+    CHECK(handle_iq(&f, &f.alice_r1,
+                    "<iq type='set' id='ki1' "
+                    "to='kr1@conference.example.test'>"
+                    "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                    "<x xmlns='jabber:x:data' type='submit'/>"
+                    "</query></iq>",
+                    &out) == 0);
+    drop_out(&out);
+    join_ok(&f, &f.bob_r1, room1, "b1", &out);
+    drop_out(&out);
+    join_ok(&f, &f.alice_r1, room2, "a2", &out);
+    drop_out(&out);
+    join_ok(&f, &f.bob_r1, room3, "b3", &out);
+    drop_out(&out);
+
+    memset(keys, 0, sizeof keys);
+    n = mdg_muc_session_room_keys(&f.muc, &f.alice_r1, keys,
+                                  MDG_ASYNC_MAX_KEYS);
+    CHECK(n == 2);
+    CHECK(room_key_present(keys, n, room1));
+    CHECK(room_key_present(keys, n, room2));
+    CHECK(!room_key_present(keys, n, room3));
+
+    n = mdg_muc_session_room_keys(&f.muc, &f.bob_r1, keys,
+                                  MDG_ASYNC_MAX_KEYS);
+    CHECK(n == 2);
+    CHECK(room_key_present(keys, n, room1));
+    CHECK(!room_key_present(keys, n, room2));
+    CHECK(room_key_present(keys, n, room3));
+
+    n = mdg_muc_session_room_keys(&f.muc, &f.carol_r1, keys,
+                                  MDG_ASYNC_MAX_KEYS);
+    CHECK(n == 0);
+
+    /* Cap overflow returns SIZE_MAX so callers collapse to GLOBAL. */
+    n = mdg_muc_session_room_keys(&f.muc, &f.alice_r1, keys, 1);
+    CHECK(n == SIZE_MAX);
+    n = mdg_muc_session_room_keys(&f.muc, &f.bob_r1, keys, 1);
+    CHECK(n == SIZE_MAX);
+    n = mdg_muc_session_room_keys(&f.muc, &f.alice_r1, keys, 0);
+    CHECK(n == SIZE_MAX);
+    n = mdg_muc_session_room_keys(&f.muc, &f.carol_r1, keys, 0);
+    CHECK(n == 0);
+    n = mdg_muc_session_room_keys(&f.muc, &f.alice_r1, keys, 2);
+    CHECK(n == 2);
+    CHECK(room_key_present(keys, n, room1));
+    CHECK(room_key_present(keys, n, room2));
+
+    /* Occupancy matches the session pointer, not the bare JID. */
+    make_session(&alice_other, "alice", "example.test", "r2", &other_conn);
+    n = mdg_muc_session_room_keys(&f.muc, &alice_other, keys,
+                                  MDG_ASYNC_MAX_KEYS);
+    CHECK(n == 0);
+    CHECK(mdg_muc_session_room_keys(NULL, &f.alice_r1, keys,
+                                    MDG_ASYNC_MAX_KEYS) == 0);
+    CHECK(mdg_muc_session_room_keys(&f.muc, NULL, keys,
+                                    MDG_ASYNC_MAX_KEYS) == 0);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_room_generation_and_deadline();
     test_reconfigure_single_tx_victim_empty();
     test_muc_shared_txn_helpers();
+    test_muc_session_room_keys();
     test_room_view_and_visit();
     test_target_classification();
     test_restore_and_sweep();
