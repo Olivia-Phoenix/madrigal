@@ -13,6 +13,8 @@
 
 struct xp_io;
 typedef struct xp_io xp_io;
+struct mdg_presence;
+struct mdg_roster;
 
 /*
  * Internal async DB service glue for madrigal's state-owner mode.
@@ -74,6 +76,10 @@ typedef struct mdg_async_callbacks {
     int (*roster_push)(void *ctx, const char *owner_bare,
                        const xmp_roster_item *item,
                        mdg_conn_id exclude_conn, mdg_out *out);
+    /* Server presence/roster objects for presence/remove continuations and
+     * state-owner prechecks. Optional (may be NULL in pure async unit tests). */
+    struct mdg_presence *(*presence)(void *ctx);
+    struct mdg_roster *(*roster)(void *ctx);
 } mdg_async_callbacks;
 
 /* Creates the async service + consumer and the state-owner pending/deferred
@@ -124,6 +130,8 @@ void mdg_async_deliver_out(mdg_async *a, const mdg_out *out);
 int mdg_async_push_roster(mdg_async *a, const char *owner_bare,
                           const xmp_roster_item *item,
                           mdg_conn_id exclude_conn, mdg_out *out);
+struct mdg_presence *mdg_async_presence(mdg_async *a);
+struct mdg_roster *mdg_async_roster(mdg_async *a);
 
 size_t mdg_async_pending_count(const mdg_async *a);
 size_t mdg_async_deferred_count(const mdg_async *a, mdg_conn_id conn);

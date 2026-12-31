@@ -21,6 +21,7 @@
 #include "mdg_mam.h"
 #include "mdg_mam_async.h"
 #include "mdg_message.h"
+#include "mdg_presence_async.h"
 #include "mdg_muc.h"
 #include "mdg_presence.h"
 #include "mdg_registry.h"
@@ -1723,6 +1724,30 @@ static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
         int was_avail = 0, was_prio = 0;
 
         memset(&out, 0, sizeof out);
+        if (srv->worker_mode && srv->async &&
+            be->sender_conn != MDG_WM_CONN_NONE) {
+            int p_submitted = 0;
+            int h = mdg_presence_async_handle(
+                srv->async, be->sender_conn, session, root, &out,
+                &p_submitted);
+            if (h > 0) {
+                if (p_submitted) {
+                    mdg_out_free(&out);
+                    return 1;
+                }
+                be->deliver_out(be->ctx, srv, &out);
+                mdg_out_free(&out);
+                return 0;
+            }
+            if (h < 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "presence handling failed");
+                mdg_out_free(&out);
+                return 0;
+            }
+            mdg_out_free(&out);
+            memset(&out, 0, sizeof out);
+        }
         (void)mdg_presence_session_status(&srv->presence, session, &was_avail,
                                           &was_prio);
         (void)was_prio;
@@ -1878,6 +1903,26 @@ static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
                         mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                                 "roster handling failed");
                     }
+                } else {
+                    char remove_contact[MDG_JID_MAX];
+
+                    if (mdg_roster_parse_remove_set(root, remove_contact)) {
+                        int rm_submitted = 0;
+                        int h = mdg_roster_async_remove(
+                            srv->async, be->sender_conn, session, root,
+                            remove_contact, &rr, &rm_submitted);
+                        if (h > 0) {
+                            handled = 1;
+                            if (rm_submitted)
+                                async_submitted = 1;
+                            rc = 0;
+                        } else if (h < 0) {
+                            handled = 1;
+                            rc = -1;
+                            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                                    "roster handling failed");
+                        }
+                    }
                 }
             }
             if (!handled) {
@@ -1977,6 +2022,20 @@ static int mdg_server_async_roster_push(void *ctx, const char *owner_bare,
         exclude = (mdg_conn_token)(uintptr_t)exclude_conn;
     return mdg_roster_push_item_filtered(&srv->roster, owner_bare, item, NULL,
                                          exclude, out);
+}
+
+static struct mdg_presence *mdg_server_async_presence(void *ctx)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+
+    return srv ? &srv->presence : NULL;
+}
+
+static struct mdg_roster *mdg_server_async_roster(void *ctx)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+
+    return srv ? &srv->roster : NULL;
 }
 
 static void mdg_server_worker_stanza(mdg_server *srv, uint32_t worker_index,
@@ -2966,6 +3025,8 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
             acb.replay_stanza = mdg_server_async_replay;
             acb.deliver_out = mdg_server_async_deliver_out;
             acb.roster_push = mdg_server_async_roster_push;
+            acb.presence = mdg_server_async_presence;
+            acb.roster = mdg_server_async_roster;
             srv->async = mdg_async_create(
                 mdg_state_owner_loop(srv->state_owner), srv->store, &acb);
             if (!srv->async) {

@@ -1,14 +1,23 @@
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
 #include "mdg_presence.h"
 
+#include "mdg_async.h"
+#include "mdg_async_wire.h"
 #include "mdg_auth.h"
+#include "mdg_presence_async.h"
 #include "mdg_registry.h"
 #include "mdg_roster.h"
 #include "mdg_stanza.h"
 #include "mdg_test_support.h"
 #include "mdg_test_template.h"
+#include "mdg_thread.h"
 #include "stanza_generator.h"
 #include "stanza_parser.h"
 #include "xmpp_i18n.h"
+#include "xmpp_io.h"
 #include "xmpp_persistence.h"
 #include "xmpp_persistence_sqlite.h"
 #include "xmpp_platform.h"
@@ -412,7 +421,15 @@ typedef struct {
     int conn_carol_r1;
     mdg_roster roster;
     mdg_presence presence;
+    xp_io *loop;
+    mdg_async *async;
+    mdg_async_callbacks cb;
+    size_t delivered_count;
+    char *delivered_xml[16];
+    mdg_conn_token delivered_conn[12];
 } fixture;
+
+static char *serialize_tree(const sg_node *tree);
 
 static int seed_presence_accounts(xa_db *db, void *ctx)
 {
@@ -531,6 +548,20 @@ static void fixture_init(fixture *f)
 
 static void fixture_destroy(fixture *f)
 {
+    size_t di;
+
+    for (di = 0; di < 16; di++) {
+        free(f->delivered_xml[di]);
+        f->delivered_xml[di] = NULL;
+    }
+    if (f->async) {
+        mdg_async_destroy(f->async);
+        f->async = NULL;
+    }
+    if (f->loop) {
+        xp_io_destroy(f->loop);
+        f->loop = NULL;
+    }
     mdg_presence_destroy(&f->presence);
     mdg_registry_destroy(f->reg);
     mdg_session_free(f->alice_r1);
@@ -5868,8 +5899,1124 @@ static void test_bare_targets_and_status(void)
     fixture_destroy(&f);
 }
 
+/* ---- async presence subscription/remove tests (Task 5) ----------------- */
+
+static mdg_conn_id pres_conn_id(mdg_conn_token token)
+{
+    return (mdg_conn_id)(uintptr_t)token;
+}
+
+static int pres_async_conn_current(void *ctx, mdg_conn_id conn,
+                                   uint64_t serial, const char *full)
+{
+    (void)ctx;
+    (void)conn;
+    (void)serial;
+    (void)full;
+    return 1;
+}
+
+static int pres_async_replay(void *ctx, mdg_conn_id conn,
+                             const sp_node *root)
+{
+    (void)ctx;
+    (void)conn;
+    (void)root;
+    return 0;
+}
+
+static void pres_async_deliver(void *ctx, const mdg_out *out)
+{
+    fixture *f = (fixture *)ctx;
+    size_t i;
+
+    if (!out || !out->items)
+        return;
+    for (i = 0; i < out->count; i++) {
+        if (f->delivered_count < 16) {
+            f->delivered_xml[f->delivered_count] =
+                serialize_tree(out->items[i].stanza);
+            f->delivered_conn[f->delivered_count] = out->items[i].conn;
+        }
+        f->delivered_count++;
+    }
+}
+
+static struct mdg_presence *pres_async_presence_cb(void *ctx)
+{
+    return &((fixture *)ctx)->presence;
+}
+
+static struct mdg_roster *pres_async_roster_cb(void *ctx)
+{
+    return &((fixture *)ctx)->roster;
+}
+
+static void fixture_async_init(fixture *f)
+{
+    fixture_init(f);
+    if (!f->store || !f->auth || !f->reg)
+        return;
+    f->loop = xp_io_create();
+    if (!f->loop)
+        return;
+    f->cb.ctx = f;
+    f->cb.conn_current = pres_async_conn_current;
+    f->cb.replay_stanza = pres_async_replay;
+    f->cb.deliver_out = pres_async_deliver;
+    f->cb.presence = pres_async_presence_cb;
+    f->cb.roster = pres_async_roster_cb;
+    f->async = mdg_async_create(f->loop, f->store, &f->cb);
+}
+
+static int pres_async_wait_clear(fixture *f, int timeout_ms)
+{
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        mdg_async_poll(f->async);
+        if (mdg_async_pending_count(f->async) == 0)
+            return 1;
+        if (xp_wall_ms() >= deadline)
+            return 0;
+        mdg_thread_sleep_ms(5);
+    }
+}
+
+static void pres_clear_delivered(fixture *f)
+{
+    size_t i;
+
+    for (i = 0; i < 16; i++) {
+        free(f->delivered_xml[i]);
+        f->delivered_xml[i] = NULL;
+    }
+    memset(f->delivered_conn, 0, sizeof f->delivered_conn);
+    f->delivered_count = 0;
+}
+
+static void put_u32_le_p(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)((v >> 8) & 0xffu);
+    p[2] = (unsigned char)((v >> 16) & 0xffu);
+    p[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+
+static void test_async_presence_codec_roundtrip(void)
+{
+    mdg_async_presence_request req;
+    mdg_async_presence_request rq;
+    mdg_async_presence_response resp;
+    mdg_async_presence_response rp;
+    unsigned char *buf;
+    size_t need;
+    size_t out_len = 0;
+    char jid_s[] = "bob@example.test";
+    char jid_c[] = "alice@example.test";
+    char name[] = "Bob";
+    char *groups[2] = { "Friends", "Work" };
+    xmp_roster_item item_s;
+    xmp_roster_item item_c;
+
+    memset(&req, 0, sizeof req);
+    req.op = MDG_PRESENCE_OP_PAIR_SUB;
+    req.kind = MDG_SUB_SUBSCRIBE;
+    req.contact_active = 0;
+    req.sender_bare = (char *)"alice@example.test";
+    req.contact_bare = (char *)"bob@example.test";
+    req.root_id = (char *)"p1";
+    need = mdg_async_presence_request_size(&req);
+    CHECK(need > 24 && need <= MDG_ASYNC_PRESENCE_REQUEST_CAP);
+    buf = (unsigned char *)malloc(need ? need : 1);
+    CHECK(buf != NULL);
+    if (!buf)
+        return;
+    CHECK(mdg_async_presence_request_pack(buf, need, &req, &out_len) == 0);
+    CHECK(out_len == need);
+    CHECK(mdg_async_presence_request_pack(buf, need - 1, &req, &out_len) !=
+          0);
+    memset(&rq, 0, sizeof rq);
+    CHECK(mdg_async_presence_request_unpack(buf, need, &rq) == 0);
+    CHECK(rq.op == MDG_PRESENCE_OP_PAIR_SUB);
+    CHECK(rq.kind == MDG_SUB_SUBSCRIBE);
+    CHECK_STR(rq.sender_bare, "alice@example.test");
+    CHECK_STR(rq.contact_bare, "bob@example.test");
+    CHECK_STR(rq.root_id, "p1");
+    mdg_async_presence_request_free(&rq);
+    free(buf);
+
+    memset(&item_s, 0, sizeof item_s);
+    item_s.jid = jid_s;
+    item_s.name = name;
+    item_s.groups = groups;
+    item_s.group_count = 2;
+    item_s.subscription = XMP_ROSTER_NONE;
+    item_s.ask_subscribe = true;
+    memset(&item_c, 0, sizeof item_c);
+    item_c.jid = jid_c;
+    item_c.groups = groups;
+    item_c.group_count = 1;
+    item_c.subscription = XMP_ROSTER_FROM;
+
+    memset(&resp, 0, sizeof resp);
+    resp.op = MDG_PRESENCE_OP_PAIR_SUB;
+    resp.outcome = MDG_PRESENCE_TXN_OK;
+    resp.kind = MDG_SUB_SUBSCRIBE;
+    resp.contact_bare = (char *)"bob@example.test";
+    resp.flags = MDG_PRESENCE_ASYNC_FLAG_VIS_S |
+                 MDG_PRESENCE_ASYNC_FLAG_DELIVER |
+                 MDG_PRESENCE_ASYNC_FLAG_SENDER_PRE_FROM |
+                 MDG_PRESENCE_ASYNC_FLAG_HAS_FINAL_S;
+    resp.final_s_present = 1;
+    resp.final_s = item_s;
+    need = mdg_async_presence_response_size(&resp);
+    CHECK(need > 32 && need <= MDG_ASYNC_PRESENCE_RESPONSE_CAP);
+    buf = (unsigned char *)malloc(need ? need : 1);
+    CHECK(buf != NULL);
+    if (buf) {
+        CHECK(mdg_async_presence_response_pack(buf, need, &resp, &out_len) ==
+              0);
+        CHECK(out_len == need);
+        CHECK(mdg_async_presence_response_pack(buf, need - 1, &resp,
+                                               &out_len) != 0);
+        memset(&rp, 0, sizeof rp);
+        CHECK(mdg_async_presence_response_unpack(buf, need, &rp) == 0);
+        CHECK(rp.op == MDG_PRESENCE_OP_PAIR_SUB);
+        CHECK(rp.outcome == MDG_PRESENCE_TXN_OK);
+        CHECK(rp.flags == resp.flags);
+        CHECK_STR(rp.contact_bare, "bob@example.test");
+        CHECK(rp.final_s_present && !rp.final_c_present);
+        CHECK_STR(rp.final_s.jid, "bob@example.test");
+        CHECK_STR(rp.final_s.name, "Bob");
+        CHECK(rp.final_s.group_count == 2);
+        CHECK(rp.final_s.ask_subscribe);
+        mdg_async_presence_response_free(&rp);
+        free(buf);
+    }
+
+    /* Remove response with four step snapshots. */
+    memset(&resp, 0, sizeof resp);
+    resp.op = MDG_PRESENCE_OP_ROSTER_REMOVE;
+    resp.outcome = MDG_PRESENCE_TXN_OK;
+    resp.kind = 0;
+    resp.contact_bare = (char *)"bob@example.test";
+    resp.flags = MDG_PRESENCE_ASYNC_FLAG_CONTACT_ACTIVE |
+                 MDG_PRESENCE_ASYNC_FLAG_HAS_FINAL_C;
+    resp.final_c_present = 1;
+    resp.final_c = item_c;
+    resp.step_count = 4;
+    resp.steps[0].ran = 1;
+    resp.steps[0].delivered = 1;
+    resp.steps[0].vis = 1;
+    resp.steps[0].pre_from = 1;
+    resp.steps[0].snapshot = item_c;
+    resp.steps[1].ran = 1;
+    resp.steps[2].ran = 1;
+    resp.steps[2].delivered = 1;
+    resp.steps[3].ran = 1;
+    need = mdg_async_presence_response_size(&resp);
+    CHECK(need > 32 && need <= MDG_ASYNC_PRESENCE_RESPONSE_CAP);
+    buf = (unsigned char *)malloc(need ? need : 1);
+    CHECK(buf != NULL);
+    if (buf) {
+        CHECK(mdg_async_presence_response_pack(buf, need, &resp, &out_len) ==
+              0);
+        memset(&rp, 0, sizeof rp);
+        CHECK(mdg_async_presence_response_unpack(buf, out_len, &rp) == 0);
+        CHECK(rp.op == MDG_PRESENCE_OP_ROSTER_REMOVE);
+        CHECK(rp.flags & MDG_PRESENCE_ASYNC_FLAG_CONTACT_ACTIVE);
+        CHECK(rp.step_count == 4);
+        CHECK(rp.steps[0].ran && rp.steps[0].delivered &&
+              rp.steps[0].vis && rp.steps[0].pre_from);
+        CHECK_STR(rp.steps[0].snapshot.jid, "alice@example.test");
+        CHECK(rp.steps[1].ran && !rp.steps[1].vis);
+        CHECK(rp.steps[2].ran && rp.steps[2].delivered);
+        CHECK(rp.steps[3].ran);
+        mdg_async_presence_response_free(&rp);
+        free(buf);
+    }
+
+    /* Over-cap response (two finals + four snapshots of a 64-group item). */
+    {
+        static char group_bufs[64][1025];
+        char *group_ptrs[64];
+        xmp_roster_item big;
+        int i;
+
+        for (i = 0; i < 64; i++) {
+            memset(group_bufs[i], 'a' + (i % 26), 1024);
+            group_bufs[i][0] = (char)('A' + (i / 26));
+            group_bufs[i][1] = (char)('0' + (i % 10));
+            group_bufs[i][2] = (char)('a' + (i % 26));
+            group_bufs[i][1024] = '\0';
+            group_ptrs[i] = group_bufs[i];
+        }
+        memset(&big, 0, sizeof big);
+        big.jid = jid_s;
+        big.groups = group_ptrs;
+        big.group_count = 64;
+        memset(&resp, 0, sizeof resp);
+        resp.op = MDG_PRESENCE_OP_ROSTER_REMOVE;
+        resp.outcome = MDG_PRESENCE_TXN_OK;
+        resp.contact_bare = (char *)"bob@example.test";
+        resp.flags = MDG_PRESENCE_ASYNC_FLAG_HAS_FINAL_S |
+                     MDG_PRESENCE_ASYNC_FLAG_HAS_FINAL_C;
+        resp.final_s_present = 1;
+        resp.final_c_present = 1;
+        resp.final_s = big;
+        resp.final_c = big;
+        resp.step_count = 4;
+        for (i = 0; i < 4; i++) {
+            resp.steps[i].ran = 1;
+            resp.steps[i].vis = 1;
+            resp.steps[i].snapshot = big;
+        }
+        CHECK(mdg_async_presence_response_size(&resp) == 0);
+    }
+}
+
+static void test_async_presence_codec_corrupt(void)
+{
+    mdg_async_presence_request req;
+    mdg_async_presence_response resp;
+    mdg_async_presence_request rq;
+    mdg_async_presence_response rp;
+    unsigned char reqbuf[256];
+    unsigned char respbuf[512];
+    unsigned char scratch[1024];
+    size_t req_len = 0;
+    size_t resp_len = 0;
+    char jid[] = "bob@example.test";
+    char *groups[1] = { "Friends" };
+    xmp_roster_item item;
+
+    memset(&req, 0, sizeof req);
+    req.op = MDG_PRESENCE_OP_SELF_SUB;
+    req.kind = MDG_SUB_SUBSCRIBE;
+    req.sender_bare = (char *)"alice@example.test";
+    req.contact_bare = (char *)"alice@example.test";
+    req.root_id = (char *)"s1";
+    CHECK(mdg_async_presence_request_pack(reqbuf, sizeof reqbuf, &req,
+                                          &req_len) == 0);
+    memset(&item, 0, sizeof item);
+    item.jid = jid;
+    item.groups = groups;
+    item.group_count = 1;
+    memset(&resp, 0, sizeof resp);
+    resp.op = MDG_PRESENCE_OP_SELF_SUB;
+    resp.outcome = MDG_PRESENCE_TXN_OK;
+    resp.kind = MDG_SUB_SUBSCRIBE;
+    resp.contact_bare = (char *)"alice@example.test";
+    resp.flags = MDG_PRESENCE_ASYNC_FLAG_VIS |
+                 MDG_PRESENCE_ASYNC_FLAG_HAS_FINAL_S;
+    resp.final_s_present = 1;
+    resp.final_s = item;
+    CHECK(mdg_async_presence_response_pack(respbuf, sizeof respbuf, &resp,
+                                           &resp_len) == 0);
+
+    CHECK(mdg_async_presence_request_unpack(NULL, 0, &rq) != 0);
+    CHECK(mdg_async_presence_response_unpack(NULL, 0, &rp) != 0);
+    for (size_t cut = 0; cut < req_len; cut++) {
+        memset(&rq, 0, sizeof rq);
+        CHECK(mdg_async_presence_request_unpack(reqbuf, cut, &rq) != 0);
+        mdg_async_presence_request_free(&rq);
+    }
+    for (size_t cut = 0; cut < resp_len; cut++) {
+        memset(&rp, 0, sizeof rp);
+        CHECK(mdg_async_presence_response_unpack(respbuf, cut, &rp) != 0);
+        mdg_async_presence_response_free(&rp);
+    }
+    memcpy(scratch, reqbuf, req_len);
+    put_u32_le_p(scratch + 0, 2);
+    CHECK(mdg_async_presence_request_unpack(scratch, req_len, &rq) != 0);
+    memcpy(scratch, reqbuf, req_len);
+    put_u32_le_p(scratch + 4, 99);
+    CHECK(mdg_async_presence_request_unpack(scratch, req_len, &rq) != 0);
+    memcpy(scratch, reqbuf, req_len);
+    put_u32_le_p(scratch + 8, 99);
+    CHECK(mdg_async_presence_request_unpack(scratch, req_len, &rq) != 0);
+    memcpy(scratch, reqbuf, req_len);
+    put_u32_le_p(scratch + 12, 2);
+    CHECK(mdg_async_presence_request_unpack(scratch, req_len, &rq) != 0);
+    memcpy(scratch, reqbuf, req_len);
+    put_u32_le_p(scratch + 16, 1);
+    CHECK(mdg_async_presence_request_unpack(scratch, req_len, &rq) != 0);
+    memcpy(scratch, reqbuf, req_len);
+    scratch[req_len] = 0;
+    CHECK(mdg_async_presence_request_unpack(scratch, req_len + 1, &rq) != 0);
+    memcpy(scratch, reqbuf, req_len);
+    scratch[24 + 4] = '@';
+    CHECK(mdg_async_presence_request_unpack(scratch, req_len, &rq) != 0);
+
+    memcpy(scratch, respbuf, resp_len);
+    put_u32_le_p(scratch + 0, 2);
+    CHECK(mdg_async_presence_response_unpack(scratch, resp_len, &rp) != 0);
+    memcpy(scratch, respbuf, resp_len);
+    put_u32_le_p(scratch + 4, 99);
+    CHECK(mdg_async_presence_response_unpack(scratch, resp_len, &rp) != 0);
+    memcpy(scratch, respbuf, resp_len);
+    put_u32_le_p(scratch + 8, 99);
+    CHECK(mdg_async_presence_response_unpack(scratch, resp_len, &rp) != 0);
+    memcpy(scratch, respbuf, resp_len);
+    put_u32_le_p(scratch + 12, 99);
+    CHECK(mdg_async_presence_response_unpack(scratch, resp_len, &rp) != 0);
+    memcpy(scratch, respbuf, resp_len);
+    put_u32_le_p(scratch + 16, 0x400);
+    CHECK(mdg_async_presence_response_unpack(scratch, resp_len, &rp) != 0);
+    memcpy(scratch, respbuf, resp_len);
+    put_u32_le_p(scratch + 20, 5);
+    CHECK(mdg_async_presence_response_unpack(scratch, resp_len, &rp) != 0);
+    memcpy(scratch, respbuf, resp_len);
+    put_u32_le_p(scratch + 24, 1);
+    CHECK(mdg_async_presence_response_unpack(scratch, resp_len, &rp) != 0);
+    memcpy(scratch, respbuf, resp_len);
+    scratch[resp_len] = 0;
+    CHECK(mdg_async_presence_response_unpack(scratch, resp_len + 1, &rp) !=
+          0);
+}
+
+static void test_async_presence_txn_helpers(void)
+{
+    fixture f;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    mdg_presence_self_sub_result self;
+    mdg_presence_pair_sub_result pair;
+    mdg_presence_remove_result rem;
+    int outcome;
+
+    /* Pair subscribe, normal and auto-approve, plus budget rollback. */
+    fixture_init(&f);
+    if (f.store && f.auth && f.reg) {
+        xmp_error_clear(&err);
+        CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK);
+        if (tx) {
+            outcome = mdg_presence_pair_sub_txn(
+                tx, "alice@example.test", "bob@example.test",
+                MDG_SUB_SUBSCRIBE, &pair, &err);
+            CHECK(outcome == MDG_PRESENCE_TXN_OK);
+            CHECK(pair.deliver == 1 && pair.vis_s == 1 &&
+                  pair.auto_approve == 0);
+            CHECK(pair.final_s.jid != NULL);
+            CHECK_STR(pair.final_s.jid, "bob@example.test");
+            CHECK(pair.final_s.ask_subscribe);
+            CHECK(xmp_commit(tx, &err) == XMP_OK);
+            mdg_presence_pair_sub_result_free(&pair);
+        }
+        check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                         XMP_ROSTER_NONE, 1);
+        check_pending(&f, "bob@example.test", "alice@example.test", 1);
+    }
+    fixture_destroy(&f);
+    fixture_init(&f);
+    if (f.store && f.auth && f.reg) {
+        seed_item(&f, "bob@example.test", "alice@example.test",
+                  XMP_ROSTER_FROM, 0);
+        xmp_error_clear(&err);
+        CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK);
+        if (tx) {
+            outcome = mdg_presence_pair_sub_txn(
+                tx, "alice@example.test", "bob@example.test",
+                MDG_SUB_SUBSCRIBE, &pair, &err);
+            CHECK(outcome == MDG_PRESENCE_TXN_OK);
+            CHECK(pair.auto_approve == 1 && pair.vis_s == 1);
+            CHECK(xmp_commit(tx, &err) == XMP_OK);
+            mdg_presence_pair_sub_result_free(&pair);
+        }
+        check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                         XMP_ROSTER_TO, 0);
+    }
+    fixture_destroy(&f);
+
+    /* Pair subscribed/unsubscribe/unsubscribed txn parity. */
+    fixture_init(&f);
+    if (f.store && f.auth && f.reg) {
+        seed_item(&f, "bob@example.test", "alice@example.test",
+                  XMP_ROSTER_NONE, 1);
+        seed_pending(&f, "alice@example.test", "bob@example.test", 1);
+        xmp_error_clear(&err);
+        CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK);
+        if (tx) {
+            outcome = mdg_presence_pair_sub_txn(
+                tx, "alice@example.test", "bob@example.test",
+                MDG_SUB_SUBSCRIBED, &pair, &err);
+            CHECK(outcome == MDG_PRESENCE_TXN_OK);
+            CHECK(pair.deliver == 1 && pair.vis_s == 1 &&
+                  pair.vis_c == 1);
+            CHECK(xmp_commit(tx, &err) == XMP_OK);
+            mdg_presence_pair_sub_result_free(&pair);
+        }
+        check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                         XMP_ROSTER_FROM, 0);
+        check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                         XMP_ROSTER_TO, 0);
+    }
+    fixture_destroy(&f);
+    fixture_init(&f);
+    if (f.store && f.auth && f.reg) {
+        seed_item(&f, "alice@example.test", "bob@example.test",
+                  XMP_ROSTER_TO, 0);
+        seed_item(&f, "bob@example.test", "alice@example.test",
+                  XMP_ROSTER_FROM, 0);
+        xmp_error_clear(&err);
+        CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK);
+        if (tx) {
+            outcome = mdg_presence_pair_sub_txn(
+                tx, "alice@example.test", "bob@example.test",
+                MDG_SUB_UNSUBSCRIBE, &pair, &err);
+            CHECK(outcome == MDG_PRESENCE_TXN_OK);
+            CHECK(pair.deliver == 1 && pair.vis_s == 1 &&
+                  pair.vis_c == 1);
+            CHECK(xmp_commit(tx, &err) == XMP_OK);
+            mdg_presence_pair_sub_result_free(&pair);
+        }
+        check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                         XMP_ROSTER_NONE, 0);
+        check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                         XMP_ROSTER_NONE, 0);
+    }
+    fixture_destroy(&f);
+    fixture_init(&f);
+    if (f.store && f.auth && f.reg) {
+        seed_item(&f, "alice@example.test", "bob@example.test",
+                  XMP_ROSTER_FROM, 0);
+        seed_item(&f, "bob@example.test", "alice@example.test",
+                  XMP_ROSTER_TO, 0);
+        xmp_error_clear(&err);
+        CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK);
+        if (tx) {
+            outcome = mdg_presence_pair_sub_txn(
+                tx, "alice@example.test", "bob@example.test",
+                MDG_SUB_UNSUBSCRIBED, &pair, &err);
+            CHECK(outcome == MDG_PRESENCE_TXN_OK);
+            CHECK(pair.deliver == 1 && pair.vis_s == 1 &&
+                  pair.vis_c == 1);
+            CHECK(xmp_commit(tx, &err) == XMP_OK);
+            mdg_presence_pair_sub_result_free(&pair);
+        }
+        check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                         XMP_ROSTER_NONE, 0);
+        check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                         XMP_ROSTER_NONE, 0);
+    }
+    fixture_destroy(&f);
+
+    /* Self subscription + helper outcomes. */
+    fixture_init(&f);
+    if (f.store && f.auth && f.reg) {
+        xmp_error_clear(&err);
+        CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK);
+        if (tx) {
+            outcome = mdg_presence_self_sub_txn(
+                tx, "alice@example.test", "alice@example.test",
+                MDG_SUB_SUBSCRIBE, &self, &err);
+            CHECK(outcome == MDG_PRESENCE_TXN_OK);
+            CHECK(self.vis == 1 && self.final_item.jid != NULL);
+            CHECK_STR(self.final_item.jid, "alice@example.test");
+            CHECK(xmp_commit(tx, &err) == XMP_OK);
+            mdg_presence_self_sub_result_free(&self);
+            /* Second identical subscribe is a no-op. */
+            CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK);
+            if (tx) {
+                outcome = mdg_presence_self_sub_txn(
+                    tx, "alice@example.test", "alice@example.test",
+                    MDG_SUB_SUBSCRIBE, &self, &err);
+                CHECK(outcome == MDG_PRESENCE_TXN_NOOP);
+                xmp_rollback(tx);
+                mdg_presence_self_sub_result_free(&self);
+            }
+        }
+        check_item_state(&f, "alice@example.test", "alice@example.test", 1,
+                         XMP_ROSTER_BOTH, 0);
+    }
+    fixture_destroy(&f);
+
+    /* Pair budget rollback. */
+    fixture_init(&f);
+    if (f.store && f.auth && f.reg) {
+        fill_roster_near_query_budget(&f, "alice@example.test");
+        xmp_error_clear(&err);
+        CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK);
+        if (tx) {
+            outcome = mdg_presence_pair_sub_txn(
+                tx, "alice@example.test", "carol@example.test",
+                MDG_SUB_SUBSCRIBE, &pair, &err);
+            CHECK(outcome == MDG_PRESENCE_TXN_BUDGET);
+            xmp_rollback(tx);
+            mdg_presence_pair_sub_result_free(&pair);
+        }
+        check_item_state(&f, "alice@example.test", "carol@example.test",
+                         0, XMP_ROSTER_NONE, 0);
+        CHECK(pending_count(&f, "carol@example.test") == 0);
+    }
+    fixture_destroy(&f);
+
+    /* Denied probe write and remove: absent, inactive, normal, budget. */
+    fixture_init(&f);
+    if (f.store && f.auth && f.reg) {
+        seed_item(&f, "alice@example.test", "bob@example.test",
+                  XMP_ROSTER_TO, 0);
+        xmp_error_clear(&err);
+        CHECK(xmp_write_begin(f.store, &tx, &err) == XMP_OK);
+        if (tx) {
+            outcome = mdg_presence_denied_probe_txn(
+                tx, "alice@example.test", "bob@example.test", &self, &err);
+            CHECK(outcome == MDG_PRESENCE_TXN_OK);
+            CHECK(self.vis == 1 && self.final_item.jid != NULL);
+            CHECK(xmp_commit(tx, &err) == XMP_OK);
+            mdg_presence_self_sub_result_free(&self);
+        }
+        check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                         XMP_ROSTER_NONE, 0);
+    }
+    fixture_destroy(&f);
+    fixture_init(&f);
+    if (f.store && f.auth && f.reg) {
+        xmp_error_clear(&err);
+        outcome = mdg_presence_remove_txn(
+            f.store, f.auth, "example.test", "alice@example.test",
+            "bob@example.test", &rem, &err);
+        CHECK(outcome == MDG_PRESENCE_TXN_ITEM_NOT_FOUND);
+        mdg_presence_remove_result_free(&rem);
+        seed_item(&f, "alice@example.test", "dave@example.test",
+                  XMP_ROSTER_TO, 0);
+        outcome = mdg_presence_remove_txn(
+            f.store, f.auth, "example.test", "alice@example.test",
+            "dave@example.test", &rem, &err);
+        CHECK(outcome == MDG_PRESENCE_TXN_OK);
+        CHECK(rem.contact_active == 0);
+        mdg_presence_remove_result_free(&rem);
+        check_item_state(&f, "alice@example.test", "dave@example.test", 0,
+                         XMP_ROSTER_NONE, 0);
+        seed_item(&f, "alice@example.test", "bob@example.test",
+                  XMP_ROSTER_BOTH, 0);
+        seed_item(&f, "bob@example.test", "alice@example.test",
+                  XMP_ROSTER_BOTH, 0);
+        outcome = mdg_presence_remove_txn(
+            f.store, f.auth, "example.test", "alice@example.test",
+            "bob@example.test", &rem, &err);
+        CHECK(outcome == MDG_PRESENCE_TXN_OK);
+        CHECK(rem.contact_active == 1 && rem.steps[0].ran &&
+              rem.steps[2].ran);
+        mdg_presence_remove_result_free(&rem);
+    }
+    fixture_destroy(&f);
+    fixture_init(&f);
+    if (f.store && f.auth && f.reg) {
+        seed_item(&f, "alice@example.test", "bob@example.test",
+                  XMP_ROSTER_BOTH, 0);
+        seed_item(&f, "bob@example.test", "alice@example.test",
+                  XMP_ROSTER_BOTH, 0);
+        for (int bi = 0; bi < 5; bi++) {
+            char bigjid[64];
+
+            snprintf(bigjid, sizeof bigjid, "big%02d@example.test", bi);
+            seed_item_with_len(&f, "bob@example.test", bigjid,
+                               XMP_ROSTER_NONE, 0, 8000);
+        }
+        outcome = mdg_presence_remove_txn(
+            f.store, f.auth, "example.test", "alice@example.test",
+            "bob@example.test", &rem, &err);
+        CHECK(outcome == MDG_PRESENCE_TXN_BUDGET);
+        mdg_presence_remove_result_free(&rem);
+        check_item_state(&f, "alice@example.test", "bob@example.test", 1,
+                         XMP_ROSTER_BOTH, 0);
+        check_item_state(&f, "bob@example.test", "alice@example.test", 1,
+                         XMP_ROSTER_BOTH, 0);
+    }
+    fixture_destroy(&f);
+}
+
+enum {
+    PRES_SC_PAIR_SUB = 0,
+    PRES_SC_PAIR_SUBSCRIBED,
+    PRES_SC_PAIR_UNSUB,
+    PRES_SC_PAIR_UNSUBSCRIBED,
+    PRES_SC_AUTO_APPROVE,
+    PRES_SC_SELF_SUB,
+    PRES_SC_DENIED_PROBE,
+    PRES_SC_REMOVE_BOTH,
+    PRES_SC_REMOVE_INACTIVE
+};
+
+static const char *scenario_xml(int sc)
+{
+    switch (sc) {
+    case PRES_SC_PAIR_SUB:
+        return "<presence type='subscribe' id='sc1' "
+               "to='bob@example.test'/>";
+    case PRES_SC_PAIR_SUBSCRIBED:
+        return "<presence type='subscribed' id='sc2' "
+               "to='bob@example.test'/>";
+    case PRES_SC_PAIR_UNSUB:
+        return "<presence type='unsubscribe' id='sc3' "
+               "to='bob@example.test'/>";
+    case PRES_SC_PAIR_UNSUBSCRIBED:
+        return "<presence type='unsubscribed' id='sc4' "
+               "to='bob@example.test'/>";
+    case PRES_SC_AUTO_APPROVE:
+        return "<presence type='subscribe' id='sc5' "
+               "to='bob@example.test'/>";
+    case PRES_SC_SELF_SUB:
+        return "<presence type='subscribe' id='sc6' "
+               "to='alice@example.test'/>";
+    case PRES_SC_DENIED_PROBE:
+        return "<presence type='probe' id='sc7' to='bob@example.test'/>";
+    case PRES_SC_REMOVE_BOTH:
+        return "<iq type='set' id='sc8'><query xmlns='jabber:iq:roster'>"
+               "<item jid='bob@example.test' subscription='remove'/>"
+               "</query></iq>";
+    case PRES_SC_REMOVE_INACTIVE:
+        return "<iq type='set' id='sc9'><query xmlns='jabber:iq:roster'>"
+               "<item jid='dave@example.test' subscription='remove'/>"
+               "</query></iq>";
+    default:
+        return "";
+    }
+}
+
+static void scenario_setup(fixture *f, int sc)
+{
+    switch (sc) {
+    case PRES_SC_PAIR_SUB:
+        make_available(f, f->bob_r1);
+        break;
+    case PRES_SC_PAIR_SUBSCRIBED:
+        seed_item(f, "bob@example.test", "alice@example.test",
+                  XMP_ROSTER_NONE, 1);
+        seed_pending(f, "alice@example.test", "bob@example.test", 1);
+        make_available(f, f->alice_r1);
+        make_available(f, f->bob_r1);
+        break;
+    case PRES_SC_PAIR_UNSUB:
+        seed_item(f, "alice@example.test", "bob@example.test",
+                  XMP_ROSTER_TO, 0);
+        seed_item(f, "bob@example.test", "alice@example.test",
+                  XMP_ROSTER_FROM, 0);
+        make_available(f, f->alice_r1);
+        make_available(f, f->bob_r1);
+        break;
+    case PRES_SC_PAIR_UNSUBSCRIBED:
+        seed_item(f, "alice@example.test", "bob@example.test",
+                  XMP_ROSTER_FROM, 0);
+        seed_item(f, "bob@example.test", "alice@example.test",
+                  XMP_ROSTER_TO, 0);
+        make_available(f, f->alice_r1);
+        make_available(f, f->bob_r1);
+        break;
+    case PRES_SC_AUTO_APPROVE:
+        seed_item(f, "bob@example.test", "alice@example.test",
+                  XMP_ROSTER_FROM, 0);
+        make_available(f, f->alice_r1);
+        make_available(f, f->bob_r1);
+        break;
+    case PRES_SC_SELF_SUB:
+        break;
+    case PRES_SC_DENIED_PROBE:
+        seed_item(f, "alice@example.test", "bob@example.test",
+                  XMP_ROSTER_TO, 0);
+        seed_item(f, "bob@example.test", "alice@example.test",
+                  XMP_ROSTER_TO, 0);
+        make_available(f, f->alice_r1);
+        break;
+    case PRES_SC_REMOVE_BOTH:
+        seed_item(f, "alice@example.test", "bob@example.test",
+                  XMP_ROSTER_BOTH, 0);
+        seed_item(f, "bob@example.test", "alice@example.test",
+                  XMP_ROSTER_BOTH, 0);
+        make_available(f, f->alice_r1);
+        make_available(f, f->bob_r1);
+        break;
+    case PRES_SC_REMOVE_INACTIVE:
+        seed_item(f, "alice@example.test", "dave@example.test",
+                  XMP_ROSTER_TO, 0);
+        make_available(f, f->alice_r1);
+        break;
+    }
+}
+
+static void test_async_presence_continuation_matches_sync(void)
+{
+    int sc;
+
+    for (sc = PRES_SC_PAIR_SUB; sc <= PRES_SC_REMOVE_INACTIVE; sc++) {
+        fixture fs;
+        fixture fa;
+        mdg_out res;
+        char *expected[16];
+        size_t expected_count = 0;
+        size_t i;
+        sp_node *root = NULL;
+        mdg_out sync_out;
+        int submitted = 0;
+        int handled;
+        const char *xml = scenario_xml(sc);
+
+        memset(expected, 0, sizeof expected);
+        fixture_init(&fs);
+        if (!fs.store || !fs.auth || !fs.reg) {
+            fixture_destroy(&fs);
+            continue;
+        }
+        scenario_setup(&fs, sc);
+        if (sc >= PRES_SC_REMOVE_BOTH) {
+            char contact[MDG_JID_MAX];
+
+            snprintf(contact, sizeof contact, "%s",
+                     sc == PRES_SC_REMOVE_BOTH ? "bob@example.test"
+                                               : "dave@example.test");
+            CHECK(roster_handle_xml(&fs, fs.alice_r1, xml, &res) == 0);
+            (void)contact;
+        } else {
+            CHECK(presence_handle_xml(&fs, fs.alice_r1, xml, &res) == 0);
+        }
+        for (i = 0; i < res.count && i < 16; i++)
+            expected[expected_count++] = serialize_tree(res.items[i].stanza);
+        mdg_out_free(&res);
+        fixture_destroy(&fs);
+
+        fixture_async_init(&fa);
+        if (!fa.async) {
+            for (i = 0; i < expected_count; i++)
+                free(expected[i]);
+            fixture_destroy(&fa);
+            continue;
+        }
+        scenario_setup(&fa, sc);
+        CHECK(parse_sp_owned(xml, &root) == 0);
+        memset(&sync_out, 0, sizeof sync_out);
+        if (!root) {
+            handled = -1;
+        } else if (sc >= PRES_SC_REMOVE_BOTH) {
+            const char *contact = sc == PRES_SC_REMOVE_BOTH
+                                      ? "bob@example.test"
+                                      : "dave@example.test";
+
+            handled = mdg_roster_async_remove(
+                fa.async, pres_conn_id(fa.alice_r1->conn), fa.alice_r1, root,
+                contact, &sync_out, &submitted);
+        } else {
+            handled = mdg_presence_async_handle(
+                fa.async, pres_conn_id(fa.alice_r1->conn), fa.alice_r1, root,
+                &sync_out, &submitted);
+        }
+        CHECK(handled == 1);
+        CHECK(submitted == 1);
+        CHECK(sync_out.count == 0);
+        mdg_out_free(&sync_out);
+        if (submitted)
+            CHECK(pres_async_wait_clear(&fa, 4000) == 1);
+        CHECK(fa.delivered_count == expected_count);
+        for (i = 0; i < expected_count && i < fa.delivered_count; i++) {
+            CHECK(expected[i] != NULL && fa.delivered_xml[i] != NULL);
+            if (expected[i] && fa.delivered_xml[i] &&
+                strcmp(expected[i], fa.delivered_xml[i]) != 0) {
+                fprintf(stderr,
+                        "scenario %d item %lu mismatch\nsync=[%s]\nasync=[%s]\n",
+                        sc, (unsigned long)i, expected[i],
+                        fa.delivered_xml[i]);
+            }
+            CHECK(expected[i] && fa.delivered_xml[i] &&
+                  strcmp(expected[i], fa.delivered_xml[i]) == 0);
+        }
+        mdg_sp_free(root);
+        for (i = 0; i < expected_count; i++)
+            free(expected[i]);
+        fixture_destroy(&fa);
+    }
+}
+
+static int wait_path_exists(const char *path, int timeout_ms)
+{
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        FILE *fp = fopen(path, "rb");
+
+        if (fp) {
+            fclose(fp);
+            return 1;
+        }
+        if (xp_wall_ms() >= deadline)
+            return 0;
+        mdg_thread_sleep_ms(5);
+    }
+}
+
+static void set_test_env(const char *name, const char *value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value)
+        setenv(name, value, 1);
+    else
+        unsetenv(name);
+#endif
+}
+
+static void test_async_presence_expired_late_and_failure(void)
+{
+    fixture f;
+
+    fixture_async_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.alice_r2);
+    make_available(&f, f.bob_r1);
+    {
+        char gate[MDG_TEST_PATH_MAX + 32];
+        char reached[MDG_TEST_PATH_MAX + 64];
+        char release[MDG_TEST_PATH_MAX + 64];
+        sp_node *root = NULL;
+        mdg_out sync_out;
+        int submitted = 0;
+        int handled;
+        size_t i;
+        size_t alice_r1_items = 0;
+
+        snprintf(gate, sizeof gate, "%s/presence_gate", f.dir);
+        snprintf(reached, sizeof reached, "%s.reached", gate);
+        snprintf(release, sizeof release, "%s.release", gate);
+        set_test_env("MDG_TEST_ASYNC_GATE", gate);
+        set_test_env("MDG_TEST_ASYNC_GATE_OP", "presence_sub");
+        CHECK(parse_sp_owned(
+                  "<presence type='subscribe' id='late1' "
+                  "to='bob@example.test'/>",
+                  &root) == 0);
+        memset(&sync_out, 0, sizeof sync_out);
+        handled = mdg_presence_async_handle(
+            f.async, pres_conn_id(f.alice_r1->conn), f.alice_r1, root,
+            &sync_out, &submitted);
+        CHECK(handled == 1 && submitted == 1);
+        mdg_out_free(&sync_out);
+        CHECK(wait_path_exists(reached, 3000) == 1);
+        mdg_async_test_set_timeout_ms(f.async, 5000);
+        mdg_async_test_expire_pending(f.async);
+        mdg_async_poll(f.async);
+        CHECK(f.delivered_count == 1);
+        CHECK(f.delivered_conn[0] == f.alice_r1->conn);
+        CHECK(mdg_test_write_file(release, "1") == 0);
+        CHECK(pres_async_wait_clear(&f, 4000) == 1);
+        set_test_env("MDG_TEST_ASYNC_GATE", NULL);
+        set_test_env("MDG_TEST_ASYNC_GATE_OP", NULL);
+        for (i = 0; i < f.delivered_count && i < 12; i++) {
+            if (f.delivered_conn[i] == f.alice_r1->conn)
+                alice_r1_items++;
+        }
+        CHECK(alice_r1_items == 1);
+        CHECK(f.delivered_count >= 2);
+        /* Other resources/contacts receive post-commit output. */
+        {
+            int bob_notified = 0;
+            int alice_r2_pushed = 0;
+
+            for (i = 1; i < f.delivered_count && i < 12; i++) {
+                sp_node *t = NULL;
+
+                if (!f.delivered_xml[i] ||
+                    parse_sp_owned(f.delivered_xml[i], &t) != 0 || !t)
+                    continue;
+                if (f.delivered_conn[i] == f.bob_r1->conn &&
+                    mdg_sp_attr(t, "type") &&
+                    strcmp(mdg_sp_attr(t, "type"), "subscribe") == 0)
+                    bob_notified = 1;
+                if (f.delivered_conn[i] == f.alice_r2->conn &&
+                    t->local && strcmp(t->local, "iq") == 0)
+                    alice_r2_pushed = 1;
+                mdg_sp_free(t);
+            }
+            CHECK(bob_notified == 1);
+            CHECK(alice_r2_pushed == 1);
+        }
+        mdg_sp_free(root);
+    }
+    pres_clear_delivered(&f);
+
+    /* Gate failure: mapped presence error, DB unchanged, no pushes. */
+    {
+        char gate[MDG_TEST_PATH_MAX + 32];
+        char release[MDG_TEST_PATH_MAX + 64];
+        char fail[MDG_TEST_PATH_MAX + 64];
+        sp_node *root = NULL;
+        mdg_out sync_out;
+        int submitted = 0;
+        int handled;
+
+        snprintf(gate, sizeof gate, "%s/presence_fail_gate", f.dir);
+        snprintf(release, sizeof release, "%s.release", gate);
+        snprintf(fail, sizeof fail, "%s.fail", gate);
+        CHECK(mdg_test_write_file(release, "1") == 0);
+        CHECK(mdg_test_write_file(fail, "1") == 0);
+        set_test_env("MDG_TEST_ASYNC_GATE", gate);
+        set_test_env("MDG_TEST_ASYNC_GATE_OP", "presence_sub");
+        CHECK(parse_sp_owned(
+                  "<presence type='subscribe' id='fail1' "
+                  "to='carol@example.test'/>",
+                  &root) == 0);
+        memset(&sync_out, 0, sizeof sync_out);
+        handled = mdg_presence_async_handle(
+            f.async, pres_conn_id(f.alice_r1->conn), f.alice_r1, root,
+            &sync_out, &submitted);
+        CHECK(handled == 1 && submitted == 1);
+        mdg_out_free(&sync_out);
+        CHECK(pres_async_wait_clear(&f, 4000) == 1);
+        set_test_env("MDG_TEST_ASYNC_GATE", NULL);
+        set_test_env("MDG_TEST_ASYNC_GATE_OP", NULL);
+        CHECK(f.delivered_count == 1);
+        CHECK(f.delivered_conn[0] == f.alice_r1->conn);
+        CHECK(f.delivered_xml[0] &&
+              strstr(f.delivered_xml[0], "internal-server-error") != NULL);
+        check_item_state(&f, "alice@example.test", "carol@example.test", 0,
+                         XMP_ROSTER_NONE, 0);
+        CHECK(pending_count(&f, "carol@example.test") == 0);
+        mdg_sp_free(root);
+    }
+    fixture_destroy(&f);
+}
+
+typedef struct {
+    int free_calls;
+} pres_async_track;
+
+static void pres_async_track_free(void *op_ctx)
+{
+    pres_async_track *t = (pres_async_track *)op_ctx;
+
+    if (t)
+        t->free_calls++;
+}
+
+static void test_async_presence_detached_and_duplicate(void)
+{
+    fixture f;
+    sp_node *root = NULL;
+    mdg_async_presence_response resp;
+    unsigned char *payload;
+    size_t need;
+    size_t payload_len = 0;
+    char jid[] = "bob@example.test";
+    xmp_roster_item item;
+    mdg_async_key key;
+    pres_async_track track;
+    uint64_t token;
+
+    fixture_async_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.alice_r1);
+    make_available(&f, f.alice_r2);
+    make_available(&f, f.bob_r1);
+    pres_clear_delivered(&f);
+    CHECK(parse_sp_owned("<presence type='subscribe' id='dup1' "
+                         "to='bob@example.test'/>",
+                         &root) == 0);
+    memset(&item, 0, sizeof item);
+    item.jid = jid;
+    item.subscription = XMP_ROSTER_NONE;
+    item.ask_subscribe = true;
+    memset(&resp, 0, sizeof resp);
+    resp.op = MDG_PRESENCE_OP_PAIR_SUB;
+    resp.outcome = MDG_PRESENCE_TXN_OK;
+    resp.kind = MDG_SUB_SUBSCRIBE;
+    resp.contact_bare = (char *)"bob@example.test";
+    resp.flags = MDG_PRESENCE_ASYNC_FLAG_VIS_S |
+                 MDG_PRESENCE_ASYNC_FLAG_DELIVER |
+                 MDG_PRESENCE_ASYNC_FLAG_HAS_FINAL_S;
+    resp.final_s_present = 1;
+    resp.final_s = item;
+    need = mdg_async_presence_response_size(&resp);
+    payload = (unsigned char *)malloc(need ? need : 1);
+    CHECK(payload != NULL && root != NULL && need > 0);
+    if (!payload || !root) {
+        free(payload);
+        mdg_sp_free(root);
+        fixture_destroy(&f);
+        return;
+    }
+    CHECK(mdg_async_presence_response_pack(payload, need, &resp,
+                                           &payload_len) == 0);
+    CHECK(payload_len == need);
+    memset(&key, 0, sizeof key);
+    key.kind = MDG_ASYNC_KEY_ACCOUNT;
+    key.len = (uint16_t)strlen("alice@example.test");
+    memcpy(key.value, "alice@example.test", key.len + 1u);
+
+    /* Detached initiator: contact notification and other resource push remain,
+     * stale initiator output is filtered, op_ctx freed once. */
+    memset(&track, 0, sizeof track);
+    token = mdg_async_test_add_pending(
+        f.async, &mdg_async_desc_presence_sub,
+        pres_conn_id(f.alice_r1->conn), f.alice_r1->serial,
+        f.alice_r1->bare, f.alice_r1->full, root, &key, 1, &track,
+        pres_async_track_free);
+    CHECK(token != 0);
+    mdg_async_conn_dropped(f.async, pres_conn_id(f.alice_r1->conn));
+    CHECK(mdg_async_pending_count(f.async) == 1);
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, payload,
+                            payload_len);
+    CHECK(track.free_calls == 1);
+    CHECK(mdg_async_pending_count(f.async) == 0);
+    CHECK(f.delivered_count == 2);
+    {
+        size_t i;
+        int bob_notified = 0;
+        int alice_r2_pushed = 0;
+        int alice_r1_got = 0;
+
+        for (i = 0; i < f.delivered_count && i < 12; i++) {
+            if (f.delivered_conn[i] == f.bob_r1->conn)
+                bob_notified = 1;
+            if (f.delivered_conn[i] == f.alice_r2->conn &&
+                f.delivered_xml[i] &&
+                strstr(f.delivered_xml[i], "jabber:iq:roster") != NULL)
+                alice_r2_pushed = 1;
+            if (f.delivered_conn[i] == f.alice_r1->conn)
+                alice_r1_got = 1;
+        }
+        CHECK(bob_notified == 1);
+        CHECK(alice_r2_pushed == 1);
+        CHECK(alice_r1_got == 0);
+    }
+    pres_clear_delivered(&f);
+
+    /* Duplicate completion token after a normal completion is ignored and does
+     * not free op_ctx or emit output twice. */
+    memset(&track, 0, sizeof track);
+    token = mdg_async_test_add_pending(
+        f.async, &mdg_async_desc_presence_sub,
+        pres_conn_id(f.alice_r1->conn), f.alice_r1->serial,
+        f.alice_r1->bare, f.alice_r1->full, root, &key, 1, &track,
+        pres_async_track_free);
+    CHECK(token != 0);
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, payload,
+                            payload_len);
+    CHECK(track.free_calls == 1);
+    CHECK(f.delivered_count == 3);
+    CHECK(mdg_async_pending_count(f.async) == 0);
+    pres_clear_delivered(&f);
+    mdg_async_test_complete(f.async, token, XMP_OK, NULL, payload,
+                            payload_len);
+    CHECK(track.free_calls == 1);
+    CHECK(f.delivered_count == 0);
+
+    free(payload);
+    mdg_sp_free(root);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
+    if (xp_io_global_init() != 0) {
+        fprintf(stderr, "mdg_presence: platform init failed\n");
+        return 1;
+    }
     test_outbound_table();
     test_inbound_table();
     test_priority();
@@ -5915,6 +7062,13 @@ int main(void)
     test_remove_unknown_and_remote();
     test_remove_store_failure();
     test_bare_targets_and_status();
+    test_async_presence_codec_roundtrip();
+    test_async_presence_codec_corrupt();
+    test_async_presence_txn_helpers();
+    test_async_presence_continuation_matches_sync();
+    test_async_presence_expired_late_and_failure();
+    test_async_presence_detached_and_duplicate();
+    xp_io_global_cleanup();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);

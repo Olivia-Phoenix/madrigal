@@ -105,6 +105,11 @@ const char *mdg_roster_set_parse_reason(int parse_rc);
  * item; malformed/remove roster sets stay on the synchronous handler. */
 int mdg_roster_is_async_set(const sp_node *root);
 
+/* True only for a valid roster remove set; copies canonical bare contact into
+ * out (when non-NULL). */
+int mdg_roster_parse_remove_set(const sp_node *root,
+                                char out[MDG_JID_MAX]);
+
 /* Shared roster-set transaction outcome (also carried in the async response
  * header). */
 enum mdg_roster_set_outcome {

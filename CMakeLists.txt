@@ -94,6 +94,7 @@ add_library(madrigal_core STATIC
     src/mdg_async.c
     src/mdg_async_wire.c
     src/mdg_mam_async.c
+    src/mdg_presence_async.c
     src/mdg_write_gate.c
     src/mdg_roster_async.c
     src/mdg_acceptor.c

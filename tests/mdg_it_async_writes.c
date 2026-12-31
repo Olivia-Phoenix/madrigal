@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE
 #endif
 
+#include "mdg_roster.h"
 #include "mdg_settings.h"
 #include "mdg_stanza.h"
 #include "mdg_test_client.h"
@@ -57,8 +58,12 @@ static char g_log[MDG_TEST_PATH_MAX];
 
 static int seed_admin(xa_db *db, void *ctx)
 {
+    static const char *const jids[] = { "alice@example.test",
+                                        "bob@example.test" };
     char pw[MDG_RESOURCE_MAX];
+    char userpw[MDG_RESOURCE_MAX];
     xa_error err;
+    size_t i;
 
     (void)ctx;
     if (xi_opaque_prepare("adminpw", pw, sizeof pw) != XI_OK)
@@ -70,6 +75,18 @@ static int seed_admin(xa_db *db, void *ctx)
         return -1;
     }
     memset(pw, 0, sizeof pw);
+    if (xi_opaque_prepare("secret", userpw, sizeof userpw) != XI_OK)
+        return -1;
+    for (i = 0; i < sizeof jids / sizeof jids[0]; i++) {
+        xa_error_clear(&err);
+        if (xa_account_create(db, "admin@example.test", jids[i], NULL,
+                              userpw, (int64_t)xp_wall_ms(), &err) !=
+            XA_OK) {
+            memset(userpw, 0, sizeof userpw);
+            return -1;
+        }
+    }
+    memset(userpw, 0, sizeof userpw);
     return 0;
 }
 
@@ -213,16 +230,22 @@ static mdg_tc *new_client(xp_io *loop)
     return mdg_tc_create(loop, ca_path, err, sizeof err);
 }
 
-static int connect_login(mdg_tc *tc, unsigned port, const char *resource)
+static int connect_account(mdg_tc *tc, unsigned port, const char *user,
+                           const char *password, const char *resource)
 {
     char err[256];
 
     if (!tc)
         return -1;
-    if (mdg_tc_connect(tc, "127.0.0.1", port, "example.test", "admin",
-                       "adminpw", resource, err, sizeof err) != 0)
+    if (mdg_tc_connect(tc, "127.0.0.1", port, "example.test", user, password,
+                       resource, err, sizeof err) != 0)
         return -1;
     return mdg_tc_wait_ready(tc, 5000) == 1 ? 0 : -1;
+}
+
+static int connect_login(mdg_tc *tc, unsigned port, const char *resource)
+{
+    return connect_account(tc, port, "admin", "adminpw", resource);
 }
 
 static void send_synthetic_write(mdg_tc *tc, const char *id)
@@ -1387,6 +1410,28 @@ static void expect_roster_result(mdg_tc *tc, const char *label,
     mdg_tc_stanza_free(s);
 }
 
+static void expect_roster_result_generic(mdg_tc *tc, const char *label,
+                                         const char *id, const char *owner,
+                                         const char *resource)
+{
+    sp_node *s = collect_stanza(tc, label, 5000);
+    const sp_node *q;
+    char want_to[128];
+
+    if (!s)
+        return;
+    snprintf(want_to, sizeof want_to, "%s/%s", owner, resource);
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "result") == 0);
+    CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    CHECK(mdg_sp_attr(s, "from") &&
+          strcmp(mdg_sp_attr(s, "from"), owner) == 0);
+    CHECK(mdg_sp_attr(s, "to") && strcmp(mdg_sp_attr(s, "to"), want_to) == 0);
+    q = mdg_sp_child(s, "jabber:iq:roster", "query");
+    CHECK(q != NULL && q->child_count == 0);
+    mdg_tc_stanza_free(s);
+}
+
 static void expect_roster_push(mdg_tc *tc, const char *label,
                                const char *resource, const char *contact,
                                const char *name, const char *sub,
@@ -1917,6 +1962,966 @@ static void test_roster_remove_ordered_behind_set(void)
     mdg_test_remove_dir(g_dir);
 }
 
+static void send_presence_msg(mdg_tc *tc, const char *id, const char *type,
+                              const char *to, const char *status)
+{
+    sg_attr attrs[3];
+    sg_node st;
+    sg_node pres;
+    size_t ac = 0;
+
+    memset(attrs, 0, sizeof attrs);
+    if (type) {
+        attrs[ac].local = "type";
+        attrs[ac].value = (char *)type;
+        ac++;
+    }
+    if (id) {
+        attrs[ac].local = "id";
+        attrs[ac].value = (char *)id;
+        ac++;
+    }
+    if (to) {
+        attrs[ac].local = "to";
+        attrs[ac].value = (char *)to;
+        ac++;
+    }
+    memset(&st, 0, sizeof st);
+    st.ns = "jabber:client";
+    st.local = "status";
+    st.text = status;
+    memset(&pres, 0, sizeof pres);
+    pres.ns = "jabber:client";
+    pres.local = "presence";
+    pres.attrs = attrs;
+    pres.attr_count = ac;
+    if (status) {
+        pres.children = &st;
+        pres.child_count = 1;
+    }
+    CHECK(mdg_tc_send_stanza(tc, &pres) == 0);
+}
+
+static void drain_stanzas(mdg_tc *tc)
+{
+    sp_node *s = NULL;
+
+    if (!tc)
+        return;
+    while (mdg_tc_collect_stanza(tc, 50, &s) == 1) {
+        mdg_tc_stanza_free(s);
+        s = NULL;
+    }
+}
+
+static int db_pending_exists(const char *owner, const char *contact)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int exists = -1;
+
+    if (sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    if (sqlite3_prepare_v2(db,
+                           "SELECT COUNT(*) FROM roster_pending_in "
+                           "WHERE owner=?1 AND contact=?2",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, owner, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, contact, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW)
+            exists = sqlite3_column_int(st, 0) > 0 ? 1 : 0;
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return exists;
+}
+
+static void db_exec_simple(const char *sql)
+{
+    sqlite3 *db = NULL;
+    char *errmsg = NULL;
+    int rc;
+
+    rc = sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READWRITE, NULL);
+    if (rc != SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        CHECK(0);
+        return;
+    }
+    sqlite3_busy_timeout(db, 3000);
+    rc = sqlite3_exec(db, sql, NULL, NULL, &errmsg);
+    if (rc != SQLITE_OK)
+        fprintf(stderr, "sqlite exec failed: %s\n",
+                errmsg ? errmsg : "unknown");
+    CHECK(rc == SQLITE_OK);
+    sqlite3_free(errmsg);
+    sqlite3_close(db);
+}
+
+static void db_seed_roster_both(const char *owner, const char *contact)
+{
+    char sql[1024];
+
+    snprintf(sql, sizeof sql,
+             "DELETE FROM roster_groups WHERE owner='%s' AND contact='%s';"
+             "DELETE FROM roster_pending_in WHERE owner='%s' AND contact='%s';"
+             "DELETE FROM roster_items WHERE owner='%s' AND contact='%s';"
+             "INSERT INTO roster_items(owner,contact,name,subscription,"
+             "ask_subscribe) VALUES('%s','%s',NULL,'both',0);",
+             owner, contact, owner, contact, owner, contact, owner, contact);
+    db_exec_simple(sql);
+}
+
+static sp_node *collect_stanza_node(mdg_tc *tc, const char *label,
+                                    int timeout_ms)
+{
+    sp_node *s = NULL;
+    int r;
+
+    if (!tc) {
+        fprintf(stderr, "FAIL [%s]: no client\n", label);
+        g_failures++;
+        return NULL;
+    }
+    r = mdg_tc_collect_stanza(tc, timeout_ms, &s);
+    if (r == 1 && s)
+        return s;
+    fprintf(stderr, "FAIL [%s]: collect=%d (no stanza)\n", label, r);
+    g_failures++;
+    mdg_tc_stanza_free(s);
+    return NULL;
+}
+
+static void expect_presence_simple(mdg_tc *tc, const char *label,
+                                   const char *type, const char *from,
+                                   const char *to, const char *id,
+                                   const char *status)
+{
+    sp_node *s = collect_stanza_node(tc, label, 5000);
+
+    if (!s)
+        return;
+    CHECK(s->ns && strcmp(s->ns, "jabber:client") == 0);
+    CHECK(s->local && strcmp(s->local, "presence") == 0);
+    if (type) {
+        CHECK(mdg_sp_attr(s, "type") &&
+              strcmp(mdg_sp_attr(s, "type"), type) == 0);
+    } else {
+        CHECK(mdg_sp_attr(s, "type") == NULL);
+    }
+    if (from) {
+        CHECK(mdg_sp_attr(s, "from") &&
+              strcmp(mdg_sp_attr(s, "from"), from) == 0);
+    }
+    if (to) {
+        CHECK(mdg_sp_attr(s, "to") &&
+              strcmp(mdg_sp_attr(s, "to"), to) == 0);
+    }
+    if (id) {
+        CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    }
+    if (status) {
+        const sp_node *st = mdg_sp_child(s, "jabber:client", "status");
+
+        CHECK(st && st->text && strcmp(st->text, status) == 0);
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_presence_error_msg(mdg_tc *tc, const char *label,
+                                      const char *id, const char *from,
+                                      const char *to, const char *err_type,
+                                      const char *condition)
+{
+    sp_node *s = collect_stanza_node(tc, label, 5000);
+    const sp_node *e;
+    const sp_node *c;
+
+    if (!s)
+        return;
+    CHECK(s->local && strcmp(s->local, "presence") == 0);
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "error") == 0);
+    CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    CHECK(mdg_sp_attr(s, "from") &&
+          strcmp(mdg_sp_attr(s, "from"), from) == 0);
+    CHECK(mdg_sp_attr(s, "to") && strcmp(mdg_sp_attr(s, "to"), to) == 0);
+    e = mdg_sp_child(s, "jabber:client", "error");
+    CHECK(e != NULL);
+    if (e) {
+        CHECK(mdg_sp_attr(e, "type") &&
+              strcmp(mdg_sp_attr(e, "type"), err_type) == 0);
+        c = mdg_sp_child(e, "urn:ietf:params:xml:ns:xmpp-stanzas",
+                         condition);
+        CHECK(c != NULL);
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_roster_push_generic(mdg_tc *tc, const char *label,
+                                       const char *from, const char *to,
+                                       const char *contact,
+                                       const char *subscription, int ask)
+{
+    sp_node *s = collect_stanza_node(tc, label, 5000);
+    const sp_node *q;
+    const sp_node *item;
+    const char *id;
+
+    if (!s)
+        return;
+    CHECK(s->local && strcmp(s->local, "iq") == 0);
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "set") == 0);
+    id = mdg_sp_attr(s, "id");
+    CHECK(id && strncmp(id, "mdg-roster-push-", 16) == 0);
+    CHECK(mdg_sp_attr(s, "from") &&
+          strcmp(mdg_sp_attr(s, "from"), from) == 0);
+    CHECK(mdg_sp_attr(s, "to") && strcmp(mdg_sp_attr(s, "to"), to) == 0);
+    q = mdg_sp_child(s, "jabber:iq:roster", "query");
+    CHECK(q != NULL);
+    item = q ? mdg_sp_child(q, "jabber:iq:roster", "item") : NULL;
+    CHECK(item != NULL);
+    if (item) {
+        CHECK(mdg_sp_attr(item, "jid") &&
+              strcmp(mdg_sp_attr(item, "jid"), contact) == 0);
+        CHECK(mdg_sp_attr(item, "subscription") &&
+              strcmp(mdg_sp_attr(item, "subscription"), subscription) == 0);
+        if (ask) {
+            CHECK(mdg_sp_attr(item, "ask") &&
+                  strcmp(mdg_sp_attr(item, "ask"), "subscribe") == 0);
+        } else {
+            CHECK(mdg_sp_attr(item, "ask") == NULL);
+        }
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_roster_get_item_generic(mdg_tc *tc, const char *label,
+                                           const char *id, const char *from,
+                                           const char *to, const char *contact,
+                                           const char *subscription, int ask)
+{
+    sp_node *s = collect_stanza_node(tc, label, 5000);
+    const sp_node *q;
+    const sp_node *item;
+
+    if (!s)
+        return;
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "result") == 0);
+    CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    CHECK(mdg_sp_attr(s, "from") &&
+          strcmp(mdg_sp_attr(s, "from"), from) == 0);
+    CHECK(mdg_sp_attr(s, "to") && strcmp(mdg_sp_attr(s, "to"), to) == 0);
+    q = mdg_sp_child(s, "jabber:iq:roster", "query");
+    CHECK(q != NULL);
+    item = q ? mdg_sp_child(q, "jabber:iq:roster", "item") : NULL;
+    CHECK(item != NULL);
+    if (item) {
+        CHECK(mdg_sp_attr(item, "jid") &&
+              strcmp(mdg_sp_attr(item, "jid"), contact) == 0);
+        CHECK(mdg_sp_attr(item, "subscription") &&
+              strcmp(mdg_sp_attr(item, "subscription"), subscription) == 0);
+        if (ask)
+            CHECK(mdg_sp_attr(item, "ask") &&
+                  strcmp(mdg_sp_attr(item, "ask"), "subscribe") == 0);
+        else
+            CHECK(mdg_sp_attr(item, "ask") == NULL);
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void check_db_roster_sub(const char *owner, const char *contact,
+                                int exists, const char *sub, int ask)
+{
+    int got_exists = -1;
+    int got_ask = -2;
+    int groups = -1;
+    char name[64];
+    char got_sub[32];
+
+    CHECK(db_roster_snapshot(owner, contact, &got_exists, name, sizeof name,
+                             got_sub, sizeof got_sub, &got_ask,
+                             &groups) == 0);
+    CHECK(got_exists == exists);
+    if (exists) {
+        CHECK_STR(got_sub, sub);
+        CHECK(got_ask == ask);
+    }
+}
+
+static void test_subscription_commit_before_emit(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "presence_sub", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b && connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(a, NULL, NULL, NULL, NULL);
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(a);
+                drain_stanzas(b);
+                send_presence_msg(a, "sub1", "subscribe", "bob@example.test",
+                                  NULL);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                expect_no_stanza(a, "subscribe held result/push", 150);
+                expect_no_stanza(b, "subscribe held notification", 150);
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    0, NULL, 0);
+                CHECK(db_pending_exists("bob@example.test",
+                                        "alice@example.test") == 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_presence_simple(b, "bob gets subscribe", "subscribe",
+                                       "alice@example.test",
+                                       "bob@example.test", "sub1", NULL);
+                expect_roster_push_generic(a, "alice subscribe push",
+                                           "alice@example.test",
+                                           "alice@example.test/r1",
+                                           "bob@example.test", "none", 1);
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    1, "none", 1);
+                CHECK(db_pending_exists("bob@example.test",
+                                        "alice@example.test") == 1);
+
+                /* Retrying the identical subscribe is a no-op. */
+                send_presence_msg(a, "sub2", "subscribe",
+                                  "bob@example.test", NULL);
+                expect_no_stanza(a, "retry subscribe no alice output", 150);
+                expect_no_stanza(b, "retry subscribe no bob output", 150);
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    1, "none", 1);
+                CHECK(db_pending_exists("bob@example.test",
+                                        "alice@example.test") == 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "subscribe commit before emit");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static int roster_set_attempt(mdg_tc *tc, const char *id, const char *contact,
+                              const char *name, const char *const *groups,
+                              size_t group_count)
+{
+    sp_node *s;
+    const char *type;
+    int ok;
+
+    send_roster_set(tc, id, contact, name, NULL, groups, group_count);
+    s = collect_stanza(tc, "roster set attempt response", 5000);
+    if (!s)
+        return -1;
+    type = mdg_sp_attr(s, "type");
+    ok = type && strcmp(type, "result") == 0;
+    mdg_tc_stanza_free(s);
+    if (ok) {
+        s = collect_stanza(tc, "roster set attempt push", 5000);
+        if (!s)
+            return -1;
+        mdg_tc_stanza_free(s);
+        return 1;
+    }
+    return 0;
+}
+
+static void test_subscription_rollback_and_budget(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char *p = NULL;
+    static char longname[1025];
+    static char groupbufs[7][1025];
+    char *groups[7];
+    int j;
+    int low;
+    int high;
+    int best = 0;
+    xmp_roster_item measure_item;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "presence_sub", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b && connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(a, NULL, NULL, NULL, NULL);
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(a);
+                drain_stanzas(b);
+                p = gate_suffix(gate, "release");
+                CHECK(p && mdg_test_write_file(p, "1") == 0);
+                p = gate_suffix(gate, "fail");
+                CHECK(p && mdg_test_write_file(p, "1") == 0);
+                send_presence_msg(a, "srb1", "subscribe",
+                                  "bob@example.test", NULL);
+                expect_presence_error_msg(a, "subscribe rollback error",
+                                          "srb1", "bob@example.test",
+                                          "alice@example.test/r1", "wait",
+                                          "internal-server-error");
+                expect_no_stanza(b, "rollback no notification", 150);
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    0, NULL, 0);
+                CHECK(db_pending_exists("bob@example.test",
+                                        "alice@example.test") == 0);
+
+                p = gate_suffix(gate, "fail");
+                CHECK(p && remove(p) == 0);
+                memset(longname, 'n', 1024);
+                longname[1024] = '\0';
+                for (j = 0; j < 6; j++) {
+                    memset(groupbufs[j], 'a' + j, 1024);
+                    groupbufs[j][1024] = '\0';
+                    groups[j] = groupbufs[j];
+                }
+                groups[6] = groupbufs[6];
+                /* Find the largest stored item within the 8192-byte item cap,
+                 * then verify adding ask='subscribe' overflows it. */
+                low = 1;
+                high = 1024;
+                while (low <= high) {
+                    int mid = (low + high) / 2;
+
+                    memset(groupbufs[6], 'z', (size_t)mid);
+                    groupbufs[6][mid] = '\0';
+                    memset(&measure_item, 0, sizeof measure_item);
+                    measure_item.jid = (char *)"bob@example.test";
+                    measure_item.name = longname;
+                    measure_item.groups = groups;
+                    measure_item.group_count = 7;
+                    measure_item.subscription = XMP_ROSTER_NONE;
+                    measure_item.ask_subscribe = false;
+                    if (mdg_roster_measure_item(&measure_item) == 1) {
+                        best = mid;
+                        low = mid + 1;
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+                CHECK(best >= 1 && best < 1024);
+                memset(groupbufs[6], 'z', (size_t)best);
+                groupbufs[6][best] = '\0';
+                memset(&measure_item, 0, sizeof measure_item);
+                measure_item.jid = (char *)"bob@example.test";
+                measure_item.name = longname;
+                measure_item.groups = groups;
+                measure_item.group_count = 7;
+                measure_item.subscription = XMP_ROSTER_NONE;
+                measure_item.ask_subscribe = false;
+                CHECK(mdg_roster_measure_item(&measure_item) == 1);
+                measure_item.ask_subscribe = true;
+                CHECK(mdg_roster_measure_item(&measure_item) != 1);
+                CHECK(roster_set_attempt(a, "szseed", "bob@example.test",
+                                         longname,
+                                         (const char *const *)groups,
+                                         7) == 1);
+                send_presence_msg(a, "sbud", "subscribe",
+                                  "bob@example.test", NULL);
+                expect_presence_error_msg(a, "subscribe budget error", "sbud",
+                                          "bob@example.test",
+                                          "alice@example.test/r1", "cancel",
+                                          "resource-constraint");
+                expect_no_stanza(b, "budget no notification", 150);
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    1, "none", 0);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "subscribe rollback budget");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_subscription_cross_connection_dependency(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "presence_sub", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b && connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(b);
+                send_presence_msg(a, "dep1", "subscribe",
+                                  "bob@example.test", NULL);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                /* These events must queue behind the pending write. */
+                send_roster_get(a, "dep_get");
+                send_presence_msg(b, "bupd", NULL, NULL, "busy");
+                expect_no_stanza(a, "roster get held by gate", 150);
+                expect_no_stanza(b, "bob presence held by gate", 150);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_roster_push_generic(a, "dep subscribe push",
+                                           "alice@example.test",
+                                           "alice@example.test/r1",
+                                           "bob@example.test", "none", 1);
+                expect_roster_get_item_generic(
+                    a, "queued get sees committed item", "dep_get",
+                    "alice@example.test", "alice@example.test/r1",
+                    "bob@example.test", "none", 1);
+                expect_presence_simple(b, "dep bob notification", "subscribe",
+                                       "alice@example.test",
+                                       "bob@example.test", "dep1", NULL);
+                expect_presence_simple(b, "dep bob presence echo", NULL,
+                                       "bob@example.test/r1",
+                                       "bob@example.test/r1", "bupd", "busy");
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    1, "none", 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "subscribe cross connection dependency");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_subscription_timeout_late(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "presence_sub", NULL, "500") ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b && connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(b);
+                send_presence_msg(a, "pt1", "subscribe",
+                                  "bob@example.test", NULL);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                expect_no_stanza(b, "timeout no notification before release",
+                                 150);
+                expect_presence_error_msg(a, "subscribe timeout error", "pt1",
+                                          "bob@example.test",
+                                          "alice@example.test/r1", "wait",
+                                          "internal-server-error");
+                expect_no_stanza(a, "subscribe timeout single error", 150);
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    0, NULL, 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_presence_simple(b, "late subscribe notification",
+                                       "subscribe", "alice@example.test",
+                                       "bob@example.test", "pt1", NULL);
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    1, "none", 1);
+                CHECK(db_pending_exists("bob@example.test",
+                                        "alice@example.test") == 1);
+                expect_no_stanza(a, "timeout late no duplicate reply", 150);
+                send_roster_get(a, "pt_get");
+                expect_roster_get_item_generic(
+                    a, "roster get after timeout commit", "pt_get",
+                    "alice@example.test", "alice@example.test/r1",
+                    "bob@example.test", "none", 1);
+                CHECK(log_count("async presence write timed out") == 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "subscribe timeout late");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_subscription_closed_and_superseded(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    mdg_tc *c = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char err[256];
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "presence_sub", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            c = new_client(loop);
+            if (a && b && c &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(b);
+                send_presence_msg(a, "cl1", "subscribe",
+                                  "bob@example.test", NULL);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                CHECK(mdg_tc_close(a) == 0);
+                (void)mdg_tc_pump(a, 100);
+                CHECK(mdg_test_wait_log(
+                          g_log, "write gate deferred event kind 3 conn 1",
+                          3000) == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_presence_simple(b, "closed subscribe notification",
+                                       "subscribe", "alice@example.test",
+                                       "bob@example.test", "cl1", NULL);
+                CHECK(mdg_test_wait_log(
+                          g_log, "presence write completion suppressed",
+                          3000) == 1);
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    1, "none", 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    mdg_tc_destroy(c);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "subscribe closed requester");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+
+    /* Superseded requester: same account/resource rebind while held. */
+    before = g_failures;
+    memset(&child, 0, sizeof child);
+    a = b = c = NULL;
+    loop = NULL;
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "presence_sub", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            c = new_client(loop);
+            if (a && b && c &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                uint64_t deadline;
+                int got_result = 0;
+                sp_node *s = NULL;
+
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(b);
+                send_presence_msg(a, "sp1", "subscribe",
+                                  "bob@example.test", NULL);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                memset(err, 0, sizeof err);
+                CHECK(mdg_tc_connect(c, "127.0.0.1", port, "example.test",
+                                     "alice", "secret", "r1", err,
+                                     sizeof err) == 0);
+                deadline = xp_wall_ms() + 3000u;
+                while (xp_wall_ms() < deadline &&
+                       !(log_contains(
+                             "write gate deferred event kind 4") &&
+                         log_contains(
+                             "write gate detaching superseded connection")))
+                    (void)mdg_tc_pump(c, 2);
+                CHECK(log_contains("write gate deferred event kind 4"));
+                CHECK(log_contains(
+                    "write gate detaching superseded connection"));
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(mdg_tc_wait_ready(c, 5000) == 1);
+                CHECK(mdg_tc_wait_closed(a, 5000) == 1);
+                expect_presence_simple(b, "superseded subscribe notification",
+                                       "subscribe", "alice@example.test",
+                                       "bob@example.test", "sp1", NULL);
+                CHECK(mdg_test_wait_log(
+                          g_log, "presence write completion suppressed",
+                          3000) == 1);
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    1, "none", 1);
+                while (mdg_tc_collect_stanza(a, 10, &s) == 1) {
+                    mdg_tc_stanza_free(s);
+                    s = NULL;
+                }
+                (void)got_result;
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    mdg_tc_destroy(c);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "subscribe superseded requester");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void expect_roster_remove_error_msg(mdg_tc *tc, const char *label,
+                                           const char *id, const char *owner,
+                                           const char *resource,
+                                           const char *contact)
+{
+    sp_node *s = collect_stanza_node(tc, label, 5000);
+    const sp_node *e;
+    const sp_node *c;
+    const sp_node *q;
+    const sp_node *item;
+    char want_to[128];
+
+    if (!s)
+        return;
+    snprintf(want_to, sizeof want_to, "%s/%s", owner, resource);
+    CHECK(s->local && strcmp(s->local, "iq") == 0);
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "error") == 0);
+    CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    CHECK(mdg_sp_attr(s, "from") &&
+          strcmp(mdg_sp_attr(s, "from"), owner) == 0);
+    CHECK(mdg_sp_attr(s, "to") && strcmp(mdg_sp_attr(s, "to"), want_to) == 0);
+    q = mdg_sp_child(s, "jabber:iq:roster", "query");
+    item = q ? mdg_sp_child(q, "jabber:iq:roster", "item") : NULL;
+    CHECK(item != NULL);
+    if (item) {
+        CHECK(mdg_sp_attr(item, "jid") &&
+              strcmp(mdg_sp_attr(item, "jid"), contact) == 0);
+        CHECK(mdg_sp_attr(item, "subscription") &&
+              strcmp(mdg_sp_attr(item, "subscription"), "remove") == 0);
+    }
+    e = mdg_sp_child(s, "jabber:client", "error");
+    CHECK(e != NULL);
+    if (e) {
+        CHECK(mdg_sp_attr(e, "type") &&
+              strcmp(mdg_sp_attr(e, "type"), "wait") == 0);
+        c = mdg_sp_child(e, "urn:ietf:params:xml:ns:xmpp-stanzas",
+                         "internal-server-error");
+        CHECK(c != NULL);
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void test_remove_commit_before_emit_and_rollback(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char *p = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "roster_remove", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(a, NULL, NULL, NULL, NULL);
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(a);
+                drain_stanzas(b);
+                db_seed_roster_both("alice@example.test",
+                                    "bob@example.test");
+                db_seed_roster_both("bob@example.test",
+                                    "alice@example.test");
+                send_roster_set(a, "rrm1", "bob@example.test", NULL, "remove",
+                                NULL, 0);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                expect_no_stanza(a, "remove held result/push", 150);
+                expect_no_stanza(b, "remove held side effects", 150);
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    1, "both", 0);
+                check_db_roster_sub("bob@example.test", "alice@example.test",
+                                    1, "both", 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_roster_result_generic(
+                    a, "remove result after release", "rrm1",
+                    "alice@example.test", "r1");
+                expect_roster_push_generic(
+                    a, "remove push after release", "alice@example.test",
+                    "alice@example.test/r1", "bob@example.test", "remove", 0);
+                expect_presence_simple(b, "remove unsubscribe side effect",
+                                       "unsubscribe", "alice@example.test",
+                                       "bob@example.test", NULL, NULL);
+                drain_stanzas(a);
+                drain_stanzas(b);
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    0, NULL, 0);
+                check_db_roster_sub("bob@example.test", "alice@example.test",
+                                    1, "none", 0);
+
+                /* Rollback path: re-seed items, gate failure leaves all. */
+                db_seed_roster_both("alice@example.test",
+                                    "bob@example.test");
+                db_seed_roster_both("bob@example.test",
+                                    "alice@example.test");
+                p = gate_suffix(gate, "fail");
+                CHECK(p && mdg_test_write_file(p, "1") == 0);
+                send_roster_set(a, "rrm2", "bob@example.test", NULL, "remove",
+                                NULL, 0);
+                expect_roster_remove_error_msg(
+                    a, "remove rollback error", "rrm2", "alice@example.test",
+                    "r1", "bob@example.test");
+                expect_no_stanza(b, "remove rollback no side effects", 150);
+                check_db_roster_sub("alice@example.test", "bob@example.test",
+                                    1, "both", 0);
+                check_db_roster_sub("bob@example.test", "alice@example.test",
+                                    1, "both", 0);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "remove commit rollback");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -1935,6 +2940,12 @@ int main(void)
     test_roster_set_closed_and_superseded();
     test_roster_set_superseded_drops_output();
     test_roster_remove_ordered_behind_set();
+    test_subscription_commit_before_emit();
+    test_subscription_rollback_and_budget();
+    test_subscription_cross_connection_dependency();
+    test_subscription_timeout_late();
+    test_subscription_closed_and_superseded();
+    test_remove_commit_before_emit_and_rollback();
     test_direct_mode_not_gated();
     xp_io_global_cleanup();
     if (g_failures) {

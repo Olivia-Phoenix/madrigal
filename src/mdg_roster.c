@@ -625,6 +625,34 @@ int mdg_roster_is_async_set(const sp_node *root)
     return 1;
 }
 
+int mdg_roster_parse_remove_set(const sp_node *root,
+                                char out[MDG_JID_MAX])
+{
+    const sp_node *query;
+    const char *type;
+    mdg_roster_set_input in;
+
+    if (!root || !root->local || strcmp(root->local, "iq") != 0)
+        return 0;
+    if (root->ns && strcmp(root->ns, MDG_ROSTER_CLIENT_NS) != 0)
+        return 0;
+    if (root->child_count != 1 || !root->children)
+        return 0;
+    type = mdg_sp_attr(root, "type");
+    if (!type || strcmp(type, "set") != 0)
+        return 0;
+    query = &root->children[0];
+    if (!query->ns || strcmp(query->ns, MDG_ROSTER_NS) != 0 ||
+        !query->local || strcmp(query->local, "query") != 0)
+        return 0;
+    if (mdg_roster_parse_set(query, &in) != MDG_ROSTER_SET_PARSE_OK ||
+        !in.is_remove)
+        return 0;
+    if (out)
+        memcpy(out, in.contact, strlen(in.contact) + 1u);
+    return 1;
+}
+
 /* ---- handlers ---------------------------------------------------------- */
 
 static int handle_get(mdg_roster *r, const mdg_session *sender,

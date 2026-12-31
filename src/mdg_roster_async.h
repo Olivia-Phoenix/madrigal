@@ -111,4 +111,11 @@ int mdg_roster_async_set(mdg_async *a, mdg_conn_id conn,
                          const sp_node *query, mdg_out *sync_out,
                          int *submitted);
 
+/* Delegated roster remove (subscription='remove') implemented by
+ * mdg_presence_async.c; see mdg_presence_async.h. */
+int mdg_roster_async_remove(mdg_async *a, mdg_conn_id conn,
+                            const mdg_session *sender, const sp_node *root,
+                            const char *contact, mdg_out *sync_out,
+                            int *submitted);
+
 #endif

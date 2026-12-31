@@ -2,6 +2,7 @@
 
 #include "mdg_log.h"
 #include "mdg_mam_async.h"
+#include "mdg_presence_async.h"
 #include "mdg_settings.h"
 #include "mdg_stanza.h"
 #include "mdg_thread.h"
@@ -271,6 +272,8 @@ const mdg_async_op_desc *mdg_async_op_desc_for(mdg_async_kind kind)
         return &mdg_async_desc_mam_prefs_set;
     case MDG_ASYNC_KIND_ROSTER_SET:
         return &mdg_async_desc_roster_set;
+    case MDG_ASYNC_KIND_PRESENCE_SUB:
+        return &mdg_async_desc_presence_sub;
 #ifdef MDG_TEST_HOOKS
     case MDG_ASYNC_KIND_TEST_WRITE:
         return &g_test_write_desc;
@@ -1018,6 +1021,20 @@ int mdg_async_push_roster(mdg_async *a, const char *owner_bare,
         return 0;
     return a->cb.roster_push(a->cb.ctx, owner_bare, item, exclude_conn,
                              out);
+}
+
+struct mdg_presence *mdg_async_presence(mdg_async *a)
+{
+    if (!a || !a->cb.presence)
+        return NULL;
+    return a->cb.presence(a->cb.ctx);
+}
+
+struct mdg_roster *mdg_async_roster(mdg_async *a)
+{
+    if (!a || !a->cb.roster)
+        return NULL;
+    return a->cb.roster(a->cb.ctx);
 }
 
 void mdg_async_conn_dropped(mdg_async *a, mdg_conn_id conn)

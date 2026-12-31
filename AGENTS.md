@@ -111,8 +111,10 @@ and `regionq` are linked PRIVATE.
   deferred-stanza FIFO (64 stanzas / 512 KiB) preserves exact per-connection
   response order; shutdown/destroy drops pending/deferred state and frees
   op_ctx without emitting replies. Production worker mode submits roster get
-  reads, MAM prefs set writes and valid non-remove roster set writes; remove
-  and remaining write handlers are still sync until their tasks),
+  reads, MAM prefs set writes, valid non-remove roster set writes, presence
+  subscription/denied-probe writes and valid roster remove sets (remove via
+  `mdg_roster_async_remove` after `mdg_roster_parse_remove_set`); remaining
+  write handlers are still sync until their tasks),
   `mdg_mam_async.[ch]` (Phase 4.3 Task 3 MAM prefs set async
   descriptor + bounded mdg_aw codec: 16-byte request/response headers, owner
   JID, sorted/deduped always/never lists <=64 each, response cap
@@ -191,7 +193,27 @@ and `regionq` are linked PRIVATE.
   side effects, directed target list with geometric vector growth and a hashed
   membership set above 32 targets, read-only target/status queries
   `mdg_presence_bare_targets` (MOST/ALL) and
-  `mdg_presence_session_status`),
+  `mdg_presence_session_status`; shared pure transaction/DTO helpers
+  `mdg_presence_self_sub_txn`, `mdg_presence_pair_sub_txn`,
+  `mdg_presence_denied_probe_txn`, `mdg_presence_remove_txn`/`_tx_prechecked`
+  plus `mdg_presence_*_output` builders and state-owner
+  `mdg_presence_prepare_async` used by both sync and async paths, no
+  registry/presence RAM reads on the writer thread),
+  `mdg_presence_async.[ch]` (Phase 4.3 Task 5 presence subscription/denied-probe
+  and roster-remove async descriptor `MDG_ASYNC_KIND_PRESENCE_SUB` +
+  bounded codec: 24-byte request header op/kind/contact_active + sender/contact
+  bare + root id, 64 KiB request cap; 32-byte response header + contact bare +
+  optional final sender/contact item DTOs + up to four remove step snapshots/
+  flags, `MDG_ASYNC_PRESENCE_RESPONSE_CAP` 160 KiB; account keys
+  `acct:<sender bare>` + `acct:<contact bare>` deduped for self; exec runs
+  pure tx helpers on the writer, continuation builds exact sync outputs after
+  commit from current presence/registry state and suppresses stale initiator
+  conn token output while still emitting contact/other-resource side effects;
+  timeout emits one mapped error and late completion suppresses initiator
+  duplicate; duplicate tokens ignored; op_ctx freed once; wrapper
+  `mdg_presence_async_handle` falls back to sync for authorized/read-only
+  probes and validation paths; `mdg_roster_async_remove` handles valid remove
+  sets),
   `mdg_message.[ch]` (message validation, RFC 6121 §8.5 routing,
   preference-gated two-account archiving in one write transaction, offline
   store including hidden denied rows and bounded offline delivery step), `mdg_router.[ch]` (pure IQ routing/error rules,
@@ -260,7 +282,8 @@ and `regionq` are linked PRIVATE.
   replay order, timeout and destroy cleanup; mailbox integration with
   `MDG_TEST_HOOKS`-only gate/timeout env hooks `MDG_TEST_ASYNC_GATE` file
   (`<gate>.reached`/`.release`/`.fail`), `MDG_TEST_ASYNC_GATE_OP` op selector
-  (`roster_get`/`test_write`/`mam_prefs_set`/`roster_set`),
+  (`roster_get`/`test_write`/`mam_prefs_set`/`roster_set`/`presence_sub`/
+  `roster_remove`),
   `MDG_TEST_ASYNC_SYNTHETIC_WRITE` synthetic
   write stanza trigger and `MDG_TEST_ASYNC_TIMEOUT_MS` proving
   no roster-get response before completion, strict pipelined request ordering
@@ -275,8 +298,15 @@ and `regionq` are linked PRIVATE.
   detached late pushes to other resources, duplicate completion and idempotent
   updates; `mdg_async_writes_it` covers roster set commit-before-emit, gate
   rollback + budget error/no push, timeout once + late push to second resource,
-  closed/superseded suppression, remove ordered behind pending set and direct
-  workers=1 unchanged.
+  closed/superseded suppression, remove ordered behind pending set, presence
+  subscription commit-before-emit/rollback-budget/cross-connection dependency/
+  timeout-late/closed-superseded, roster remove commit-before-emit/rollback and
+  direct workers=1 unchanged. `mdg_presence` covers Task 5 codec
+  roundtrip/corrupt/over-cap, shared txn parity for self/pair subscribe/
+  subscribed/unsubscribe/unsubscribed/auto-approve/denied-probe/remove/absent/
+  contact-inactive/budget rollback, sync-vs-async exact output equivalence,
+  expired-late side effects and detached/duplicate completion with op_ctx
+  freed once.
   Unit tests include arena ownership/round-trip, `mdg_out` heap/arena/shared
   mode separation, router arena cap/failure, worker message round-trip/corrupt
   bounds/arena failure/ASan poison checks, direct delivery-sink token mapping
@@ -392,7 +422,9 @@ and `regionq` are linked PRIVATE.
   `wait`/`resource-constraint` with no pushes; store failures -> rollback +
   `wait`/`internal-server-error`. In worker mode valid non-remove roster sets
   route to `mdg_roster_async_set` (account key, shared parse/txn helpers,
-  response outcome + stored item DTO) while malformed sets and remove remain
+  response outcome + stored item DTO), and valid remove sets route to
+  `mdg_roster_async_remove` (account keys sender+contact, shared remove txn
+  snapshots, exact sync result/push/side-effect outputs); malformed sets remain
   on the sync handler protected by the global gate; async continuation emits
   the exact sync result/pushes on commit, maps budget/store/commit failures to
   the same errors with rollback/no pushes, suppresses initiator reply on
@@ -569,7 +601,15 @@ and `regionq` are linked PRIVATE.
   approve/deny/unsubscribe/removal/self-subscription. Presence-path roster
   writes are measured against roster item/query budgets inside the
   transaction (overflow -> rollback + `cancel`/`resource-constraint`); no
-  state or output on failure. Pre-approval unsupported (`approved` ignored,
+  state or output on failure. In worker mode subscription writes, eligible
+  denied-probe writes and valid roster remove sets use the Task 5 async
+  descriptor (account keys sender/contact, bounded request/response codec,
+  shared txn helpers on the writer); continuation applies outputs only after
+  commit using current presence/registry RAM, preserves exact sync order, and
+  suppresses stale initiator output on timeout/close/supersede while still
+  applying contact/other-resource side effects; authorized probes/read-only and
+  validation fallbacks stay sync under the global gate. Pre-approval
+  unsupported (`approved` ignored,
   `subscribed` without pending ignored). Logs are
   `YYYY-MM-DDTHH:MM:SS.mmmZ <level> <component>: <message>` on stdout (rejects
   at info, successful changes/pushes at debug, store/budget failures at
@@ -782,9 +822,10 @@ and `regionq` are linked PRIVATE.
   offending connection. Service/consumer destruction is ordered before state
   owner destruction and after workers join so no wake uses a dead loop.
   Transitional write invariant (Phase 4.3 Tasks 2-7): the service writer thread
-  handles converted writes (MAM prefs set, non-remove roster set) while the
+  handles converted writes (MAM prefs set, non-remove roster set, presence
+  subscription/denied-probe writes and roster removal side effects) while the
   global write gate blocks worker dispatch until pending writes complete;
-  unconverted synchronous writes (including roster remove) still run on the
+  unconverted synchronous writes still run on the
   state owner only in quiescent gate intervals under the borrowed persistence
   handle's impl mutex. Never submit an async WRITE concurrently with
   synchronous writes on that handle; later tasks remove the remaining
