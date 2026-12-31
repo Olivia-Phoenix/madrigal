@@ -105,7 +105,24 @@ and `regionq` are linked PRIVATE.
   deferred-stanza FIFO (64 stanzas / 512 KiB) preserves exact per-connection
   response order; shutdown/destroy drops pending/deferred state and frees
   op_ctx without emitting replies. Production worker mode still submits only
-  roster get reads; writer thread remains idle until handler tasks), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
+  roster get reads; writer thread remains idle until handler tasks),
+  `mdg_write_gate.[ch]` (Phase 4.3 Task 2 state-owner write-ordering gate:
+  global transitional mode blocks new worker events while
+  `mdg_async_writes_pending() > 0` including expired pending writes; keyed-mode
+  foundation uses `mdg_async_keys_blocked` for account/room keys from
+  `mdg_write_keys_for_stanza` (sender account + addressed bare account/room,
+  deduped, max 4); bounded FIFO 256 actions / 1 MiB, FIFO-prefix replay stops
+  when an action submits a write; overflow fails closed by returning error,
+  marking offending conn for close after pending writes clear and dropping only
+  that conn's queued actions; action ownership held until replay/drop/destroy
+  via free_action; `mdg_state_owner_take_event_arena()` lets `on_event`
+  transfer a deferred worker arena to the gate without copying. In
+  `mdg_server` worker mode the gate is initialized with global mode on; worker
+  events (bind/stanza/ready/close/drain) defer through the gate while blocked,
+  MUC sweep is skipped/rescheduled safely, completions/timeouts still poll,
+  pending overflows close offending conns via worker close requests, and
+  replay runs when writes clear; direct `workers=1` mode creates no gate and
+  is unchanged), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
   `mdg_wm` envelopes for `CONN_OPEN`/`CONN_READY`/`STANZA`/`CONN_CLOSE`/`BIND_REQ`/
   `BIND_RESP`/`DELIVERY`/`DRAIN_START`/`STOP` with opaque `uint64_t` connection
   ids, worker index, strict size/offset/count validation, socket-take and
@@ -187,7 +204,7 @@ and `regionq` are linked PRIVATE.
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
   `run-tests.ps1` (`madrigal` is the last runner item).
-- **Tests (40):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
+- **Tests (42):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
   `mdg_cli_it`, `mdg_jid`, `mdg_stanza`, `mdg_worker_msg`, `mdg_delivery`,
   `mdg_worker`, `mdg_registry`, `mdg_roster`,
   `mdg_presence`, `mdg_message`, `mdg_router`, `mdg_mam`, `mdg_disco`,
@@ -202,7 +219,13 @@ and `regionq` are linked PRIVATE.
   `mdg_worker_sweep_it` (workers=2 MUC locked-room sweep via state-owner tick
   with test-only `MDG_TEST_MUC_SWEEP_MS`/`MDG_TEST_MUC_LOCK_MS` overrides),
   `mdg_workers_stress_it` (workers=3 multi-client concurrent login/presence/
-  routed messages/MUC stress with log/no-error and delivery checks), and
+  routed messages/MUC stress with log/no-error and delivery checks),
+  `mdg_write_gate` (global/expired-write blocking, keyed conflict/FIFO-prefix
+  replay, overflow fail-closed conn close/selective drop, stale action skip,
+  stop-on-submit, key extraction) and `mdg_async_writes_it` (workers=2
+  mailbox synthetic held write blocks conn B stanza and conn C close until
+  release then ordered replay with continuation output before replay; direct
+  workers=1 synthetic write completes synchronously with no gate), and
   `mdg_async` / `mdg_async_it` (Phase 4.2/4.3 Task 1 async DB service: wire
   primitive bounds, codec round-trip/corrupt payload bounds, generic pending
   roundtrip with keys/op_ctx/root, write timeout keeps entry/keys until late
@@ -210,7 +233,9 @@ and `regionq` are linked PRIVATE.
   cancellation/over-budget/decode error mapping, stale-session drop, deferred
   replay order, timeout and destroy cleanup; mailbox integration with
   `MDG_TEST_HOOKS`-only gate/timeout env hooks `MDG_TEST_ASYNC_GATE` file
-  (`<gate>.reached`/`.release`/`.fail`) and `MDG_TEST_ASYNC_TIMEOUT_MS` proving
+  (`<gate>.reached`/`.release`/`.fail`), `MDG_TEST_ASYNC_GATE_OP` op selector
+  (`roster_get`/`test_write`), `MDG_TEST_ASYNC_SYNTHETIC_WRITE` synthetic
+  write stanza trigger and `MDG_TEST_ASYNC_TIMEOUT_MS` proving
   no roster-get response before completion, strict pipelined request ordering
   plus other-connection responsiveness, error/timeout mapping with late
   completion drop, and closed/superseded session safety).

@@ -105,17 +105,177 @@ static int desc_valid_basic(const mdg_async_op_desc *desc)
     return 1;
 }
 
+#ifdef MDG_TEST_HOOKS
+int mdg_async_test_gate_op(const char *op_name)
+{
+    const char *gate = getenv("MDG_TEST_ASYNC_GATE");
+    const char *sel = getenv("MDG_TEST_ASYNC_GATE_OP");
+    char path[1024];
+    FILE *f;
+    uint64_t start;
+
+    if (!gate || !gate[0])
+        return 0;
+    if (sel && sel[0] && (!op_name || strcmp(sel, op_name) != 0))
+        return 0;
+    if (snprintf(path, sizeof path, "%s.reached", gate) >=
+        (int)sizeof path)
+        return 0;
+    f = fopen(path, "wb");
+    if (f)
+        (void)fclose(f);
+    start = xp_wall_ms();
+    for (;;) {
+        if (snprintf(path, sizeof path, "%s.release", gate) >=
+            (int)sizeof path)
+            break;
+        f = fopen(path, "rb");
+        if (f) {
+            (void)fclose(f);
+            break;
+        }
+        if (xp_wall_ms() - start > 5000u)
+            break;
+        mdg_thread_sleep_ms(1);
+    }
+    if (snprintf(path, sizeof path, "%s.fail", gate) >= (int)sizeof path)
+        return 0;
+    f = fopen(path, "rb");
+    if (f) {
+        (void)fclose(f);
+        return 1;
+    }
+    return 0;
+}
+
+int mdg_async_test_gate(void)
+{
+    return mdg_async_test_gate_op("roster_get");
+}
+
+struct sg_node *mdg_async_test_build_write_result_a(
+    struct rq_arena *arena, const struct sp_node *root, const char *from,
+    const char *to)
+{
+    sg_node *iq;
+    sg_node *child;
+    const char *id = root ? mdg_sp_attr(root, "id") : NULL;
+
+    if (!arena)
+        return NULL;
+    iq = mdg_sg_arena_node_new(arena, "jabber:client", "iq");
+    if (!iq)
+        return NULL;
+    if (mdg_sg_arena_node_add_attr(arena, iq, "type", "result") != 0)
+        return NULL;
+    if (id && id[0] &&
+        mdg_sg_arena_node_add_attr(arena, iq, "id", id) != 0)
+        return NULL;
+    if (from && from[0] &&
+        mdg_sg_arena_node_add_attr(arena, iq, "from", from) != 0)
+        return NULL;
+    if (to && to[0] &&
+        mdg_sg_arena_node_add_attr(arena, iq, "to", to) != 0)
+        return NULL;
+    child = mdg_sg_arena_node_new(arena, "urn:mdg:test-write", "done");
+    if (!child)
+        return NULL;
+    if (mdg_sg_arena_node_add_child(arena, iq, child) != 0)
+        return NULL;
+    return iq;
+}
+
+static void test_write_timeout(mdg_async *a,
+                               const mdg_async_pending_view *p)
+{
+    (void)a;
+    mdg_log(MDG_LOG_DEBUG, MDG_ASYNC_COMPONENT,
+            "test write timed out for %s", p->full);
+}
+
+static int test_write_continue(mdg_async *a, const mdg_async_pending_view *p,
+                               xmp_status status, const xmp_error *err,
+                               const void *payload, size_t len,
+                               int reply_allowed)
+{
+    rq_arena *arena;
+    mdg_out out;
+    sg_node *iq;
+
+    (void)status;
+    (void)err;
+    (void)payload;
+    (void)len;
+    if (!reply_allowed)
+        return 0;
+    arena = rq_arena_new(1024);
+    if (!arena)
+        return -1;
+    memset(&out, 0, sizeof out);
+    if (mdg_out_init_arena(&out, arena) != 0) {
+        rq_arena_destroy(arena);
+        return -1;
+    }
+    iq = mdg_async_test_build_write_result_a(arena, p->root, p->bare,
+                                             p->full);
+    if (!iq ||
+        mdg_out_add(&out, (mdg_conn_token)(uintptr_t)p->conn, iq) != 0) {
+        mdg_out_free(&out);
+        return -1;
+    }
+    mdg_async_deliver_out(a, &out);
+    mdg_out_free(&out);
+    mdg_log(MDG_LOG_DEBUG, MDG_ASYNC_COMPONENT,
+            "test write continuation delivered for %s", p->full);
+    return 0;
+}
+
+static xmp_status test_write_exec(void *exec_ctx,
+                                  const xmp_async_request_view *req,
+                                  xmp_txn *tx, xmp_async_response *resp,
+                                  xmp_error *err)
+{
+    (void)exec_ctx;
+    (void)req;
+    (void)resp;
+    if (!tx) {
+        set_err(err, XMP_UNAVAILABLE);
+        return XMP_UNAVAILABLE;
+    }
+    if (mdg_async_test_gate_op("test_write") != 0) {
+        set_err(err, XMP_UNAVAILABLE);
+        return XMP_UNAVAILABLE;
+    }
+    return XMP_OK;
+}
+
+static const mdg_async_op_desc g_test_write_desc = {
+    .kind = MDG_ASYNC_KIND_TEST_WRITE,
+    .service_op = XMP_ASYNC_OP_WRITE,
+    .request_cap = 256,
+    .response_cap = 1024,
+    .timeout_enabled = 1,
+    .exec = test_write_exec,
+    .continue_completion = test_write_continue,
+    .on_timeout = test_write_timeout
+};
+#endif
+
 const mdg_async_op_desc *mdg_async_op_desc_for(mdg_async_kind kind)
 {
     switch ((int)kind) {
     case MDG_ASYNC_KIND_ROSTER_GET:
         return &mdg_async_desc_roster_get;
+#ifdef MDG_TEST_HOOKS
+    case MDG_ASYNC_KIND_TEST_WRITE:
+        return &g_test_write_desc;
+#endif
     default:
         return NULL;
     }
 }
 
-static int key_valid(const mdg_async_key *k)
+int mdg_async_key_valid(const mdg_async_key *k)
 {
     if (!k)
         return 0;
@@ -141,7 +301,7 @@ static int copy_keys(mdg_async_pending *p, const mdg_async_key *keys,
     if (key_count > 0 && !keys)
         return 0;
     for (i = 0; i < key_count; i++) {
-        if (!key_valid(&keys[i]))
+        if (!mdg_async_key_valid(&keys[i]))
             return 0;
         memset(&p->keys[i], 0, sizeof p->keys[i]);
         p->keys[i].kind = keys[i].kind;
@@ -701,47 +861,6 @@ static void check_timeouts(mdg_async *a)
 
 /* ---- public internal API ----------------------------------------------- */
 
-#ifdef MDG_TEST_HOOKS
-int mdg_async_test_gate(void)
-{
-    const char *gate = getenv("MDG_TEST_ASYNC_GATE");
-    char path[1024];
-    FILE *f;
-    uint64_t start;
-
-    if (!gate || !gate[0])
-        return 0;
-    if (snprintf(path, sizeof path, "%s.reached", gate) >=
-        (int)sizeof path)
-        return 0;
-    f = fopen(path, "wb");
-    if (f)
-        (void)fclose(f);
-    start = xp_wall_ms();
-    for (;;) {
-        if (snprintf(path, sizeof path, "%s.release", gate) >=
-            (int)sizeof path)
-            break;
-        f = fopen(path, "rb");
-        if (f) {
-            (void)fclose(f);
-            break;
-        }
-        if (xp_wall_ms() - start > 5000u)
-            break;
-        mdg_thread_sleep_ms(1);
-    }
-    if (snprintf(path, sizeof path, "%s.fail", gate) >= (int)sizeof path)
-        return 0;
-    f = fopen(path, "rb");
-    if (f) {
-        (void)fclose(f);
-        return 1;
-    }
-    return 0;
-}
-#endif
-
 mdg_async *mdg_async_create(xp_io *state_loop, xmp_persistence *store,
                             const mdg_async_callbacks *callbacks)
 {
@@ -946,7 +1065,7 @@ int mdg_async_keys_blocked(const mdg_async *a, const mdg_async_key *keys,
     if (!a || !keys || key_count == 0)
         return 0;
     for (i = 0; i < key_count; i++) {
-        if (!key_valid(&keys[i]))
+        if (!mdg_async_key_valid(&keys[i]))
             return 0;
     }
     for (p = a->pending_head; p; p = p->next) {
@@ -1031,5 +1150,31 @@ void mdg_async_test_set_timeout_ms(mdg_async *a, unsigned timeout_ms)
 {
     if (a)
         a->timeout_ms = timeout_ms;
+}
+
+int mdg_async_test_submit_write(mdg_async *a, mdg_conn_id conn,
+                                uint64_t session_serial,
+                                const char *sender_bare,
+                                const char *sender_full,
+                                const sp_node *root)
+{
+    mdg_async_key key;
+    size_t len;
+    mdg_async_submit_rc rc;
+
+    if (!a || conn == MDG_WM_CONN_NONE || !sender_bare || !sender_full ||
+        !root)
+        return 0;
+    len = strlen(sender_bare);
+    if (len == 0 || len >= MDG_JID_MAX)
+        return 0;
+    memset(&key, 0, sizeof key);
+    key.kind = MDG_ASYNC_KEY_ACCOUNT;
+    key.len = (uint16_t)len;
+    memcpy(key.value, sender_bare, len + 1u);
+    rc = submit_descriptor(a, &g_test_write_desc, conn, session_serial,
+                           sender_bare, sender_full, root, &key, 1, NULL,
+                           NULL, NULL, 0);
+    return rc == MDG_ASYNC_SUBMIT_OK ? 1 : 0;
 }
 #endif

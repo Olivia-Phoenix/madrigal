@@ -137,5 +137,16 @@ void mdg_async_test_complete(mdg_async *a, uint64_t token, xmp_status status,
 void mdg_async_test_expire_pending(mdg_async *a);
 void mdg_async_test_set_timeout_ms(mdg_async *a, unsigned timeout_ms);
 int mdg_async_test_gate(void);
+int mdg_async_test_gate_op(const char *op_name);
+int mdg_async_test_submit_write(mdg_async *a, mdg_conn_id conn,
+                                uint64_t session_serial,
+                                const char *sender_bare,
+                                const char *sender_full,
+                                const struct sp_node *root);
+struct rq_arena;
+struct sg_node;
+struct sg_node *mdg_async_test_build_write_result_a(
+    struct rq_arena *arena, const struct sp_node *root, const char *from,
+    const char *to);
 
 #endif

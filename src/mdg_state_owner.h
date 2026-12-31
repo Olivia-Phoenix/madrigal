@@ -12,9 +12,17 @@ typedef struct mdg_state_owner mdg_state_owner;
 
 /* Invoked on the state-owner thread for each valid worker -> state message.
  * msg is valid only for the call; the state owner destroys its arena after
- * the callback returns. */
+ * the callback returns, unless the callback transfers ownership to itself with
+ * mdg_state_owner_take_event_arena() (used by the write-ordering gate to defer
+ * the complete arena without copying). */
 typedef void (*mdg_state_event_fn)(void *ctx, mdg_state_owner *owner,
                                    uint32_t worker_index, const mdg_wm *msg);
+
+/* Inside an on_event callback: takes ownership of the current event's arena
+ * (whose root remains the mdg_wm message) and returns it; the state owner will
+ * not destroy it. Returns NULL outside the callback or if already taken. The
+ * caller must later destroy it with rq_arena_destroy(). */
+struct rq_arena *mdg_state_owner_take_event_arena(mdg_state_owner *owner);
 typedef void (*mdg_state_tick_fn)(void *ctx, mdg_state_owner *owner);
 
 /* Creates the state owner/control loop and worker slot table. worker_count

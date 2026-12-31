@@ -93,6 +93,7 @@ add_library(madrigal_core STATIC
     src/mdg_state_owner.c
     src/mdg_async.c
     src/mdg_async_wire.c
+    src/mdg_write_gate.c
     src/mdg_roster_async.c
     src/mdg_acceptor.c
     src/mdg_server.c)
@@ -349,6 +350,26 @@ if(MDG_BUILD_TESTS)
         MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
     mdg_enable_warnings(test_mdg_async_it)
     add_test(NAME mdg_async_it COMMAND test_mdg_async_it)
+
+    add_executable(test_mdg_write_gate tests/mdg_unit_write_gate.c
+        tests/mdg_test_support.c tests/mdg_test_template.c)
+    target_link_libraries(test_mdg_write_gate PRIVATE madrigal_core
+        xmpp_persistence xmpp_auth xmppconnection xmpp_i18n op_hashtable
+        xmpp_platform)
+    mdg_enable_warnings(test_mdg_write_gate)
+    add_test(NAME mdg_write_gate COMMAND test_mdg_write_gate)
+
+    add_executable(test_mdg_async_writes_it tests/mdg_it_async_writes.c
+        tests/mdg_test_client.c tests/mdg_test_support.c
+        tests/mdg_test_template.c)
+    target_link_libraries(test_mdg_async_writes_it PRIVATE madrigal_core
+        xmpp_persistence xmppconnection xmpp_auth xmpp_platform xmpp_i18n
+        op_hashtable)
+    target_compile_definitions(test_mdg_async_writes_it PRIVATE
+        MDG_BINARY="$<TARGET_FILE:madrigald>"
+        MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
+    mdg_enable_warnings(test_mdg_async_writes_it)
+    add_test(NAME mdg_async_writes_it COMMAND test_mdg_async_writes_it)
 
     add_executable(test_mdg_workers_stress_it tests/mdg_it_workers_stress.c
         tests/mdg_test_client.c tests/mdg_test_support.c

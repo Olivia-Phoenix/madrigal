@@ -39,6 +39,7 @@ struct mdg_state_owner {
     unsigned tick_ms;
     xp_mutex stop_mu;
     int stop_requested;
+    rq_arena *event_arena; /* temporary ownership during on_event */
 };
 
 static void state_owner_on_completion(void *user, const xp_io_completion *cpl)
@@ -140,6 +141,17 @@ int mdg_state_owner_add_worker(mdg_state_owner *owner, uint32_t index,
     return 0;
 }
 
+rq_arena *mdg_state_owner_take_event_arena(mdg_state_owner *owner)
+{
+    rq_arena *arena;
+
+    if (!owner)
+        return NULL;
+    arena = owner->event_arena;
+    owner->event_arena = NULL;
+    return arena;
+}
+
 void mdg_state_owner_drain(mdg_state_owner *owner)
 {
     uint32_t w;
@@ -157,10 +169,15 @@ void mdg_state_owner_drain(mdg_state_owner *owner)
 
             if (msg &&
                 mdg_wm_validate(msg, rq_used(arena)) == MDG_WM_OK) {
-                if (owner->on_event)
+                if (owner->on_event) {
+                    owner->event_arena = arena;
                     owner->on_event(owner->ctx, owner, w, msg);
+                    arena = owner->event_arena;
+                    owner->event_arena = NULL;
+                }
             }
-            rq_arena_destroy(arena);
+            if (arena)
+                rq_arena_destroy(arena);
         }
     }
 }

@@ -13,6 +13,7 @@
 #include "mdg_acceptor.h"
 #include "mdg_async.h"
 #include "mdg_auth.h"
+#include "mdg_write_gate.h"
 #include "mdg_delivery.h"
 #include "mdg_disco.h"
 #include "mdg_jid.h"
@@ -134,6 +135,7 @@ struct mdg_server {
     int rq_inited;
     mdg_state_owner *state_owner;
     mdg_async *async;
+    mdg_write_gate *write_gate;
     uint64_t next_session_serial;
     mdg_acceptor *acceptor;
     mdg_worker **workers;
@@ -256,6 +258,9 @@ static void mdg_server_worker_delivery(void *ctx, uint32_t worker_index,
 static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
                                     uint32_t worker_index,
                                     const mdg_wm *msg);
+static void mdg_server_worker_event_dispatch(mdg_server *srv,
+                                             uint32_t worker_index,
+                                             const mdg_wm *msg);
 static int mdg_server_run_workers(mdg_server *srv);
 
 /* ---- connection timers and buffers ------------------------------------ */
@@ -1599,6 +1604,68 @@ static int mdg_server_dispatch_oversize_iq(mdg_server *srv,
     return 1;
 }
 
+#ifdef MDG_TEST_HOOKS
+/* MDG_TEST_HOOKS-only synthetic write trigger: when
+ * MDG_TEST_ASYNC_SYNTHETIC_WRITE is set, an IQ with a direct child namespace
+ * urn:mdg:test-write submits a test write descriptor in worker mode (or
+ * completes synchronously in direct mode). Returns -1 when not a trigger,
+ * 0 when handled synchronously, 1 when submitted to the async service. */
+static int mdg_server_test_synthetic_write(mdg_server *srv,
+                                           mdg_session *session,
+                                           const sp_node *root,
+                                           const mdg_dispatch_backend *be)
+{
+    const char *env = getenv("MDG_TEST_ASYNC_SYNTHETIC_WRITE");
+    const sp_node *child;
+
+    if (!env || !env[0] || !srv || !session || !root || !be)
+        return -1;
+    if (!root->ns || strcmp(root->ns, "jabber:client") != 0 ||
+        !root->local || strcmp(root->local, "iq") != 0)
+        return -1;
+    if (root->child_count != 1 || !root->children)
+        return -1;
+    child = &root->children[0];
+    if (!child->ns || strcmp(child->ns, "urn:mdg:test-write") != 0)
+        return -1;
+    if (srv->worker_mode && srv->async && be->sender_conn != MDG_WM_CONN_NONE) {
+        if (mdg_async_test_submit_write(srv->async, be->sender_conn,
+                                        session->serial, session->bare,
+                                        session->full, root)) {
+            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                    "test synthetic write submitted for %s", session->full);
+            return 1;
+        }
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                "test synthetic write submit failed for %s", session->full);
+        return 0;
+    }
+    {
+        rq_arena *arena = rq_arena_new(1024);
+        mdg_out out;
+        sg_node *result;
+
+        if (!arena)
+            return 0;
+        memset(&out, 0, sizeof out);
+        if (mdg_out_init_arena(&out, arena) != 0) {
+            rq_arena_destroy(arena);
+            return 0;
+        }
+        result = mdg_async_test_build_write_result_a(arena, root, session->bare,
+                                                     session->full);
+        if (result &&
+            mdg_out_add(&out, session->conn, result) == 0) {
+            be->deliver_out(be->ctx, srv, &out);
+            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                    "test synthetic write completed synchronously (direct mode)");
+        }
+        mdg_out_free(&out);
+    }
+    return 0;
+}
+#endif
+
 /* Returns 1 when the stanza was handed to the async DB service (pending
  * operation created, no synchronous output to deliver), 0 otherwise. */
 static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
@@ -1610,6 +1677,14 @@ static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
 
     if (!srv || !session || !session->active || !root || !be)
         return 0;
+#ifdef MDG_TEST_HOOKS
+    {
+        int synth = mdg_server_test_synthetic_write(srv, session, root, be);
+
+        if (synth >= 0)
+            return synth;
+    }
+#endif
     if (root->ns && strcmp(root->ns, "jabber:client") == 0 && root->local &&
         (strcmp(root->local, "presence") == 0 ||
          strcmp(root->local, "message") == 0 ||
@@ -1921,6 +1996,74 @@ static unsigned mdg_server_worker_muc_interval_ms(void)
     return (unsigned)MDG_MUC_SWEEP_INTERVAL_MS;
 }
 
+/* ---- write-ordering gate integration (worker mode) --------------------- */
+
+typedef struct mdg_server_gate_event {
+    rq_arena *arena;
+    uint32_t worker_index;
+} mdg_server_gate_event;
+
+static void mdg_server_gate_event_free(void *vp)
+{
+    mdg_server_gate_event *ev = (mdg_server_gate_event *)vp;
+
+    if (!ev)
+        return;
+    if (ev->arena)
+        rq_arena_destroy(ev->arena);
+    free(ev);
+}
+
+static int mdg_server_gate_replay_event(void *ctx, void *action,
+                                        const mdg_async_pending_view *unused)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+    mdg_server_gate_event *ev = (mdg_server_gate_event *)action;
+    mdg_wm *msg;
+
+    (void)unused;
+    if (!srv || !ev || !ev->arena)
+        return 0;
+    msg = (mdg_wm *)rq_root(ev->arena);
+    if (!msg ||
+        mdg_wm_validate(msg, rq_used(ev->arena)) != MDG_WM_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                "invalid deferred worker event dropped");
+        return 0;
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+            "write gate replay event kind %u conn %llu worker %u",
+            (unsigned)msg->hdr.kind,
+            (unsigned long long)msg->hdr.conn,
+            (unsigned)ev->worker_index);
+    mdg_server_worker_event_dispatch(srv, ev->worker_index, msg);
+    return 0;
+}
+
+static void mdg_server_gate_service(mdg_server *srv)
+{
+    mdg_conn_id conn;
+
+    if (!srv || !srv->write_gate || !srv->async)
+        return;
+    if (mdg_async_writes_pending(srv->async) == 0) {
+        while (mdg_write_gate_take_close(srv->write_gate, &conn)) {
+            uint32_t worker = 0;
+            void *user = NULL;
+
+            if (mdg_state_owner_conn_lookup(srv->state_owner, conn, &worker,
+                                            &user) == 0) {
+                mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                        "write gate closing connection %llu after overflow",
+                        (unsigned long long)conn);
+                (void)mdg_state_owner_send_close(
+                    srv->state_owner, worker, conn, MDG_WM_CLOSE_ERROR);
+            }
+        }
+    }
+    mdg_write_gate_replay(srv->write_gate);
+}
+
 /* State-owner timer tick: MUC locked-room sweep runs only on the state-owner
  * thread in worker mode; outputs go through frozen delivery batches. */
 static void mdg_server_worker_tick(void *ctx, mdg_state_owner *owner)
@@ -1934,24 +2077,35 @@ static void mdg_server_worker_tick(void *ctx, mdg_state_owner *owner)
         return;
     if (srv->async)
         mdg_async_poll(srv->async);
+    if (srv->write_gate)
+        mdg_server_gate_service(srv);
     now = xp_io_now_ms(NULL);
     if (srv->worker_next_muc_sweep_ms == 0)
         srv->worker_next_muc_sweep_ms =
             now + mdg_server_worker_muc_interval_ms();
     if (now >= srv->worker_next_muc_sweep_ms) {
-        mdg_out out;
-
-        memset(&out, 0, sizeof out);
-        if (mdg_muc_sweep(&srv->muc, (int64_t)xp_wall_ms(), &out) == 0) {
-            if (out.count > 0)
-                (void)mdg_state_owner_queue_out_routed(srv->state_owner,
-                                                       &out);
+        if (srv->write_gate &&
+            mdg_write_gate_blocked(srv->write_gate, NULL, 0)) {
+            /* Skip/reschedule the sweep while an async write gate holds
+             * state; the next interval retries it. */
+            srv->worker_next_muc_sweep_ms =
+                now + mdg_server_worker_muc_interval_ms();
         } else {
-            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT, "muc sweep failed");
+            mdg_out out;
+
+            memset(&out, 0, sizeof out);
+            if (mdg_muc_sweep(&srv->muc, (int64_t)xp_wall_ms(), &out) == 0) {
+                if (out.count > 0)
+                    (void)mdg_state_owner_queue_out_routed(srv->state_owner,
+                                                           &out);
+            } else {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "muc sweep failed");
+            }
+            mdg_out_free(&out);
+            srv->worker_next_muc_sweep_ms =
+                now + mdg_server_worker_muc_interval_ms();
         }
-        mdg_out_free(&out);
-        srv->worker_next_muc_sweep_ms =
-            now + mdg_server_worker_muc_interval_ms();
     }
     remaining = srv->worker_next_muc_sweep_ms > now
                     ? srv->worker_next_muc_sweep_ms - now
@@ -1968,15 +2122,10 @@ static void mdg_server_worker_tick(void *ctx, mdg_state_owner *owner)
     mdg_state_owner_set_tick_ms(owner, ms);
 }
 
-static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
-                                    uint32_t worker_index,
-                                    const mdg_wm *msg)
+static void mdg_server_worker_event_dispatch(mdg_server *srv,
+                                             uint32_t worker_index,
+                                             const mdg_wm *msg)
 {
-    mdg_server *srv = (mdg_server *)ctx;
-
-    (void)owner;
-    if (!srv || !msg)
-        return;
     switch ((mdg_wm_kind)msg->hdr.kind) {
     case MDG_WM_BIND_REQ:
         mdg_server_worker_bind(srv, worker_index, msg);
@@ -1996,6 +2145,74 @@ static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
     default:
         break;
     }
+}
+
+static void mdg_server_worker_event(void *ctx, mdg_state_owner *owner,
+                                    uint32_t worker_index,
+                                    const mdg_wm *msg)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+    mdg_async_key keys[MDG_ASYNC_MAX_KEYS];
+    size_t key_count = 0;
+
+    if (!srv || !msg)
+        return;
+    if (srv->async && srv->write_gate) {
+        uint32_t stored_worker = 0;
+        void *user = NULL;
+
+        memset(keys, 0, sizeof keys);
+        if (mdg_state_owner_conn_lookup(srv->state_owner, msg->hdr.conn,
+                                        &stored_worker, &user) == 0 &&
+            user) {
+            const mdg_session *session = (const mdg_session *)user;
+
+            if (msg->hdr.kind == (uint32_t)MDG_WM_STANZA) {
+                key_count = mdg_write_keys_for_stanza(
+                    session, mdg_wm_stanza_sp_root(msg), keys);
+            } else {
+                key_count = mdg_write_keys_for_stanza(session, NULL, keys);
+            }
+        }
+        if (mdg_write_gate_blocked(srv->write_gate, keys, key_count)) {
+            rq_arena *arena = owner
+                                  ? mdg_state_owner_take_event_arena(owner)
+                                  : NULL;
+            mdg_server_gate_event *ev;
+            size_t bytes;
+            int rc;
+
+            if (!arena) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "write gate could not take deferred event arena");
+                return;
+            }
+            ev = (mdg_server_gate_event *)calloc(1, sizeof *ev);
+            if (!ev) {
+                rq_arena_destroy(arena);
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "write gate out of memory deferring event");
+                return;
+            }
+            ev->arena = arena;
+            ev->worker_index = worker_index;
+            bytes = rq_used(arena) + sizeof *ev;
+            rc = mdg_write_gate_defer_conn(
+                srv->write_gate, msg->hdr.conn, keys, key_count,
+                mdg_server_gate_replay_event, srv, ev,
+                mdg_server_gate_event_free, bytes);
+            if (rc != 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "write gate overflow/error for connection %llu event "
+                        "kind %u; closing connection after write clears",
+                        (unsigned long long)msg->hdr.conn,
+                        (unsigned)msg->hdr.kind);
+                mdg_server_gate_event_free(ev);
+            }
+            return;
+        }
+    }
+    mdg_server_worker_event_dispatch(srv, worker_index, msg);
 }
 
 static void mdg_conn_event(void *user, const xm_event *ev)
@@ -2487,6 +2704,10 @@ shutdown:
     for (i = 0; i < srv->worker_count; i++)
         mdg_worker_join(srv->workers[i]);
     mdg_state_owner_drain(srv->state_owner);
+    if (srv->write_gate) {
+        mdg_write_gate_destroy(srv->write_gate);
+        srv->write_gate = NULL;
+    }
     if (srv->async) {
         mdg_async_destroy(srv->async);
         srv->async = NULL;
@@ -2653,6 +2874,12 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
                 goto fail;
             }
         }
+        srv->write_gate = mdg_write_gate_create(srv->async);
+        if (!srv->write_gate) {
+            mdg_srv_set_err(err, err_cap, "cannot create write gate");
+            goto fail;
+        }
+        mdg_write_gate_set_global(srv->write_gate, 1);
         mdg_state_owner_set_tick(srv->state_owner, mdg_server_worker_tick,
                                  srv);
         mdg_state_owner_set_tick_ms(srv->state_owner,
@@ -2841,6 +3068,10 @@ void mdg_server_destroy(mdg_server *srv)
         srv->worker_drain_sessions = NULL;
         srv->worker_drain_count = 0;
         srv->worker_drain_cap = 0;
+        if (srv->write_gate) {
+            mdg_write_gate_destroy(srv->write_gate);
+            srv->write_gate = NULL;
+        }
         if (srv->async) {
             mdg_async_destroy(srv->async);
             srv->async = NULL;

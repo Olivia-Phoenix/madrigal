@@ -34,7 +34,10 @@ typedef enum {
     MDG_ASYNC_KIND_MESSAGE_ARCHIVE,
     MDG_ASYNC_KIND_MESSAGE_OFFLINE_TAKE,
     MDG_ASYNC_KIND_MUC_CONFIG,
-    MDG_ASYNC_KIND_MUC_ARCHIVE
+    MDG_ASYNC_KIND_MUC_ARCHIVE,
+#ifdef MDG_TEST_HOOKS
+    MDG_ASYNC_KIND_TEST_WRITE = 1000
+#endif
 } mdg_async_kind;
 
 #define MDG_ASYNC_KEY_GLOBAL 0u
@@ -47,6 +50,10 @@ typedef struct {
     uint16_t len; /* strlen(value); 0 for GLOBAL */
     char value[MDG_JID_MAX];
 } mdg_async_key;
+
+/* Validates key kind/len/value (NUL-terminated value, len == strlen, GLOBAL
+ * requires len 0). */
+int mdg_async_key_valid(const mdg_async_key *key);
 
 typedef struct mdg_async_pending_view {
     uint64_t token;
