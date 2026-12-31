@@ -2,6 +2,7 @@
 
 #include "mdg_log.h"
 #include "mdg_mam_async.h"
+#include "mdg_message_async.h"
 #include "mdg_presence_async.h"
 #include "mdg_settings.h"
 #include "mdg_stanza.h"
@@ -60,6 +61,7 @@ typedef struct mdg_async_defer_q {
 
 struct mdg_async {
     xp_io *loop;
+    xmp_persistence *store;
     xmp_async_service *svc;
     xmp_async_consumer *consumer;
     mdg_async_callbacks cb;
@@ -126,8 +128,10 @@ int mdg_async_test_gate_op(const char *op_name)
     f = fopen(path, "wb");
     if (f)
         (void)fclose(f);
-    start = xp_wall_ms();
+    start = xp_io_now_ms(NULL);
     for (;;) {
+        uint64_t now;
+
         if (snprintf(path, sizeof path, "%s.release", gate) >=
             (int)sizeof path)
             break;
@@ -136,7 +140,8 @@ int mdg_async_test_gate_op(const char *op_name)
             (void)fclose(f);
             break;
         }
-        if (xp_wall_ms() - start > 5000u)
+        now = xp_io_now_ms(NULL);
+        if (now >= start && now - start > 5000u)
             break;
         mdg_thread_sleep_ms(1);
     }
@@ -274,6 +279,10 @@ const mdg_async_op_desc *mdg_async_op_desc_for(mdg_async_kind kind)
         return &mdg_async_desc_roster_set;
     case MDG_ASYNC_KIND_PRESENCE_SUB:
         return &mdg_async_desc_presence_sub;
+    case MDG_ASYNC_KIND_MESSAGE_ARCHIVE:
+        return &mdg_async_desc_message_archive;
+    case MDG_ASYNC_KIND_MESSAGE_OFFLINE_TAKE:
+        return &mdg_async_desc_message_offline_take;
 #ifdef MDG_TEST_HOOKS
     case MDG_ASYNC_KIND_TEST_WRITE:
         return &g_test_write_desc;
@@ -883,6 +892,7 @@ mdg_async *mdg_async_create(xp_io *state_loop, xmp_persistence *store,
     if (!a)
         return NULL;
     a->loop = state_loop;
+    a->store = store;
     a->cb = *callbacks;
     a->timeout_ms = MDG_ASYNC_PENDING_TIMEOUT_MS;
     a->next_token = 1;
@@ -1035,6 +1045,28 @@ struct mdg_roster *mdg_async_roster(mdg_async *a)
     if (!a || !a->cb.roster)
         return NULL;
     return a->cb.roster(a->cb.ctx);
+}
+
+struct mdg_message *mdg_async_messages(mdg_async *a)
+{
+    if (!a || !a->cb.messages)
+        return NULL;
+    return a->cb.messages(a->cb.ctx);
+}
+
+xmp_persistence *mdg_async_store(const mdg_async *a)
+{
+    return a ? a->store : NULL;
+}
+
+int mdg_async_offline_drain_update(mdg_async *a, mdg_conn_id conn,
+                                   uint64_t session_serial, const char *bare,
+                                   const char *full, int has_more)
+{
+    if (!a || !a->cb.offline_drain_update)
+        return 0;
+    return a->cb.offline_drain_update(a->cb.ctx, conn, session_serial, bare,
+                                      full, has_more);
 }
 
 void mdg_async_conn_dropped(mdg_async *a, mdg_conn_id conn)

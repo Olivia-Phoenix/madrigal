@@ -113,8 +113,9 @@ and `regionq` are linked PRIVATE.
   op_ctx without emitting replies. Production worker mode submits roster get
   reads, MAM prefs set writes, valid non-remove roster set writes, presence
   subscription/denied-probe writes and valid roster remove sets (remove via
-  `mdg_roster_async_remove` after `mdg_roster_parse_remove_set`); remaining
-  write handlers are still sync until their tasks),
+  `mdg_roster_async_remove` after `mdg_roster_parse_remove_set`), message
+  archive and async offline-take writes; remaining write handlers are still
+  sync until their tasks),
   `mdg_mam_async.[ch]` (Phase 4.3 Task 3 MAM prefs set async
   descriptor + bounded mdg_aw codec: 16-byte request/response headers, owner
   JID, sorted/deduped always/never lists <=64 each, response cap
@@ -216,7 +217,33 @@ and `regionq` are linked PRIVATE.
   sets),
   `mdg_message.[ch]` (message validation, RFC 6121 §8.5 routing,
   preference-gated two-account archiving in one write transaction, offline
-  store including hidden denied rows and bounded offline delivery step), `mdg_router.[ch]` (pure IQ routing/error rules,
+  store including hidden denied rows and bounded offline delivery step; shared
+  state-owner analysis `mdg_message_prepare_plan`, pure `mdg_message_archive_txn`
+  (prefs/roster evaluation, uid generation, visible/plain blobs, append),
+  `mdg_message_archive_output` post-commit current-session delivery builder,
+  `mdg_message_offline_take_txn` shared open-tx take step and
+  `mdg_message_offline_build_output` delay/hidden/corrupt builder used by both
+  sync and async paths),
+  `mdg_message_async.[ch]` (Phase 4.3 Task 6 message archive descriptor
+  `MDG_ASYNC_KIND_MESSAGE_ARCHIVE` + bounded mdg_aw codec: 32-byte request
+  header msg_type/has_resource/offline/ts + sender/contact bare/full JIDs +
+  body + normalized stanza bytes, 256 KiB request cap; 16-byte response header
+  outcome/flags + sender/recipient uid DTO, 8 KiB response cap; account keys
+  `acct:<sender bare>` + `acct:<target bare>` deduped for self; exec runs the
+  shared archive txn, continuation re-resolves current registry/presence
+  targets, builds exact sync archived/plain/offline outputs after commit,
+  suppresses stale detached initiator conn token output while target delivery
+  still applies, maps failures to `wait`/`internal-server-error`, timeout emits
+  one error and late completion suppresses duplicate initiator error; wrapper
+  `mdg_message_async_handle` falls back to sync for plain/non-archive and
+  validation paths; offline-take descriptor
+  `MDG_ASYNC_KIND_MESSAGE_OFFLINE_TAKE` timeout_enabled=0, 4 KiB request cap,
+  64 KiB bounded page response cap with uid/ts/with_jid/body/stanza bytes,
+  `mdg_message_async_offline_take` submits for worker `DRAIN_START`/availability
+  triggers, continuation builds delayed messages after commit and updates the
+  worker drain pull list via `offline_drain_update` callback, suppress/removes
+  detached closes, rollback leaves rows pending and over-cap response rolls
+  back before claim), `mdg_router.[ch]` (pure IQ routing/error rules,
   `MDG_ROUTE_SERVER`; forwarded/error stanzas build in a per-result arena
   capped at 1 MiB and freed by `mdg_router_result_free`), `mdg_server.[ch]` (listeners, transport-owned `mdg_conn` connections registered under generated opaque tokens in the direct `mdg_delivery_sink`; state/session handlers still run inline on the single thread, with all `mdg_out`/router result delivery going through the sink; in `workers=1` direct mode one caller-thread loop as before, in `workers>=2` mailbox mode an acceptor thread hands raw sockets to N worker threads on their own `xp_io` loops and the caller thread runs the wakeable state-owner/control loop with the stop handler; workers run real TLS/STARTTLS, SASL/SCRAM lookup, stream/bind and close; state owner handles BIND_REQ on its thread (registry bind/supersede/old-worker CONN_CLOSE), binds reply on the worker's dedicated wakeable response ring, activates sessions on CONN_READY, cleans up sessions/MUC/presence on CONN_CLOSE; worker stanza events forward arena-copied sp_node trees to the state owner which runs the same `mdg_server_dispatch_stanza` path as direct mode (MUC/oversize/presence/message/router/server IQs), all outputs via frozen delivery batches with pending-queue backpressure, and offline drain uses worker-pulled bounded batches via DRAIN_START; MUC locked-room sweep runs on the state-owner tick (direct-mode timer unchanged for workers=1); transport
   glue, message/presence/roster dispatch, session-end presence, bounded
@@ -283,7 +310,7 @@ and `regionq` are linked PRIVATE.
   `MDG_TEST_HOOKS`-only gate/timeout env hooks `MDG_TEST_ASYNC_GATE` file
   (`<gate>.reached`/`.release`/`.fail`), `MDG_TEST_ASYNC_GATE_OP` op selector
   (`roster_get`/`test_write`/`mam_prefs_set`/`roster_set`/`presence_sub`/
-  `roster_remove`),
+  `roster_remove`/`message_archive`/`message_offline_take`),
   `MDG_TEST_ASYNC_SYNTHETIC_WRITE` synthetic
   write stanza trigger and `MDG_TEST_ASYNC_TIMEOUT_MS` proving
   no roster-get response before completion, strict pipelined request ordering
@@ -300,8 +327,15 @@ and `regionq` are linked PRIVATE.
   rollback + budget error/no push, timeout once + late push to second resource,
   closed/superseded suppression, remove ordered behind pending set, presence
   subscription commit-before-emit/rollback-budget/cross-connection dependency/
-  timeout-late/closed-superseded, roster remove commit-before-emit/rollback and
-  direct workers=1 unchanged. `mdg_presence` covers Task 5 codec
+  timeout-late/closed-superseded, roster remove commit-before-emit/rollback,
+  message archive commit-before-emit/retry/target-dependency/rollback/timeout-
+  late/closed-superseded, offline-take commit-before-emit/rollback-retry/
+  late-close and direct workers=1 unchanged. `mdg_message` covers Task 6
+  archive/offline codec roundtrip/corrupt/over-cap/blob bounds, sync-vs-async
+  online/offline/denied/plain/hidden parity, rollback/duplicate outcome/
+  duplicate-token op_ctx free-once, timeout-late, detach, offline-take
+  commit-before-build/hidden/corrupt/redacted/has_more/rollback/over-cap/
+  no-timeout/detached at-most-once. `mdg_presence` covers Task 5 codec
   roundtrip/corrupt/over-cap, shared txn parity for self/pair subscribe/
   subscribed/unsubscribe/unsubscribed/auto-approve/denied-probe/remove/absent/
   contact-inactive/budget rollback, sync-vs-async exact output equivalence,
@@ -538,7 +572,22 @@ and `regionq` are linked PRIVATE.
   take; non-hidden rows keep their `offline = false` state. `offline_drain` clears when no pending rows remain, on
   release/close/supersede/unavailable/negative priority, or on store failure
   (transaction rolled back, rows stay pending for the next availability
-  transition); live messages may interleave with later batches.
+  transition); live messages may interleave with later batches. In worker mode
+  archive-affecting body-bearing normal/chat messages (route != silent) submit
+  the Task 6 message archive async WRITE (acct sender+target keys); validation,
+  plain/non-archive deliveries and errors fall back to sync under the global
+  gate. Continuation re-resolves current registry/presence targets after commit
+  and emits exact archived/plain outputs (stanza-id/plain/offline behavior
+  unchanged), suppresses stale detached initiator conn-token output but still
+  delivers to current targets; timeout emits one error once, late commit still
+  delivers to current targets without duplicate initiator error; offline
+  decisions emit nothing. Worker DRAIN_START/availability offline drain submits
+  the timeout-enabled=0 async offline-take WRITE, updates the worker drain pull
+  list in the continuation, delivers delayed rows after commit, skips corrupt
+  blobs and emits hidden rows without stanza-id, rolls back on failure leaving
+  rows pending for the next availability transition, and drops claimed rows
+  at-most-once if the requester detached/closed while held. Direct workers=1
+  uses the unchanged sync path.
   Presence (bound `jabber:client` presence): types available (no `type`),
   `unavailable`, `subscribe`/`subscribed`/`unsubscribe`/`unsubscribed`,
   `probe`; `error` dropped silently, other types `bad-request`; client `from`
@@ -823,8 +872,9 @@ and `regionq` are linked PRIVATE.
   owner destruction and after workers join so no wake uses a dead loop.
   Transitional write invariant (Phase 4.3 Tasks 2-7): the service writer thread
   handles converted writes (MAM prefs set, non-remove roster set, presence
-  subscription/denied-probe writes and roster removal side effects) while the
-  global write gate blocks worker dispatch until pending writes complete;
+  subscription/denied-probe writes, roster removal side effects, message
+  archive writes and offline-take writes) while the global write gate blocks
+  worker dispatch until pending writes complete;
   unconverted synchronous writes still run on the
   state owner only in quiescent gate intervals under the borrowed persistence
   handle's impl mutex. Never submit an async WRITE concurrently with

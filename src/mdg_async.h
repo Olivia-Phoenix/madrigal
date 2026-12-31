@@ -15,6 +15,7 @@ struct xp_io;
 typedef struct xp_io xp_io;
 struct mdg_presence;
 struct mdg_roster;
+struct mdg_message;
 
 /*
  * Internal async DB service glue for madrigal's state-owner mode.
@@ -80,6 +81,13 @@ typedef struct mdg_async_callbacks {
      * state-owner prechecks. Optional (may be NULL in pure async unit tests). */
     struct mdg_presence *(*presence)(void *ctx);
     struct mdg_roster *(*roster)(void *ctx);
+    struct mdg_message *(*messages)(void *ctx);
+    /* State-owner update after an async offline-take completion: add the
+     * session to the worker drain pull list when has_more && current &&
+     * available, otherwise remove it. Optional (may be NULL in unit tests). */
+    int (*offline_drain_update)(void *ctx, mdg_conn_id conn,
+                                uint64_t session_serial, const char *bare,
+                                const char *full, int has_more);
 } mdg_async_callbacks;
 
 /* Creates the async service + consumer and the state-owner pending/deferred
@@ -132,6 +140,11 @@ int mdg_async_push_roster(mdg_async *a, const char *owner_bare,
                           mdg_conn_id exclude_conn, mdg_out *out);
 struct mdg_presence *mdg_async_presence(mdg_async *a);
 struct mdg_roster *mdg_async_roster(mdg_async *a);
+struct mdg_message *mdg_async_messages(mdg_async *a);
+xmp_persistence *mdg_async_store(const mdg_async *a);
+int mdg_async_offline_drain_update(mdg_async *a, mdg_conn_id conn,
+                                   uint64_t session_serial, const char *bare,
+                                   const char *full, int has_more);
 
 size_t mdg_async_pending_count(const mdg_async *a);
 size_t mdg_async_deferred_count(const mdg_async *a, mdg_conn_id conn);

@@ -2922,6 +2922,1132 @@ static void test_remove_commit_before_emit_and_rollback(void)
     mdg_test_remove_dir(g_dir);
 }
 
+/* ---- Task 6 message archive / offline-take mailbox scenarios ----------- */
+
+static void send_message_body(mdg_tc *tc, const char *id, const char *to,
+                              const char *type, const char *body)
+{
+    sg_attr attrs[3];
+    sg_node child;
+    sg_node msg;
+    size_t ac = 0;
+
+    memset(attrs, 0, sizeof attrs);
+    if (type) {
+        attrs[ac].local = "type";
+        attrs[ac].value = (char *)type;
+        ac++;
+    }
+    if (id) {
+        attrs[ac].local = "id";
+        attrs[ac].value = (char *)id;
+        ac++;
+    }
+    if (to) {
+        attrs[ac].local = "to";
+        attrs[ac].value = (char *)to;
+        ac++;
+    }
+    memset(&child, 0, sizeof child);
+    child.ns = "jabber:client";
+    child.local = "body";
+    child.text = (char *)body;
+    memset(&msg, 0, sizeof msg);
+    msg.ns = "jabber:client";
+    msg.local = "message";
+    msg.attrs = attrs;
+    msg.attr_count = ac;
+    msg.children = &child;
+    msg.child_count = 1;
+    CHECK(mdg_tc_send_stanza(tc, &msg) == 0);
+}
+
+static sp_node *collect_message_node(mdg_tc *tc, const char *label,
+                                     int timeout_ms)
+{
+    uint64_t deadline;
+    sp_node *s = NULL;
+    int r;
+
+    if (!tc) {
+        fprintf(stderr, "FAIL [%s]: no client\n", label);
+        g_failures++;
+        return NULL;
+    }
+    deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+    while (xp_wall_ms() < deadline) {
+        int rem = (int)(deadline - xp_wall_ms());
+
+        if (rem <= 0)
+            break;
+        if (rem > 5000)
+            rem = 5000;
+        r = mdg_tc_collect_stanza(tc, rem, &s);
+        if (r == 1 && s) {
+            if (s->local && strcmp(s->local, "message") == 0) {
+                return s;
+            }
+            mdg_tc_stanza_free(s);
+            s = NULL;
+            continue;
+        }
+        mdg_tc_stanza_free(s);
+        s = NULL;
+        if (r < 0)
+            break;
+    }
+    fprintf(stderr, "FAIL [%s]: no message within %d ms\n", label, timeout_ms);
+    g_failures++;
+    return NULL;
+}
+
+static int msg_stanza_id_count(const sp_node *s)
+{
+    size_t i;
+    int n = 0;
+
+    for (i = 0; i < s->child_count; i++) {
+        const sp_node *c = &s->children[i];
+
+        if (c->local && strcmp(c->local, "stanza-id") == 0 && c->ns &&
+            strcmp(c->ns, "urn:xmpp:sid:0") == 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void expect_message_common(mdg_tc *tc, const char *label,
+                                  const char *id, const char *from,
+                                  const char *to, const char *type,
+                                  const char *body, int want_delay,
+                                  int want_sid, const char *sid_by,
+                                  char *sid_id_out, size_t sid_cap)
+{
+    sp_node *s = collect_message_node(tc, label, 5000);
+    const sp_node *b;
+    const sp_node *d;
+
+    if (sid_id_out && sid_cap > 0)
+        sid_id_out[0] = '\0';
+    if (!s)
+        return;
+    CHECK(s->ns && strcmp(s->ns, "jabber:client") == 0);
+    CHECK(s->local && strcmp(s->local, "message") == 0);
+    if (type) {
+        CHECK(mdg_sp_attr(s, "type") &&
+              strcmp(mdg_sp_attr(s, "type"), type) == 0);
+    }
+    if (id) {
+        CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    }
+    if (from) {
+        CHECK(mdg_sp_attr(s, "from") &&
+              strcmp(mdg_sp_attr(s, "from"), from) == 0);
+    }
+    if (to) {
+        CHECK(mdg_sp_attr(s, "to") && strcmp(mdg_sp_attr(s, "to"), to) == 0);
+    }
+    b = mdg_sp_child(s, "jabber:client", "body");
+    CHECK(b != NULL);
+    if (b) {
+        CHECK_STR(b->text, body);
+    }
+    d = mdg_sp_child(s, "urn:xmpp:delay", "delay");
+    if (want_delay) {
+        CHECK(d != NULL);
+        if (d) {
+            CHECK(mdg_sp_attr(d, "stamp") &&
+                  mdg_sp_attr(d, "stamp")[0] != '\0');
+            CHECK_STR(mdg_sp_attr(d, "from"), "example.test");
+        }
+    } else {
+        CHECK(d == NULL);
+    }
+    CHECK(msg_stanza_id_count(s) == (want_sid ? 1 : 0));
+    if (want_sid) {
+        size_t i;
+        const sp_node *sid = NULL;
+
+        for (i = 0; i < s->child_count; i++) {
+            if (s->children[i].local &&
+                strcmp(s->children[i].local, "stanza-id") == 0) {
+                sid = &s->children[i];
+            }
+        }
+        CHECK(sid != NULL);
+        if (sid) {
+            CHECK(mdg_sp_attr(sid, "id") &&
+                  mdg_sp_attr(sid, "id")[0] != '\0');
+            if (sid_by) {
+                CHECK(mdg_sp_attr(sid, "by") &&
+                      strcmp(mdg_sp_attr(sid, "by"), sid_by) == 0);
+            }
+            if (sid_id_out && sid_cap > 0) {
+                snprintf(sid_id_out, sid_cap, "%s",
+                         mdg_sp_attr(sid, "id") ? mdg_sp_attr(sid, "id")
+                                                : "");
+            }
+            if (!want_delay) {
+                CHECK(s->child_count > 0 &&
+                      s->children[s->child_count - 1].local &&
+                      strcmp(s->children[s->child_count - 1].local,
+                             "stanza-id") == 0);
+            }
+        }
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_message_error_msg(mdg_tc *tc, const char *label,
+                                     const char *id, const char *from,
+                                     const char *to, const char *err_type,
+                                     const char *condition)
+{
+    sp_node *s = collect_message_node(tc, label, 5000);
+    const sp_node *e;
+    const sp_node *c;
+
+    if (!s)
+        return;
+    CHECK(s->local && strcmp(s->local, "message") == 0);
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "error") == 0);
+    CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    CHECK(mdg_sp_attr(s, "from") &&
+          strcmp(mdg_sp_attr(s, "from"), from) == 0);
+    CHECK(mdg_sp_attr(s, "to") && strcmp(mdg_sp_attr(s, "to"), to) == 0);
+    e = mdg_sp_child(s, "jabber:client", "error");
+    CHECK(e != NULL);
+    if (e) {
+        CHECK(mdg_sp_attr(e, "type") &&
+              strcmp(mdg_sp_attr(e, "type"), err_type) == 0);
+        c = mdg_sp_child(e, "urn:ietf:params:xml:ns:xmpp-stanzas",
+                         condition);
+        CHECK(c != NULL);
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static int db_archive_count_body(const char *archive, const char *body)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int count = -1;
+
+    if (sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 3000);
+    if (sqlite3_prepare_v2(db,
+                           "SELECT COUNT(*) FROM messages "
+                           "WHERE archive=?1 AND body=?2",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, archive, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, body, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            count = sqlite3_column_int(st, 0);
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return count;
+}
+
+static int db_archive_pending_count_owner(const char *archive)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int count = -1;
+
+    if (sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 3000);
+    if (sqlite3_prepare_v2(db,
+                           "SELECT COUNT(*) FROM messages "
+                           "WHERE archive=?1 AND offline=1",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, archive, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            count = sqlite3_column_int(st, 0);
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return count;
+}
+
+static int db_archive_hidden_count_owner(const char *archive)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int count = -1;
+
+    if (sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 3000);
+    if (sqlite3_prepare_v2(db,
+                           "SELECT COUNT(*) FROM messages "
+                           "WHERE archive=?1 AND hidden=1",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, archive, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            count = sqlite3_column_int(st, 0);
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return count;
+}
+
+static int db_archive_uid_for_body(const char *archive, const char *body,
+                                   char *uid_out, size_t uid_cap,
+                                   int *offline_out)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int found = -1;
+
+    if (uid_out && uid_cap > 0)
+        uid_out[0] = '\0';
+    if (offline_out)
+        *offline_out = 0;
+    if (sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 3000);
+    if (sqlite3_prepare_v2(db,
+                           "SELECT uid, offline FROM messages "
+                           "WHERE archive=?1 AND body=?2 ORDER BY seq DESC "
+                           "LIMIT 1",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, archive, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, body, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char *uid = sqlite3_column_text(st, 0);
+
+            found = 1;
+            if (uid_out && uid_cap > 0) {
+                snprintf(uid_out, uid_cap, "%s",
+                         uid ? (const char *)uid : "");
+            }
+            if (offline_out) {
+                *offline_out = sqlite3_column_int(st, 1);
+            }
+        } else {
+            found = 0;
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return found;
+}
+
+static int wait_db_archive_pending_body(const char *archive, const char *body,
+                                        int timeout_ms)
+{
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        int off = 0;
+        char uid[64];
+
+        if (db_archive_uid_for_body(archive, body, uid, sizeof uid, &off) ==
+                1 &&
+            off == 1) {
+            return 1;
+        }
+        if (xp_wall_ms() >= deadline)
+            return 0;
+        mdg_thread_sleep_ms(10);
+    }
+}
+
+static int seed_offline_db_rows(unsigned visible_count, unsigned hidden_count)
+{
+    xmp_persistence *store = NULL;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    unsigned i;
+    int ok = 0;
+
+    if (mdg_test_template_persistence_copy("madrigal", g_madrigal_db) != 0)
+        return -1;
+    xmp_error_clear(&err);
+    if (xmp_sqlite_open(g_madrigal_db, &store, &err) != XMP_OK || !store)
+        return -1;
+    xmp_error_clear(&err);
+    if (xmp_write_begin(store, &tx, &err) != XMP_OK || !tx) {
+        if (tx)
+            xmp_rollback(tx);
+        xmp_close(store);
+        return -1;
+    }
+    for (i = 0; i < visible_count + hidden_count && ok == 0; i++) {
+        int hidden = i >= visible_count;
+        char uid[XMP_UID_BUF];
+        char blob[512];
+        char id[32];
+        char body[32];
+        xmp_new_message msg;
+        xmp_append_result res;
+        int n;
+
+        memset(&msg, 0, sizeof msg);
+        memset(&res, 0, sizeof res);
+        xmp_error_clear(&err);
+        if (xmp_new_uid(store, uid, &err) != XMP_OK) {
+            ok = -1;
+            break;
+        }
+        snprintf(id, sizeof id, "%s%u", hidden ? "hid" : "vis",
+                 hidden ? i - visible_count : i);
+        snprintf(body, sizeof body, "%s%u", hidden ? "hbody" : "vbody",
+                 hidden ? i - visible_count : i);
+        if (hidden) {
+            n = snprintf(blob, sizeof blob,
+                         "<message xmlns='jabber:client' "
+                         "from='alice@example.test/r1' "
+                         "to='bob@example.test' type='chat' id='%s'>"
+                         "<body>%s</body></message>",
+                         id, body);
+        } else {
+            n = snprintf(blob, sizeof blob,
+                         "<message xmlns='jabber:client' "
+                         "from='alice@example.test/r1' "
+                         "to='bob@example.test' type='chat' id='%s'>"
+                         "<body>%s</body>"
+                         "<stanza-id xmlns='urn:xmpp:sid:0' id='%s' "
+                         "by='bob@example.test'/></message>",
+                         id, body, uid);
+        }
+        if (n < 0 || (size_t)n >= sizeof blob) {
+            ok = -1;
+            break;
+        }
+        msg.kind = XMP_KIND_CHAT;
+        msg.with_jid = "alice@example.test";
+        msg.ts = 1767225600000LL + (int64_t)i * 1000LL;
+        msg.stanza.data = (const uint8_t *)blob;
+        msg.stanza.len = (size_t)n;
+        msg.body = body;
+        msg.mirror_of = NULL;
+        msg.offline = true;
+        msg.hidden = hidden ? true : false;
+        xmp_error_clear(&err);
+        if (xmp_append(tx, "bob@example.test", uid, &msg, &res, &err) !=
+                XMP_OK ||
+            !res.stored) {
+            ok = -1;
+            break;
+        }
+    }
+    if (ok == 0) {
+        xmp_error_clear(&err);
+        if (xmp_commit(tx, &err) != XMP_OK)
+            ok = -1;
+        tx = NULL;
+    } else if (tx) {
+        xmp_rollback(tx);
+        tx = NULL;
+    }
+    xmp_close(store);
+    return ok;
+}
+
+static void test_archive_commit_before_emit_and_retry(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char uid1[64];
+    char uid2[64];
+    char db_uid[64];
+    int off = -1;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "message_archive", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(a, NULL, NULL, NULL, NULL);
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(a);
+                drain_stanzas(b);
+                send_message_body(a, "m1", "bob@example.test", "chat",
+                                  "arch1");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                expect_no_stanza(b, "archive held no delivery", 150);
+                CHECK(db_archive_count_body("alice@example.test", "arch1") ==
+                      0);
+                CHECK(db_archive_count_body("bob@example.test", "arch1") ==
+                      0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_message_common(b, "archived delivery", "m1",
+                                      "alice@example.test/r1",
+                                      "bob@example.test", "chat", "arch1", 0,
+                                      1, "bob@example.test", uid1,
+                                      sizeof uid1);
+                CHECK(db_archive_uid_for_body("bob@example.test", "arch1",
+                                              db_uid, sizeof db_uid,
+                                              &off) == 1);
+                CHECK_STR(uid1, db_uid);
+                CHECK(off == 0);
+                CHECK(db_archive_count_body("alice@example.test", "arch1") ==
+                      1);
+                CHECK(db_archive_count_body("bob@example.test", "arch1") ==
+                      1);
+
+                /* Retry/resend is not deduplicated: a new attempt creates a
+                 * fresh uid/row and delivers again. */
+                send_message_body(a, "m1", "bob@example.test", "chat",
+                                  "arch1");
+                expect_message_common(b, "resent archived delivery", "m1",
+                                      "alice@example.test/r1",
+                                      "bob@example.test", "chat", "arch1", 0,
+                                      1, "bob@example.test", uid2,
+                                      sizeof uid2);
+                CHECK(strcmp(uid1, uid2) != 0);
+                CHECK(db_archive_count_body("alice@example.test", "arch1") ==
+                      2);
+                CHECK(db_archive_count_body("bob@example.test", "arch1") ==
+                      2);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "archive commit before emit");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_archive_target_dependency(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    mdg_tc *c = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char uid1[64];
+    char uid2[64];
+    char db_uid[64];
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "message_archive", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            c = new_client(loop);
+            if (a && b && c &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0 &&
+                connect_login(c, port, "r3") == 0) {
+                send_presence_msg(a, NULL, NULL, NULL, NULL);
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(a);
+                drain_stanzas(b);
+                drain_stanzas(c);
+                send_message_body(a, "dep1", "bob@example.test", "chat",
+                                  "dep1body");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                {
+                    const char *pat =
+                        "write gate deferred event kind 2 conn 2 worker 1";
+                    int before_cnt = log_count(pat);
+                    uint64_t deadline = xp_wall_ms() + 3000u;
+
+                    send_presence_msg(b, "bunav", "unavailable", NULL, NULL);
+                    while (xp_wall_ms() < deadline &&
+                           log_count(pat) <= before_cnt) {
+                        (void)mdg_tc_pump(b, 2);
+                    }
+                    CHECK(log_count(pat) > before_cnt);
+                }
+                send_message_body(c, "dep2", "bob@example.test", "chat",
+                                  "dep2body");
+                (void)mdg_tc_pump(c, 5);
+                expect_no_stanza(b, "target dependency held", 150);
+                CHECK(db_archive_count_body("bob@example.test",
+                                            "dep1body") == 0);
+                CHECK(db_archive_count_body("bob@example.test",
+                                            "dep2body") == 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_message_common(b, "online dep1 before unavailable",
+                                      "dep1", "alice@example.test/r1",
+                                      "bob@example.test", "chat", "dep1body",
+                                      0, 1, "bob@example.test", uid1,
+                                      sizeof uid1);
+                CHECK(wait_db_archive_pending_body("bob@example.test",
+                                                   "dep2body", 4000) == 1);
+                CHECK(db_archive_uid_for_body("bob@example.test",
+                                              "dep2body", db_uid,
+                                              sizeof db_uid, NULL) == 1);
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                expect_message_common(b, "offline dep2 after reavailable",
+                                      "dep2", "admin@example.test/r3",
+                                      "bob@example.test", "chat", "dep2body",
+                                      1, 1, "bob@example.test", uid2,
+                                      sizeof uid2);
+                CHECK_STR(uid2, db_uid);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    mdg_tc_destroy(c);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "archive target dependency");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_archive_rollback_and_retry(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char *p = NULL;
+    char uid[64];
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    p = gate_suffix(gate, "release");
+    CHECK(p && mdg_test_write_file(p, "1") == 0);
+    p = gate_suffix(gate, "fail");
+    CHECK(p && mdg_test_write_file(p, "1") == 0);
+    if (start_server_ex(&child, &port, gate, "message_archive", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(a, NULL, NULL, NULL, NULL);
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(a);
+                drain_stanzas(b);
+                send_message_body(a, "rb1", "bob@example.test", "chat",
+                                  "rb1body");
+                expect_message_error_msg(a, "archive rollback error", "rb1",
+                                         "bob@example.test",
+                                         "alice@example.test/r1", "wait",
+                                         "internal-server-error");
+                expect_no_stanza(b, "archive rollback no delivery", 150);
+                CHECK(db_archive_count_body("alice@example.test",
+                                            "rb1body") == 0);
+                CHECK(db_archive_count_body("bob@example.test",
+                                            "rb1body") == 0);
+                p = gate_suffix(gate, "fail");
+                CHECK(p && remove(p) == 0);
+                send_message_body(a, "rb1", "bob@example.test", "chat",
+                                  "rb1body");
+                expect_message_common(b, "archive retry succeeds", "rb1",
+                                      "alice@example.test/r1",
+                                      "bob@example.test", "chat", "rb1body",
+                                      0, 1, "bob@example.test", uid,
+                                      sizeof uid);
+                CHECK(db_archive_count_body("alice@example.test",
+                                            "rb1body") == 1);
+                CHECK(db_archive_count_body("bob@example.test",
+                                            "rb1body") == 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "archive rollback retry");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_archive_timeout_late(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char uid[64];
+    char db_uid[64];
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "message_archive", NULL, "500") ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(a, NULL, NULL, NULL, NULL);
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(a);
+                drain_stanzas(b);
+                send_message_body(a, "lt1", "bob@example.test", "chat",
+                                  "ltbody");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                expect_message_error_msg(a, "archive timeout error", "lt1",
+                                         "bob@example.test",
+                                         "alice@example.test/r1", "wait",
+                                         "internal-server-error");
+                expect_no_stanza(a, "archive timeout single error", 150);
+                expect_no_stanza(b, "archive timeout no delivery yet", 150);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_message_common(b, "archive late delivery", "lt1",
+                                      "alice@example.test/r1",
+                                      "bob@example.test", "chat", "ltbody", 0,
+                                      1, "bob@example.test", uid,
+                                      sizeof uid);
+                CHECK(db_archive_uid_for_body("bob@example.test", "ltbody",
+                                              db_uid, sizeof db_uid,
+                                              NULL) == 1);
+                CHECK_STR(uid, db_uid);
+                expect_no_stanza(a, "archive late no duplicate error", 150);
+                CHECK(log_count("async message archive timed out") == 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "archive timeout late");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_archive_sender_closed_and_superseded(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    mdg_tc *c = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char uid[64];
+    char err[256];
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "message_archive", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(a, NULL, NULL, NULL, NULL);
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(a);
+                drain_stanzas(b);
+                send_message_body(a, "cl1", "bob@example.test", "chat",
+                                  "clbody");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                CHECK(mdg_tc_close(a) == 0);
+                (void)mdg_tc_pump(a, 100);
+                CHECK(mdg_test_wait_log(
+                          g_log, "write gate deferred event kind 3 conn 1",
+                          3000) == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_message_common(b, "closed sender target delivery",
+                                      "cl1", "alice@example.test/r1",
+                                      "bob@example.test", "chat", "clbody", 0,
+                                      1, "bob@example.test", uid,
+                                      sizeof uid);
+                CHECK(db_archive_count_body("alice@example.test", "clbody") ==
+                      1);
+                CHECK(db_archive_count_body("bob@example.test", "clbody") ==
+                      1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "archive closed sender");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+
+    /* Superseded requester. */
+    before = g_failures;
+    memset(&child, 0, sizeof child);
+    a = b = c = NULL;
+    loop = NULL;
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "message_archive", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            c = new_client(loop);
+            if (a && b && c &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(a, NULL, NULL, NULL, NULL);
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                drain_stanzas(a);
+                drain_stanzas(b);
+                send_message_body(a, "sp1", "bob@example.test", "chat",
+                                  "spbody");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                memset(err, 0, sizeof err);
+                CHECK(mdg_tc_connect(c, "127.0.0.1", port, "example.test",
+                                     "alice", "secret", "r1", err,
+                                     sizeof err) == 0);
+                {
+                    uint64_t deadline = xp_wall_ms() + 3000u;
+
+                    while (xp_wall_ms() < deadline &&
+                           !(log_contains(
+                                 "write gate deferred event kind 4") &&
+                             log_contains(
+                                 "write gate detaching superseded "
+                                 "connection"))) {
+                        (void)mdg_tc_pump(c, 2);
+                    }
+                }
+                CHECK(log_contains("write gate deferred event kind 4"));
+                CHECK(log_contains(
+                    "write gate detaching superseded connection"));
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(mdg_tc_wait_ready(c, 5000) == 1);
+                CHECK(mdg_tc_wait_closed(a, 5000) == 1);
+                expect_message_common(b, "superseded sender target delivery",
+                                      "sp1", "alice@example.test/r1",
+                                      "bob@example.test", "chat", "spbody", 0,
+                                      1, "bob@example.test", uid,
+                                      sizeof uid);
+                CHECK(db_archive_count_body("alice@example.test",
+                                            "spbody") == 1);
+                CHECK(db_archive_count_body("bob@example.test",
+                                            "spbody") == 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    mdg_tc_destroy(c);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "archive superseded sender");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_offline_take_commit_before_emit(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char uid[64];
+    char db_uid[64];
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    CHECK(seed_offline_db_rows(2, 1) == 0);
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "message_offline_take", NULL,
+                        NULL) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            b = new_client(loop);
+            if (b &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                CHECK(wait_file_pump(b, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                drain_stanzas(b);
+                expect_no_stanza(b, "offline take held no delivery", 150);
+                CHECK(db_archive_pending_count_owner("bob@example.test") ==
+                      3);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_message_common(b, "offline visible 0", "vis0",
+                                      "alice@example.test/r1",
+                                      "bob@example.test", "chat", "vbody0", 1,
+                                      1, "bob@example.test", uid,
+                                      sizeof uid);
+                CHECK(db_archive_uid_for_body("bob@example.test", "vbody0",
+                                              db_uid, sizeof db_uid,
+                                              NULL) == 1);
+                CHECK_STR(uid, db_uid);
+                expect_message_common(b, "offline visible 1", "vis1",
+                                      "alice@example.test/r1",
+                                      "bob@example.test", "chat", "vbody1", 1,
+                                      1, "bob@example.test", uid,
+                                      sizeof uid);
+                expect_message_common(b, "offline hidden row", "hid0",
+                                      "alice@example.test/r1",
+                                      "bob@example.test", "chat", "hbody0", 1,
+                                      0, NULL, NULL, 0);
+                CHECK(db_archive_pending_count_owner("bob@example.test") ==
+                      0);
+                CHECK(db_archive_hidden_count_owner("bob@example.test") ==
+                      0);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "offline take commit before emit");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_offline_take_rollback_retry(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char *p = NULL;
+    char uid[64];
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    CHECK(seed_offline_db_rows(1, 0) == 0);
+    gate = gate_path();
+    p = gate_suffix(gate, "release");
+    CHECK(p && mdg_test_write_file(p, "1") == 0);
+    p = gate_suffix(gate, "fail");
+    CHECK(p && mdg_test_write_file(p, "1") == 0);
+    if (start_server_ex(&child, &port, gate, "message_offline_take", NULL,
+                        NULL) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            b = new_client(loop);
+            if (b &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                CHECK(wait_file_pump(b, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                drain_stanzas(b);
+                expect_no_stanza(b, "offline rollback no delivery", 150);
+                CHECK(db_archive_pending_count_owner("bob@example.test") ==
+                      1);
+                p = gate_suffix(gate, "fail");
+                CHECK(p && remove(p) == 0);
+                send_presence_msg(b, "u1", "unavailable", NULL, NULL);
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                expect_message_common(b, "offline retry delivers", "vis0",
+                                      "alice@example.test/r1",
+                                      "bob@example.test", "chat", "vbody0", 1,
+                                      1, "bob@example.test", uid,
+                                      sizeof uid);
+                CHECK(db_archive_pending_count_owner("bob@example.test") ==
+                      0);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "offline take rollback retry");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_offline_take_late_close(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    CHECK(seed_offline_db_rows(2, 0) == 0);
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "message_offline_take", NULL,
+                        NULL) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            b = new_client(loop);
+            if (b &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                send_presence_msg(b, NULL, NULL, NULL, NULL);
+                CHECK(wait_file_pump(b, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                CHECK(mdg_tc_close(b) == 0);
+                (void)mdg_tc_pump(b, 100);
+                CHECK(mdg_test_wait_log(
+                          g_log, "write gate deferred event kind 3 conn 1",
+                          3000) == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(mdg_test_wait_log(
+                          g_log, "offline take completion suppressed", 3000) ==
+                      1);
+                CHECK(db_archive_pending_count_owner("bob@example.test") ==
+                      0);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "offline take late close");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -2946,6 +4072,14 @@ int main(void)
     test_subscription_timeout_late();
     test_subscription_closed_and_superseded();
     test_remove_commit_before_emit_and_rollback();
+    test_archive_commit_before_emit_and_retry();
+    test_archive_target_dependency();
+    test_archive_rollback_and_retry();
+    test_archive_timeout_late();
+    test_archive_sender_closed_and_superseded();
+    test_offline_take_commit_before_emit();
+    test_offline_take_rollback_retry();
+    test_offline_take_late_close();
     test_direct_mode_not_gated();
     xp_io_global_cleanup();
     if (g_failures) {

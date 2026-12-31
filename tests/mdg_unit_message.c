@@ -1,15 +1,24 @@
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
 #include "mdg_message.h"
 
+#include "mdg_async.h"
+#include "mdg_async_wire.h"
 #include "mdg_auth.h"
+#include "mdg_message_async.h"
 #include "mdg_presence.h"
 #include "mdg_registry.h"
 #include "mdg_roster.h"
 #include "mdg_stanza.h"
 #include "mdg_test_support.h"
 #include "mdg_test_template.h"
+#include "mdg_thread.h"
 #include "stanza_generator.h"
 #include "stanza_parser.h"
 #include "xmpp_i18n.h"
+#include "xmpp_io.h"
 #include "xmpp_persistence.h"
 #include "xmpp_persistence_sqlite.h"
 #include "xmpp_platform.h"
@@ -69,6 +78,14 @@ typedef struct {
     mdg_roster roster;
     mdg_presence presence;
     mdg_message messages;
+    xp_io *loop;
+    mdg_async *async;
+    mdg_async_callbacks cb;
+    size_t delivered_count;
+    char *delivered_xml[32];
+    mdg_conn_token delivered_conn[32];
+    int offline_updates;
+    int offline_last_has_more;
 } fixture;
 
 static int seed_message_accounts(xa_db *db, void *ctx)
@@ -195,6 +212,20 @@ static void fixture_init(fixture *f)
 
 static void fixture_destroy(fixture *f)
 {
+    size_t i;
+
+    for (i = 0; i < 32; i++) {
+        free(f->delivered_xml[i]);
+        f->delivered_xml[i] = NULL;
+    }
+    if (f->async) {
+        mdg_async_destroy(f->async);
+        f->async = NULL;
+    }
+    if (f->loop) {
+        xp_io_destroy(f->loop);
+        f->loop = NULL;
+    }
     mdg_presence_destroy(&f->presence);
     mdg_registry_destroy(f->reg);
     mdg_session_free(f->alice_r1);
@@ -3820,8 +3851,1483 @@ static void test_prefs_self_never_full_target(void)
     fixture_destroy(&f);
 }
 
+/* ---- Task 6 async message archive/offline-take tests ------------------- */
+
+static mdg_conn_id msg_conn_id(mdg_conn_token token)
+{
+    return (mdg_conn_id)(uintptr_t)token;
+}
+
+static int msg_async_conn_current(void *ctx, mdg_conn_id conn,
+                                  uint64_t serial, const char *full)
+{
+    (void)ctx;
+    (void)conn;
+    (void)serial;
+    (void)full;
+    return 1;
+}
+
+static int msg_async_replay(void *ctx, mdg_conn_id conn, const sp_node *root)
+{
+    (void)ctx;
+    (void)conn;
+    (void)root;
+    return 0;
+}
+
+static void msg_async_deliver(void *ctx, const mdg_out *out)
+{
+    fixture *f = (fixture *)ctx;
+    size_t i;
+
+    if (!out || !out->items) {
+        return;
+    }
+    for (i = 0; i < out->count; i++) {
+        char *bytes = NULL;
+        size_t len = 0;
+        char *copy;
+        size_t slot = f->delivered_count;
+
+        if (slot >= 32) {
+            f->delivered_count++;
+            continue;
+        }
+        if (mdg_sg_serialize(out->items[i].stanza, &bytes, &len) !=
+            MDG_SG_OK) {
+            bytes = NULL;
+            len = 0;
+        }
+        copy = (char *)malloc(len + 1u);
+        CHECK(copy != NULL);
+        if (copy) {
+            if (len > 0 && bytes) {
+                memcpy(copy, bytes, len);
+            }
+            copy[len] = '\0';
+        }
+        free(bytes);
+        f->delivered_xml[slot] = copy;
+        f->delivered_conn[slot] = out->items[i].conn;
+        f->delivered_count++;
+    }
+}
+
+static struct mdg_message *msg_async_messages_cb(void *ctx)
+{
+    return &((fixture *)ctx)->messages;
+}
+
+static int msg_async_offline_update_cb(void *ctx, mdg_conn_id conn,
+                                       uint64_t serial, const char *bare,
+                                       const char *full, int has_more)
+{
+    fixture *f = (fixture *)ctx;
+
+    (void)conn;
+    (void)serial;
+    (void)bare;
+    (void)full;
+    f->offline_updates++;
+    f->offline_last_has_more = has_more;
+    return has_more;
+}
+
+static void fixture_async_init(fixture *f)
+{
+    fixture_init(f);
+    if (!f->store || !f->auth || !f->reg) {
+        return;
+    }
+    f->loop = xp_io_create();
+    if (!f->loop) {
+        return;
+    }
+    f->cb.ctx = f;
+    f->cb.conn_current = msg_async_conn_current;
+    f->cb.replay_stanza = msg_async_replay;
+    f->cb.deliver_out = msg_async_deliver;
+    f->cb.messages = msg_async_messages_cb;
+    f->cb.offline_drain_update = msg_async_offline_update_cb;
+    f->async = mdg_async_create(f->loop, f->store, &f->cb);
+}
+
+static int msg_async_wait_clear(fixture *f, int timeout_ms)
+{
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        mdg_async_poll(f->async);
+        if (mdg_async_pending_count(f->async) == 0) {
+            return 1;
+        }
+        if (xp_wall_ms() >= deadline) {
+            return 0;
+        }
+        mdg_thread_sleep_ms(5);
+    }
+}
+
+static void msg_clear_delivered(fixture *f)
+{
+    size_t i;
+
+    for (i = 0; i < 32; i++) {
+        free(f->delivered_xml[i]);
+        f->delivered_xml[i] = NULL;
+    }
+    memset(f->delivered_conn, 0, sizeof f->delivered_conn);
+    f->delivered_count = 0;
+}
+
+typedef struct {
+    sp_node *tree;
+    int calls;
+    int status;
+} msg_owned_ctx;
+
+static int msg_owned_cb(void *ud, const sp_event *ev)
+{
+    msg_owned_ctx *ctx = ud;
+
+    if (ev->kind == SP_EV_ERROR) {
+        return 0;
+    }
+    if ((ev->kind == SP_EV_STANZA || ev->kind == SP_EV_OTHER_TOP) &&
+        ev->root) {
+        if (ctx->calls == 0) {
+            if (mdg_sp_clone(ev->root, &ctx->tree) != MDG_SG_OK) {
+                ctx->status = -1;
+            } else {
+                ctx->status = 0;
+            }
+        }
+        ctx->calls++;
+    }
+    return 0;
+}
+
+static int parse_owned_xml(const char *xml, sp_node **out)
+{
+    sp_parser *p;
+    msg_owned_ctx ctx;
+    int ok = 0;
+
+    *out = NULL;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.status = -1;
+    p = sp_parser_create(msg_owned_cb, &ctx);
+    if (!p) {
+        return -1;
+    }
+    if (sp_parser_feed(p, (const unsigned char *)STREAM_HDR,
+                       strlen(STREAM_HDR)) == SP_FEED_OK &&
+        sp_parser_feed(p, (const unsigned char *)xml, strlen(xml)) ==
+            SP_FEED_OK &&
+        ctx.calls == 1 && ctx.status == 0 && ctx.tree != NULL) {
+        ok = 1;
+    }
+    sp_parser_destroy(p);
+    if (!ok) {
+        mdg_sp_free(ctx.tree);
+        return -1;
+    }
+    *out = ctx.tree;
+    return 0;
+}
+
+static int message_async_xml(fixture *f, const mdg_session *sender,
+                             const char *xml, mdg_out *sync_out,
+                             int *submitted, int *handled)
+{
+    sp_node *root = NULL;
+    int rc;
+
+    memset(sync_out, 0, sizeof *sync_out);
+    *submitted = 0;
+    *handled = 0;
+    if (parse_owned_xml(xml, &root) != 0 || !root) {
+        return -1;
+    }
+    rc = mdg_message_async_handle(f->async, msg_conn_id(sender->conn), sender,
+                                  root, sync_out, submitted);
+    *handled = rc;
+    mdg_sp_free(root);
+    return 0;
+}
+
+static void put_u32_le(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)((v >> 8) & 0xffu);
+    p[2] = (unsigned char)((v >> 16) & 0xffu);
+    p[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+
+static void set_msg_env(const char *name, const char *value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static int msg_wait_path(const char *path, int timeout_ms)
+{
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        FILE *fp = fopen(path, "rb");
+
+        if (fp) {
+            fclose(fp);
+            return 1;
+        }
+        if (xp_wall_ms() >= deadline) {
+            return 0;
+        }
+        mdg_thread_sleep_ms(5);
+    }
+}
+
+static char *dup_test_text(const char *s)
+{
+    size_t n;
+    char *p;
+
+    if (!s) {
+        return NULL;
+    }
+    n = strlen(s) + 1u;
+    p = (char *)malloc(n);
+    if (p) {
+        memcpy(p, s, n);
+    }
+    return p;
+}
+
+static int append_offline_row_ex(fixture *f, const char *archive,
+                                 const char *with_jid, int64_t ts,
+                                 const unsigned char *stanza, size_t stanza_len,
+                                 const char *body, int hidden,
+                                 char uid_out[XMP_UID_BUF])
+{
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_new_message msg;
+    xmp_append_result result;
+    char uid[XMP_UID_BUF];
+    int redact = stanza_len == 0;
+    static const char *const placeholder =
+        "<message xmlns='jabber:client' from='alice@example.test/r1'"
+        " to='bob@example.test' type='chat' id='redacted'/>";
+
+    memset(&msg, 0, sizeof msg);
+    memset(&result, 0, sizeof result);
+    memset(uid, 0, sizeof uid);
+    xmp_error_clear(&err);
+    if (xmp_new_uid(f->store, uid, &err) != XMP_OK) {
+        return -1;
+    }
+    msg.kind = XMP_KIND_CHAT;
+    msg.with_jid = with_jid;
+    msg.ts = ts;
+    msg.stanza.data = redact ? (const uint8_t *)placeholder : stanza;
+    msg.stanza.len = redact ? strlen(placeholder) : stanza_len;
+    msg.body = redact ? NULL : body;
+    msg.mirror_of = NULL;
+    msg.offline = true;
+    msg.hidden = hidden ? true : false;
+    xmp_error_clear(&err);
+    if (xmp_write_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        if (tx) {
+            xmp_rollback(tx);
+        }
+        return -1;
+    }
+    xmp_error_clear(&err);
+    if (xmp_append(tx, archive, uid, &msg, &result, &err) != XMP_OK ||
+        !result.stored) {
+        xmp_rollback(tx);
+        return -1;
+    }
+    if (redact) {
+        bool redacted = false;
+
+        xmp_error_clear(&err);
+        if (xmp_redact(tx, archive, uid, &redacted, &err) != XMP_OK ||
+            !redacted) {
+            xmp_rollback(tx);
+            return -1;
+        }
+    }
+    xmp_error_clear(&err);
+    if (xmp_commit(tx, &err) != XMP_OK) {
+        return -1;
+    }
+    if (uid_out) {
+        snprintf(uid_out, XMP_UID_BUF, "%s", uid);
+    }
+    return 0;
+}
+
+static int pending_offline_count(fixture *f, const char *owner)
+{
+    xmp_archive_page page;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    int count;
+
+    memset(&page, 0, sizeof page);
+    xmp_error_clear(&err);
+    if (xmp_write_begin(f->store, &tx, &err) != XMP_OK || !tx) {
+        if (tx) {
+            xmp_rollback(tx);
+        }
+        return -1;
+    }
+    if (mdg_message_offline_take_txn(tx, owner, 100, 1000000, &page,
+                                     &err) != XMP_OK) {
+        xmp_rollback(tx);
+        xmp_archive_page_free(&page);
+        return -1;
+    }
+    count = (int)page.count;
+    xmp_rollback(tx);
+    xmp_archive_page_free(&page);
+    return count;
+}
+
+static char *replace_substr(const char *s, const char *needle,
+                            const char *repl)
+{
+    size_t sl = strlen(s);
+    size_t nl = strlen(needle);
+    size_t rl = strlen(repl);
+    size_t count = 0;
+    const char *p = s;
+    char *out;
+    char *q;
+    size_t i;
+
+    while ((p = strstr(p, needle)) != NULL) {
+        count++;
+        p += nl;
+    }
+    out = (char *)malloc(sl + count * (rl + 1) + 1u);
+    if (!out) {
+        return NULL;
+    }
+    q = out;
+    p = s;
+    for (i = 0; i < sl;) {
+        if (nl > 0 && strncmp(p + i, needle, nl) == 0) {
+            memcpy(q, repl, rl);
+            q += rl;
+            i += nl;
+        } else {
+            *q++ = s[i++];
+        }
+    }
+    *q = '\0';
+    return out;
+}
+
+static char *mask_message_uid(const char *xml, char *uid_out,
+                              size_t uid_cap)
+{
+    sp_node *root = NULL;
+    const char *id = NULL;
+    const char *by = NULL;
+    char *masked;
+
+    if (uid_out && uid_cap > 0) {
+        uid_out[0] = '\0';
+    }
+    if (parse_owned_xml(xml, &root) != 0 || !root) {
+        return NULL;
+    }
+    CHECK(stanza_id_of(root, &id, &by) == 1);
+    CHECK_STR(by, "bob@example.test");
+    if (id) {
+        if (uid_out && uid_cap > 0) {
+            snprintf(uid_out, uid_cap, "%s", id);
+        }
+        masked = replace_substr(xml, id, "UID");
+    } else {
+        masked = replace_substr(xml, "never", "never");
+    }
+    mdg_sp_free(root);
+    return masked;
+}
+
+static int delivered_blob_matches_row(const char *delivered,
+                                      const xmp_archived_message *row)
+{
+    size_t len;
+
+    if (!delivered || !row || !row->stanza.data) {
+        return 0;
+    }
+    len = strlen(delivered);
+    return len == row->stanza.len &&
+           memcmp(delivered, row->stanza.data, len) == 0;
+}
+
+static void test_async_message_codecs(void)
+{
+    mdg_async_message_request req;
+    mdg_async_message_request rq;
+    mdg_async_message_response resp;
+    mdg_async_message_response rp;
+    mdg_async_message_offline_request oreq;
+    mdg_async_message_offline_request orq;
+    xmp_archive_page page;
+    xmp_archive_page decoded;
+    unsigned char reqbuf[1024];
+    unsigned char respbuf[256];
+    unsigned char oreqbuf[256];
+    unsigned char *opagebuf;
+    size_t need;
+    size_t out_len = 0;
+    size_t oneed;
+    size_t osize;
+    char stanza[] = "<message xmlns='jabber:client' to='bob@example.test' "
+                    "type='chat' id='c1'><body>hello</body></message>";
+    size_t i;
+
+    memset(&req, 0, sizeof req);
+    req.msg_type = MDG_MESSAGE_TYPE_CHAT;
+    req.has_resource = 1;
+    req.offline = 0;
+    req.ts = 1767225600123LL;
+    req.sender_bare = (char *)"alice@example.test";
+    req.sender_full = (char *)"alice@example.test/r1";
+    req.canonical_to = (char *)"bob@example.test";
+    req.target_bare = (char *)"bob@example.test";
+    req.body = (char *)"hello";
+    req.stanza = (unsigned char *)stanza;
+    req.stanza_len = strlen(stanza);
+    need = mdg_async_message_request_size(&req);
+    CHECK(need > 32 && need <= MDG_ASYNC_MESSAGE_REQUEST_CAP);
+    CHECK(mdg_async_message_request_pack(reqbuf, sizeof reqbuf, &req,
+                                         &out_len) == 0);
+    CHECK(out_len == need);
+    CHECK(mdg_async_message_request_pack(reqbuf, need - 1, &req,
+                                         &out_len) != 0);
+    memset(&rq, 0, sizeof rq);
+    CHECK(mdg_async_message_request_unpack(reqbuf, need, &rq) == 0);
+    CHECK(rq.msg_type == MDG_MESSAGE_TYPE_CHAT && rq.has_resource == 1 &&
+          rq.offline == 0 && rq.ts == 1767225600123LL);
+    CHECK_STR(rq.sender_bare, "alice@example.test");
+    CHECK_STR(rq.sender_full, "alice@example.test/r1");
+    CHECK_STR(rq.canonical_to, "bob@example.test");
+    CHECK_STR(rq.target_bare, "bob@example.test");
+    CHECK_STR(rq.body, "hello");
+    CHECK(rq.stanza_len == strlen(stanza) &&
+          memcmp(rq.stanza, stanza, strlen(stanza)) == 0);
+    mdg_async_message_request_free(&rq);
+    CHECK(mdg_async_message_request_unpack(reqbuf, need - 1, &rq) != 0);
+    CHECK(mdg_async_message_request_unpack(reqbuf, need + 1, &rq) != 0);
+    put_u32_le(reqbuf, 2);
+    CHECK(mdg_async_message_request_unpack(reqbuf, need, &rq) != 0);
+    put_u32_le(reqbuf, 1);
+    put_u32_le(reqbuf + 4, 9);
+    CHECK(mdg_async_message_request_unpack(reqbuf, need, &rq) != 0);
+    put_u32_le(reqbuf + 4, 1);
+    put_u32_le(reqbuf + 8, 2);
+    CHECK(mdg_async_message_request_unpack(reqbuf, need, &rq) != 0);
+    put_u32_le(reqbuf + 8, 1);
+    req.stanza_len = MDG_MESSAGE_XML_MAX + 1u;
+    CHECK(mdg_async_message_request_size(&req) == 0);
+    req.stanza_len = strlen(stanza);
+    req.sender_bare = (char *)"bad@";
+    CHECK(mdg_async_message_request_size(&req) == 0);
+    req.sender_bare = (char *)"alice@example.test";
+    {
+        char *bigbody = (char *)malloc(MDG_MESSAGE_XML_MAX + 2u);
+
+        CHECK(bigbody != NULL);
+        if (bigbody) {
+            memset(bigbody, 'b', MDG_MESSAGE_XML_MAX + 1u);
+            bigbody[MDG_MESSAGE_XML_MAX + 1u] = '\0';
+            req.body = bigbody;
+            CHECK(mdg_async_message_request_size(&req) == 0);
+            free(bigbody);
+            req.body = (char *)"hello";
+        }
+    }
+
+    memset(&resp, 0, sizeof resp);
+    resp.outcome = MDG_MESSAGE_ARCHIVE_OK;
+    resp.flags = MDG_ASYNC_MESSAGE_ARCHIVE_FLAG_WRITE_SENDER |
+                 MDG_ASYNC_MESSAGE_ARCHIVE_FLAG_WRITE_RECIPIENT |
+                 MDG_ASYNC_MESSAGE_ARCHIVE_FLAG_RECIPIENT_VISIBLE;
+    snprintf(resp.sender_uid, sizeof resp.sender_uid, "%s", "uid-sender");
+    snprintf(resp.recipient_uid, sizeof resp.recipient_uid, "%s", "uid-recv");
+    need = mdg_async_message_response_size(&resp);
+    CHECK(need == 16u + 14u + 12u);
+    CHECK(mdg_async_message_response_pack(respbuf, sizeof respbuf, &resp,
+                                          &out_len) == 0);
+    CHECK(out_len == need);
+    memset(&rp, 0, sizeof rp);
+    CHECK(mdg_async_message_response_unpack(respbuf, need, &rp) == 0);
+    CHECK(rp.outcome == MDG_MESSAGE_ARCHIVE_OK && rp.flags == resp.flags);
+    CHECK_STR(rp.sender_uid, "uid-sender");
+    CHECK_STR(rp.recipient_uid, "uid-recv");
+    CHECK(mdg_async_message_response_pack(respbuf, need - 1, &resp,
+                                          &out_len) != 0);
+    CHECK(mdg_async_message_response_unpack(respbuf, need - 1, &rp) != 0);
+    put_u32_le(respbuf, 2);
+    CHECK(mdg_async_message_response_unpack(respbuf, need, &rp) != 0);
+    put_u32_le(respbuf, 1);
+    put_u32_le(respbuf + 4, 99);
+    CHECK(mdg_async_message_response_unpack(respbuf, need, &rp) != 0);
+    put_u32_le(respbuf + 4, MDG_MESSAGE_ARCHIVE_OK);
+    put_u32_le(respbuf + 8, 0x10u);
+    CHECK(mdg_async_message_response_unpack(respbuf, need, &rp) != 0);
+    memset(&resp, 0, sizeof resp);
+    resp.outcome = MDG_MESSAGE_ARCHIVE_OK;
+    resp.flags = MDG_ASYNC_MESSAGE_ARCHIVE_FLAG_WRITE_RECIPIENT |
+                 MDG_ASYNC_MESSAGE_ARCHIVE_FLAG_RECIPIENT_VISIBLE |
+                 MDG_ASYNC_MESSAGE_ARCHIVE_FLAG_HIDDEN_OFFLINE;
+    CHECK(mdg_async_message_response_size(&resp) == 0);
+    resp.flags = MDG_ASYNC_MESSAGE_ARCHIVE_FLAG_WRITE_SENDER;
+    CHECK(mdg_async_message_response_size(&resp) == 0);
+    memset(&resp, 0, sizeof resp);
+    resp.outcome = MDG_MESSAGE_ARCHIVE_DUPLICATE;
+    need = mdg_async_message_response_size(&resp);
+    CHECK(need == 24u);
+    CHECK(mdg_async_message_response_pack(respbuf, sizeof respbuf, &resp,
+                                          &out_len) == 0);
+    CHECK(mdg_async_message_response_unpack(respbuf, out_len, &rp) == 0);
+    CHECK(rp.outcome == MDG_MESSAGE_ARCHIVE_DUPLICATE);
+
+    memset(&oreq, 0, sizeof oreq);
+    oreq.owner_bare = (char *)"bob@example.test";
+    oreq.max_items = 16;
+    oreq.max_bytes = 24576;
+    need = mdg_async_message_offline_request_size(&oreq);
+    CHECK(need > 16 && need <= MDG_ASYNC_MESSAGE_OFFLINE_REQUEST_CAP);
+    CHECK(mdg_async_message_offline_request_pack(
+              oreqbuf, sizeof oreqbuf, &oreq, &out_len) == 0);
+    CHECK(mdg_async_message_offline_request_unpack(oreqbuf, out_len, &orq) ==
+          0);
+    CHECK_STR(orq.owner_bare, "bob@example.test");
+    CHECK(orq.max_items == 16 && orq.max_bytes == 24576);
+    mdg_async_message_offline_request_free(&orq);
+    CHECK(mdg_async_message_offline_request_unpack(oreqbuf, out_len - 1,
+                                                   &orq) != 0);
+    oreq.max_items = 0;
+    CHECK(mdg_async_message_offline_request_size(&oreq) == 0);
+
+    memset(&page, 0, sizeof page);
+    page.complete = false;
+    page.count = 3;
+    page.items = (xmp_archived_message *)calloc(3, sizeof *page.items);
+    CHECK(page.items != NULL);
+    if (page.items) {
+        static const char *const visible_stanza =
+            "<message xmlns='jabber:client' from='alice@example.test/r1' "
+            "to='bob@example.test' type='chat' id='m1'><body>one</body>"
+            "<stanza-id xmlns='urn:xmpp:sid:0' id='u1' "
+            "by='bob@example.test'/></message>";
+        static const char *const hidden_stanza =
+            "<message xmlns='jabber:client' from='alice@example.test/r1' "
+            "to='bob@example.test' type='chat' id='m2'><body>two</body>"
+            "</message>";
+        memset(page.items[0].uid, 0, sizeof page.items[0].uid);
+        snprintf(page.items[0].uid, sizeof page.items[0].uid, "%s",
+                 "uid-visible");
+        page.items[0].ts = 1767225600000LL;
+        page.items[0].with_jid = dup_test_text("alice@example.test");
+        page.items[0].body = dup_test_text("one");
+        page.items[0].stanza.data = (uint8_t *)dup_test_text(visible_stanza);
+        page.items[0].stanza.len = strlen(visible_stanza);
+
+        snprintf(page.items[1].uid, sizeof page.items[1].uid, "%s",
+                 "uid-hidden");
+        page.items[1].ts = 1767225601000LL;
+        page.items[1].with_jid = NULL;
+        page.items[1].body = NULL;
+        page.items[1].stanza.data = (uint8_t *)dup_test_text(hidden_stanza);
+        page.items[1].stanza.len = strlen(hidden_stanza);
+
+        snprintf(page.items[2].uid, sizeof page.items[2].uid, "%s",
+                 "uid-redacted");
+        page.items[2].ts = 1767225602000LL;
+        page.items[2].with_jid = dup_test_text("alice@example.test");
+        page.items[2].body = NULL;
+        page.items[2].stanza.data = NULL;
+        page.items[2].stanza.len = 0;
+    }
+    oneed = mdg_async_message_offline_response_size(&page);
+    CHECK(oneed > 16 && oneed <= MDG_ASYNC_MESSAGE_OFFLINE_RESPONSE_CAP);
+    opagebuf = (unsigned char *)malloc(oneed);
+    CHECK(opagebuf != NULL);
+    if (opagebuf) {
+        CHECK(mdg_async_message_offline_response_pack(opagebuf, oneed, &page,
+                                                      &osize) == 0);
+        CHECK(osize == oneed);
+        memset(&decoded, 0, sizeof decoded);
+        CHECK(mdg_async_message_offline_response_unpack(opagebuf, oneed,
+                                                        &decoded) == 0);
+        CHECK(decoded.count == 3 && !decoded.complete &&
+              decoded.has_items);
+        CHECK_STR(decoded.items[0].uid, "uid-visible");
+        CHECK_STR(decoded.items[0].with_jid, "alice@example.test");
+        CHECK_STR(decoded.items[0].body, "one");
+        CHECK(decoded.items[1].with_jid == NULL &&
+              decoded.items[1].body == NULL);
+        CHECK(decoded.items[2].stanza.data == NULL &&
+              decoded.items[2].stanza.len == 0);
+        CHECK_STR(decoded.last_uid, "uid-redacted");
+        xmp_archive_page_free(&decoded);
+        CHECK(mdg_async_message_offline_response_unpack(opagebuf, oneed - 1,
+                                                        &decoded) != 0);
+        put_u32_le(opagebuf, 2);
+        CHECK(mdg_async_message_offline_response_unpack(opagebuf, oneed,
+                                                        &decoded) != 0);
+        put_u32_le(opagebuf, 1);
+        put_u32_le(opagebuf + 8, 0x4u);
+        CHECK(mdg_async_message_offline_response_unpack(opagebuf, oneed,
+                                                        &decoded) != 0);
+        free(opagebuf);
+    }
+    /* Max-size row fits; duplicate body+stanza exceeds the 64 KiB cap. */
+    if (page.items) {
+        unsigned char *big = (unsigned char *)malloc(MDG_MESSAGE_XML_MAX);
+        char *bigbody = (char *)malloc(MDG_MESSAGE_XML_MAX + 1u);
+
+        CHECK(big != NULL && bigbody != NULL);
+        if (big && bigbody) {
+            memset(big, 'x', MDG_MESSAGE_XML_MAX);
+            memset(bigbody, 'b', MDG_MESSAGE_XML_MAX);
+            bigbody[MDG_MESSAGE_XML_MAX] = '\0';
+            free(page.items[0].stanza.data);
+            free(page.items[0].body);
+            page.items[0].stanza.data = big;
+            page.items[0].stanza.len = MDG_MESSAGE_XML_MAX;
+            page.items[0].body = bigbody;
+            need = mdg_async_message_offline_response_size(&page);
+            CHECK(need > MDG_ASYNC_MESSAGE_OFFLINE_RESPONSE_CAP);
+            opagebuf = (unsigned char *)malloc(need);
+            CHECK(opagebuf != NULL);
+            if (opagebuf) {
+                CHECK(mdg_async_message_offline_response_pack(
+                          opagebuf, MDG_ASYNC_MESSAGE_OFFLINE_RESPONSE_CAP,
+                          &page, &osize) != 0);
+                free(opagebuf);
+            }
+        } else {
+            free(big);
+            free(bigbody);
+        }
+    }
+    if (page.items) {
+        for (i = 0; i < page.count; i++) {
+            free(page.items[i].with_jid);
+            free(page.items[i].body);
+            free(page.items[i].stanza.data);
+        }
+        free(page.items);
+    }
+}
+
+static void test_async_archive_parity(void)
+{
+    /* Online archived visible message: exact output bytes except random UID,
+     * wire copy equals stored recipient blob, sender/recipient rows present. */
+    {
+        fixture fs;
+        fixture fa;
+        mdg_out sout;
+        mdg_out aout;
+        xmp_archive_page pa;
+        xmp_archive_page pb;
+        char *masked_s;
+        char *masked_a;
+        char suid[64];
+        char auid[64];
+        int submitted = 0;
+        int handled = 0;
+        static const char *const xml =
+            "<message to='bob@example.test' type='chat' id='p1'>"
+            "<body>hello</body>"
+            "<stanza-id xmlns='urn:xmpp:sid:0' id='spoof'"
+            " by='bob@example.test'/></message>";
+
+        memset(suid, 0, sizeof suid);
+        memset(auid, 0, sizeof auid);
+        fixture_init(&fs);
+        if (!fs.store || !fs.auth || !fs.reg) {
+            fixture_destroy(&fs);
+            return;
+        }
+        make_available(&fs, fs.alice_r1, 0);
+        make_available(&fs, fs.bob_r1, 0);
+        CHECK(message_handle_xml(&fs, fs.alice_r1, xml, &sout) == 0);
+        CHECK(sout.count == 1);
+        fixture_async_init(&fa);
+        if (!fa.async) {
+            mdg_out_free(&sout);
+            fixture_destroy(&fs);
+            fixture_destroy(&fa);
+            return;
+        }
+        make_available(&fa, fa.alice_r1, 0);
+        make_available(&fa, fa.bob_r1, 0);
+        CHECK(message_async_xml(&fa, fa.alice_r1, xml, &aout, &submitted,
+                                &handled) == 0);
+        CHECK(handled == 1 && submitted == 1 && aout.count == 0);
+        mdg_out_free(&aout);
+        CHECK(msg_async_wait_clear(&fa, 4000) == 1);
+        CHECK(fa.delivered_count == 1);
+        if (sout.count == 1 && fa.delivered_count == 1) {
+            size_t slen = 0;
+            char *sxml = serialize_item_bytes(&sout.items[0], &slen);
+            char *sxml_nul;
+
+            CHECK(sxml != NULL);
+            if (sxml) {
+                sxml_nul = (char *)malloc(slen + 1u);
+                CHECK(sxml_nul != NULL);
+                if (sxml_nul) {
+                    memcpy(sxml_nul, sxml, slen);
+                    sxml_nul[slen] = '\0';
+                    masked_s = mask_message_uid(sxml_nul, suid, sizeof suid);
+                    masked_a = mask_message_uid(fa.delivered_xml[0], auid,
+                                               sizeof auid);
+                    CHECK(masked_s != NULL && masked_a != NULL);
+                    if (masked_s && masked_a) {
+                        CHECK(strcmp(masked_s, masked_a) == 0);
+                    }
+                    free(masked_s);
+                    free(masked_a);
+                    free(sxml_nul);
+                }
+                free(sxml);
+            }
+        }
+        mdg_out_free(&sout);
+        CHECK(archive_rows(&fs.messages, "alice@example.test", &pa) == 1);
+        CHECK(archive_rows(&fs.messages, "bob@example.test", &pb) == 1);
+        xmp_archive_page_free(&pa);
+        xmp_archive_page_free(&pb);
+        CHECK(archive_rows(&fa.messages, "alice@example.test", &pa) == 1);
+        CHECK(archive_rows(&fa.messages, "bob@example.test", &pb) == 1);
+        if (pb.count == 1) {
+            CHECK(delivered_blob_matches_row(
+                fa.delivered_xml[0], &pb.items[0]));
+            CHECK_STR(auid, pb.items[0].uid);
+        }
+        xmp_archive_page_free(&pa);
+        xmp_archive_page_free(&pb);
+        fixture_destroy(&fa);
+        fixture_destroy(&fs);
+    }
+
+    /* Offline decision: no delivery, rows stored offline on both sides. */
+    {
+        fixture fs;
+        fixture fa;
+        mdg_out sout;
+        mdg_out aout;
+        xmp_archive_page pa;
+        xmp_archive_page pb;
+        int submitted = 0;
+        int handled = 0;
+        static const char *const xml =
+            "<message to='bob@example.test' type='chat' id='p2'>"
+            "<body>offline</body></message>";
+
+        fixture_init(&fs);
+        if (!fs.store || !fs.auth || !fs.reg) {
+            fixture_destroy(&fs);
+            return;
+        }
+        make_available(&fs, fs.alice_r1, 0);
+        CHECK(message_handle_xml(&fs, fs.alice_r1, xml, &sout) == 0);
+        CHECK(sout.count == 0);
+        mdg_out_free(&sout);
+        fixture_async_init(&fa);
+        if (!fa.async) {
+            fixture_destroy(&fs);
+            fixture_destroy(&fa);
+            return;
+        }
+        make_available(&fa, fa.alice_r1, 0);
+        CHECK(message_async_xml(&fa, fa.alice_r1, xml, &aout, &submitted,
+                                &handled) == 0);
+        CHECK(handled == 1 && submitted == 1 && aout.count == 0);
+        mdg_out_free(&aout);
+        CHECK(msg_async_wait_clear(&fa, 4000) == 1);
+        CHECK(fa.delivered_count == 0);
+        CHECK(archive_rows(&fs.messages, "alice@example.test", &pa) == 1);
+        CHECK(archive_rows(&fs.messages, "bob@example.test", &pb) == 1);
+        xmp_archive_page_free(&pa);
+        xmp_archive_page_free(&pb);
+        pa.count = 0;
+        pb.count = 0;
+        memset(&pa, 0, sizeof pa);
+        memset(&pb, 0, sizeof pb);
+        CHECK(archive_rows(&fa.messages, "alice@example.test", &pa) == 1);
+        CHECK(archive_rows(&fa.messages, "bob@example.test", &pb) == 1);
+        CHECK(pending_offline_count(&fs, "bob@example.test") == 1);
+        CHECK(pending_offline_count(&fa, "bob@example.test") == 1);
+        xmp_archive_page_free(&pa);
+        xmp_archive_page_free(&pb);
+        fixture_destroy(&fa);
+        fixture_destroy(&fs);
+    }
+
+    /* Denied online both owners: plain delivery, no rows, no stanza-id. */
+    {
+        fixture fs;
+        fixture fa;
+        mdg_out sout;
+        mdg_out aout;
+        char *sxml;
+        xmp_archive_page pg;
+        int submitted = 0;
+        int handled = 0;
+        static const char *const xml =
+            "<message to='bob@example.test' type='chat' id='p3'>"
+            "<body>denied</body></message>";
+
+        fixture_init(&fs);
+        if (!fs.store || !fs.auth || !fs.reg) {
+            fixture_destroy(&fs);
+            return;
+        }
+        make_available(&fs, fs.alice_r1, 0);
+        make_available(&fs, fs.bob_r1, 0);
+        CHECK(set_prefs(&fs, "alice@example.test", XMP_MAM_DEFAULT_NEVER,
+                        NULL, 0, NULL, 0) == 0);
+        CHECK(set_prefs(&fs, "bob@example.test", XMP_MAM_DEFAULT_NEVER, NULL,
+                        0, NULL, 0) == 0);
+        CHECK(message_handle_xml(&fs, fs.alice_r1, xml, &sout) == 0);
+        CHECK(sout.count == 1);
+        fixture_async_init(&fa);
+        if (!fa.async) {
+            mdg_out_free(&sout);
+            fixture_destroy(&fs);
+            fixture_destroy(&fa);
+            return;
+        }
+        make_available(&fa, fa.alice_r1, 0);
+        make_available(&fa, fa.bob_r1, 0);
+        CHECK(set_prefs(&fa, "alice@example.test", XMP_MAM_DEFAULT_NEVER,
+                        NULL, 0, NULL, 0) == 0);
+        CHECK(set_prefs(&fa, "bob@example.test", XMP_MAM_DEFAULT_NEVER, NULL,
+                        0, NULL, 0) == 0);
+        CHECK(message_async_xml(&fa, fa.alice_r1, xml, &aout, &submitted,
+                                &handled) == 0);
+        CHECK(handled == 1 && submitted == 1 && aout.count == 0);
+        mdg_out_free(&aout);
+        CHECK(msg_async_wait_clear(&fa, 4000) == 1);
+        CHECK(fa.delivered_count == 1);
+        sxml = sout.count == 1 ? serialize_item_bytes(&sout.items[0], NULL)
+                               : NULL;
+        CHECK(sxml != NULL && fa.delivered_xml[0] != NULL);
+        if (sxml && fa.delivered_xml[0]) {
+            CHECK(strcmp(sxml, fa.delivered_xml[0]) == 0);
+            CHECK(strstr(fa.delivered_xml[0], "stanza-id") == NULL);
+        }
+        free(sxml);
+        mdg_out_free(&sout);
+        CHECK(archive_rows(&fa.messages, "alice@example.test", &pg) == 0);
+        CHECK(archive_rows(&fa.messages, "bob@example.test", &pg) == 0);
+        xmp_archive_page_free(&pg);
+        fixture_destroy(&fa);
+        fixture_destroy(&fs);
+    }
+
+    /* Denied offline recipient: hidden pending row, no delivery now, later
+     * offline step delivers without stanza-id. */
+    {
+        fixture fs;
+        fixture fa;
+        mdg_out sout;
+        mdg_out aout;
+        mdg_out offout;
+        xmp_archive_page pg;
+        int has_more = 1;
+        int submitted = 0;
+        int handled = 0;
+        static const char *const xml =
+            "<message to='bob@example.test' type='chat' id='p4'>"
+            "<body>hidden</body></message>";
+
+        fixture_init(&fs);
+        if (!fs.store || !fs.auth || !fs.reg) {
+            fixture_destroy(&fs);
+            return;
+        }
+        make_available(&fs, fs.alice_r1, 0);
+        CHECK(set_prefs(&fs, "bob@example.test", XMP_MAM_DEFAULT_NEVER, NULL,
+                        0, NULL, 0) == 0);
+        CHECK(message_handle_xml(&fs, fs.alice_r1, xml, &sout) == 0);
+        CHECK(sout.count == 0);
+        mdg_out_free(&sout);
+        fixture_async_init(&fa);
+        if (!fa.async) {
+            fixture_destroy(&fs);
+            fixture_destroy(&fa);
+            return;
+        }
+        make_available(&fa, fa.alice_r1, 0);
+        CHECK(set_prefs(&fa, "bob@example.test", XMP_MAM_DEFAULT_NEVER, NULL,
+                        0, NULL, 0) == 0);
+        CHECK(message_async_xml(&fa, fa.alice_r1, xml, &aout, &submitted,
+                                &handled) == 0);
+        CHECK(handled == 1 && submitted == 1 && aout.count == 0);
+        mdg_out_free(&aout);
+        CHECK(msg_async_wait_clear(&fa, 4000) == 1);
+        CHECK(fa.delivered_count == 0);
+        CHECK(archive_rows(&fa.messages, "bob@example.test", &pg) == 0);
+        xmp_archive_page_free(&pg);
+        CHECK(pending_offline_count(&fa, "bob@example.test") == 1);
+        memset(&offout, 0, sizeof offout);
+        CHECK(mdg_message_offline_step(&fa.messages, fa.bob_r1, 16, 100000,
+                                       &offout, &has_more) == 0);
+        CHECK(has_more == 0 && offout.count == 1);
+        if (offout.count == 1) {
+            char *xml_out = serialize_item_bytes(&offout.items[0], NULL);
+
+            CHECK(xml_out != NULL);
+            if (xml_out) {
+                sp_node *t = NULL;
+
+                CHECK(parse_owned_xml(xml_out, &t) == 0 && t != NULL);
+                if (t) {
+                    CHECK(stanza_id_count(t) == 0);
+                    CHECK_STR(child_text(t, "body"), "hidden");
+                    CHECK(mdg_sp_attr(t, "id") &&
+                          strcmp(mdg_sp_attr(t, "id"), "p4") == 0);
+                    CHECK(mdg_sp_child(t, "urn:xmpp:delay", "delay") != NULL);
+                }
+                mdg_sp_free(t);
+                free(xml_out);
+            }
+        }
+        mdg_out_free(&offout);
+        fixture_destroy(&fa);
+        fixture_destroy(&fs);
+    }
+}
+
+typedef struct {
+    mdg_message_async_ctx ctx;
+    int free_calls;
+} msg_ctx_track;
+
+static void msg_ctx_track_free(void *vp)
+{
+    msg_ctx_track *t = (msg_ctx_track *)vp;
+
+    if (t) {
+        t->free_calls++;
+    }
+}
+
+static void test_async_archive_errors_and_duplicate(void)
+{
+    fixture f;
+    mdg_out aout;
+    sp_node *root = NULL;
+    int submitted = 0;
+    int handled = 0;
+    char gate[MDG_TEST_PATH_MAX + 32];
+    char release[MDG_TEST_PATH_MAX + 64];
+    char fail[MDG_TEST_PATH_MAX + 64];
+    static const char *const xml =
+        "<message to='bob@example.test' type='chat' id='e1'>"
+        "<body>fail</body></message>";
+
+    fixture_async_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.alice_r1, 0);
+    make_available(&f, f.bob_r1, 0);
+
+    snprintf(gate, sizeof gate, "%s/message_archive_gate", f.dir);
+    snprintf(release, sizeof release, "%s.release", gate);
+    snprintf(fail, sizeof fail, "%s.fail", gate);
+    CHECK(mdg_test_write_file(release, "1") == 0);
+    CHECK(mdg_test_write_file(fail, "1") == 0);
+    set_msg_env("MDG_TEST_ASYNC_GATE", gate);
+    set_msg_env("MDG_TEST_ASYNC_GATE_OP", "message_archive");
+    CHECK(message_async_xml(&f, f.alice_r1, xml, &aout, &submitted,
+                            &handled) == 0);
+    CHECK(handled == 1 && submitted == 1 && aout.count == 0);
+    mdg_out_free(&aout);
+    CHECK(msg_async_wait_clear(&f, 4000) == 1);
+    set_msg_env("MDG_TEST_ASYNC_GATE", NULL);
+    set_msg_env("MDG_TEST_ASYNC_GATE_OP", NULL);
+    CHECK(f.delivered_count == 1);
+    CHECK(f.delivered_conn[0] == f.alice_r1->conn);
+    if (f.delivered_xml[0]) {
+        sp_node *t = NULL;
+
+        CHECK(parse_owned_xml(f.delivered_xml[0], &t) == 0 && t != NULL);
+        if (t) {
+            const sp_node *e;
+
+            CHECK_STR(mdg_sp_attr(t, "type"), "error");
+            CHECK_STR(mdg_sp_attr(t, "id"), "e1");
+            CHECK_STR(mdg_sp_attr(t, "from"), "bob@example.test");
+            CHECK_STR(mdg_sp_attr(t, "to"), "alice@example.test/r1");
+            e = mdg_sp_child(t, "jabber:client", "error");
+            CHECK(e != NULL);
+            if (e) {
+                CHECK_STR(mdg_sp_attr(e, "type"), "wait");
+                CHECK(mdg_sp_child(e, "urn:ietf:params:xml:ns:xmpp-stanzas",
+                                   "internal-server-error") != NULL);
+            }
+            mdg_sp_free(t);
+        }
+    }
+    {
+        xmp_archive_page pg;
+
+        CHECK(archive_rows(&f.messages, "alice@example.test", &pg) == 0);
+        CHECK(archive_rows(&f.messages, "bob@example.test", &pg) == 0);
+        xmp_archive_page_free(&pg);
+    }
+    msg_clear_delivered(&f);
+
+    /* Duplicate outcome completion maps to wait/internal; duplicate token is
+     * ignored and the op_ctx is freed once. */
+    {
+        mdg_async_message_response resp;
+        unsigned char payload[64];
+        size_t plen = 0;
+        msg_ctx_track track;
+        mdg_async_key key;
+        uint64_t token;
+        static const char *const dup_xml =
+            "<message to='bob@example.test' type='chat' id='e2'>"
+            "<body>dup</body></message>";
+
+        CHECK(parse_owned_xml(dup_xml, &root) == 0 && root != NULL);
+        memset(&resp, 0, sizeof resp);
+        resp.outcome = MDG_MESSAGE_ARCHIVE_DUPLICATE;
+        CHECK(mdg_async_message_response_pack(payload, sizeof payload, &resp,
+                                              &plen) == 0);
+        memset(&track, 0, sizeof track);
+        snprintf(track.ctx.sender_bare, sizeof track.ctx.sender_bare, "%s",
+                 "alice@example.test");
+        snprintf(track.ctx.sender_full, sizeof track.ctx.sender_full, "%s",
+                 "alice@example.test/r1");
+        snprintf(track.ctx.canonical_to, sizeof track.ctx.canonical_to, "%s",
+                 "bob@example.test");
+        snprintf(track.ctx.target_bare, sizeof track.ctx.target_bare, "%s",
+                 "bob@example.test");
+        track.ctx.msg_type = MDG_MESSAGE_TYPE_CHAT;
+        memset(&key, 0, sizeof key);
+        key.kind = MDG_ASYNC_KEY_ACCOUNT;
+        key.len = 18;
+        memcpy(key.value, "alice@example.test", 19);
+        token = mdg_async_test_add_pending(
+            f.async, &mdg_async_desc_message_archive,
+            msg_conn_id(f.alice_r1->conn), f.alice_r1->serial,
+            f.alice_r1->bare, f.alice_r1->full, root, &key, 1, &track,
+            msg_ctx_track_free);
+        CHECK(token != 0);
+        mdg_async_test_complete(f.async, token, XMP_OK, NULL, payload, plen);
+        CHECK(track.free_calls == 1);
+        CHECK(f.delivered_count == 1);
+        CHECK(f.delivered_conn[0] == f.alice_r1->conn);
+        CHECK(f.delivered_xml[0] &&
+              strstr(f.delivered_xml[0], "internal-server-error") != NULL);
+        mdg_async_test_complete(f.async, token, XMP_OK, NULL, payload, plen);
+        CHECK(track.free_calls == 1);
+        CHECK(f.delivered_count == 1);
+        CHECK(mdg_async_pending_count(f.async) == 0);
+        mdg_sp_free(root);
+        root = NULL;
+    }
+    fixture_destroy(&f);
+}
+
+static void test_async_archive_timeout_late_and_detach(void)
+{
+    fixture f;
+    mdg_out aout;
+    int submitted = 0;
+    int handled = 0;
+    char gate[MDG_TEST_PATH_MAX + 32];
+    char reached[MDG_TEST_PATH_MAX + 64];
+    char release[MDG_TEST_PATH_MAX + 64];
+    static const char *const late_xml =
+        "<message to='bob@example.test' type='chat' id='late1'>"
+        "<body>late</body></message>";
+    static const char *const det_xml =
+        "<message to='bob@example.test' type='chat' id='det1'>"
+        "<body>detached</body></message>";
+
+    fixture_async_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    make_available(&f, f.alice_r1, 0);
+    make_available(&f, f.bob_r1, 0);
+    snprintf(gate, sizeof gate, "%s/message_late_gate", f.dir);
+    snprintf(reached, sizeof reached, "%s.reached", gate);
+    snprintf(release, sizeof release, "%s.release", gate);
+    set_msg_env("MDG_TEST_ASYNC_GATE", gate);
+    set_msg_env("MDG_TEST_ASYNC_GATE_OP", "message_archive");
+    CHECK(message_async_xml(&f, f.alice_r1, late_xml, &aout, &submitted,
+                            &handled) == 0);
+    CHECK(handled == 1 && submitted == 1 && aout.count == 0);
+    mdg_out_free(&aout);
+    CHECK(msg_wait_path(reached, 3000) == 1);
+    mdg_async_test_set_timeout_ms(f.async, 5000);
+    mdg_async_test_expire_pending(f.async);
+    mdg_async_poll(f.async);
+    CHECK(f.delivered_count == 1);
+    CHECK(f.delivered_conn[0] == f.alice_r1->conn);
+    CHECK(f.delivered_xml[0] &&
+          strstr(f.delivered_xml[0], "internal-server-error") != NULL);
+    CHECK(mdg_test_write_file(release, "1") == 0);
+    CHECK(msg_async_wait_clear(&f, 4000) == 1);
+    set_msg_env("MDG_TEST_ASYNC_GATE", NULL);
+    set_msg_env("MDG_TEST_ASYNC_GATE_OP", NULL);
+    CHECK(f.delivered_count == 2);
+    CHECK(f.delivered_conn[1] == f.bob_r1->conn);
+    {
+        xmp_archive_page pa;
+        xmp_archive_page pb;
+
+        CHECK(archive_rows(&f.messages, "alice@example.test", &pa) == 1);
+        CHECK(archive_rows(&f.messages, "bob@example.test", &pb) == 1);
+        if (f.delivered_xml[1] && pb.count == 1) {
+            CHECK(delivered_blob_matches_row(f.delivered_xml[1],
+                                             &pb.items[0]));
+        }
+        xmp_archive_page_free(&pa);
+        xmp_archive_page_free(&pb);
+    }
+    msg_clear_delivered(&f);
+
+    /* Detached initiator: target still receives post-commit output, old
+     * initiator gets no reply/error. */
+    {
+        char gate2[MDG_TEST_PATH_MAX + 32];
+        char reached2[MDG_TEST_PATH_MAX + 64];
+        char release2[MDG_TEST_PATH_MAX + 64];
+
+        snprintf(gate2, sizeof gate2, "%s/message_det_gate", f.dir);
+        snprintf(reached2, sizeof reached2, "%s.reached", gate2);
+        snprintf(release2, sizeof release2, "%s.release", gate2);
+        set_msg_env("MDG_TEST_ASYNC_GATE", gate2);
+        set_msg_env("MDG_TEST_ASYNC_GATE_OP", "message_archive");
+        CHECK(message_async_xml(&f, f.alice_r1, det_xml, &aout, &submitted,
+                                &handled) == 0);
+        CHECK(handled == 1 && submitted == 1 && aout.count == 0);
+        mdg_out_free(&aout);
+        CHECK(msg_wait_path(reached2, 3000) == 1);
+        mdg_async_conn_dropped(f.async, msg_conn_id(f.alice_r1->conn));
+        CHECK(mdg_test_write_file(release2, "1") == 0);
+        CHECK(msg_async_wait_clear(&f, 4000) == 1);
+        set_msg_env("MDG_TEST_ASYNC_GATE", NULL);
+        set_msg_env("MDG_TEST_ASYNC_GATE_OP", NULL);
+        CHECK(f.delivered_count == 1);
+        CHECK(f.delivered_conn[0] == f.bob_r1->conn);
+    }
+    fixture_destroy(&f);
+}
+
+static void test_async_offline_take_basic_and_rollback(void)
+{
+    /* Commit-before-build with hidden/corrupt/redacted rows, has_more. */
+    {
+        fixture f;
+        char uid1[XMP_UID_BUF];
+        char uid2[XMP_UID_BUF];
+        char uidh[XMP_UID_BUF];
+        static const char *const s1 =
+            "<message xmlns='jabber:client' from='alice@example.test/r1'"
+            " to='bob@example.test' type='chat' id='m1'><body>one</body>"
+            "<stanza-id xmlns='urn:xmpp:sid:0' id='u1'"
+            " by='bob@example.test'/></message>";
+        static const char *const sh =
+            "<message xmlns='jabber:client' from='alice@example.test/r1'"
+            " to='bob@example.test' type='chat' id='mh'><body>hidden</body>"
+            "</message>";
+        static const char *const s2 =
+            "<message xmlns='jabber:client' from='alice@example.test/r1'"
+            " to='bob@example.test' type='chat' id='m2'><body>two</body>"
+            "<stanza-id xmlns='urn:xmpp:sid:0' id='u2'"
+            " by='bob@example.test'/></message>";
+        static const char *const bad = "not-xml";
+
+        fixture_async_init(&f);
+        if (!f.async) {
+            fixture_destroy(&f);
+            return;
+        }
+        CHECK(append_offline_row_ex(&f, "bob@example.test",
+                                    "alice@example.test", 1767225600000LL,
+                                    (const unsigned char *)s1, strlen(s1),
+                                    "one", 0, uid1) == 0);
+        CHECK(append_offline_row_ex(&f, "bob@example.test",
+                                    "alice@example.test", 1767225601000LL,
+                                    (const unsigned char *)sh, strlen(sh),
+                                    "hidden", 1, uidh) == 0);
+        CHECK(append_offline_row_ex(&f, "bob@example.test",
+                                    "alice@example.test", 1767225602000LL,
+                                    (const unsigned char *)bad, strlen(bad),
+                                    "bad", 0, NULL) == 0);
+        CHECK(append_offline_row_ex(&f, "bob@example.test",
+                                    "alice@example.test", 1767225603000LL,
+                                    (const unsigned char *)s2, strlen(s2),
+                                    "two", 0, uid2) == 0);
+        CHECK(append_offline_row_ex(&f, "bob@example.test",
+                                    "alice@example.test", 1767225604000LL,
+                                    NULL, 0, NULL, 0, NULL) == 0);
+        CHECK(mdg_message_async_offline_take(
+                  f.async, msg_conn_id(f.bob_r1->conn), f.bob_r1, 16,
+                  100000) == 1);
+        CHECK(msg_async_wait_clear(&f, 4000) == 1);
+        CHECK(f.offline_updates == 1 && f.offline_last_has_more == 0);
+        CHECK(f.delivered_count == 3);
+        CHECK(pending_offline_count(&f, "bob@example.test") == 0);
+        if (f.delivered_count == 3) {
+            sp_node *t = NULL;
+
+            CHECK(parse_owned_xml(f.delivered_xml[0], &t) == 0 && t != NULL);
+            if (t) {
+                const char *sid = NULL;
+                const char *by = NULL;
+
+                CHECK_STR(mdg_sp_attr(t, "id"), "m1");
+                CHECK(stanza_id_of(t, &sid, &by) == 1);
+                CHECK_STR(sid, "u1");
+                CHECK_STR(by, "bob@example.test");
+                CHECK(mdg_sp_child(t, "urn:xmpp:delay", "delay") != NULL);
+            }
+            mdg_sp_free(t);
+            t = NULL;
+            CHECK(parse_owned_xml(f.delivered_xml[1], &t) == 0 && t != NULL);
+            if (t) {
+                CHECK_STR(mdg_sp_attr(t, "id"), "mh");
+                CHECK(stanza_id_count(t) == 0);
+                CHECK(mdg_sp_child(t, "urn:xmpp:delay", "delay") != NULL);
+            }
+            mdg_sp_free(t);
+            t = NULL;
+            CHECK(parse_owned_xml(f.delivered_xml[2], &t) == 0 && t != NULL);
+            if (t) {
+                const char *sid = NULL;
+
+                CHECK_STR(mdg_sp_attr(t, "id"), "m2");
+                CHECK(stanza_id_of(t, &sid, NULL) == 1);
+                CHECK_STR(sid, "u2");
+            }
+            mdg_sp_free(t);
+        }
+        CHECK(f.delivered_conn[0] == f.bob_r1->conn);
+        fixture_destroy(&f);
+    }
+
+    /* has_more across two batches. */
+    {
+        fixture f;
+        static const char *const sx =
+            "<message xmlns='jabber:client' from='alice@example.test/r1'"
+            " to='bob@example.test' type='chat' id='%s'><body>x</body>"
+            "</message>";
+        int i;
+
+        fixture_async_init(&f);
+        if (!f.async) {
+            fixture_destroy(&f);
+            return;
+        }
+        for (i = 0; i < 3; i++) {
+            char buf[256];
+
+            snprintf(buf, sizeof buf, sx, i == 0 ? "a" : i == 1 ? "b" : "c");
+            CHECK(append_offline_row_ex(&f, "bob@example.test",
+                                        "alice@example.test",
+                                        1767225600000LL + i * 1000,
+                                        (const unsigned char *)buf,
+                                        strlen(buf), "x", 0, NULL) == 0);
+        }
+        CHECK(mdg_message_async_offline_take(
+                  f.async, msg_conn_id(f.bob_r1->conn), f.bob_r1, 2,
+                  100000) == 1);
+        CHECK(msg_async_wait_clear(&f, 4000) == 1);
+        CHECK(f.delivered_count == 2);
+        CHECK(f.offline_updates == 1 && f.offline_last_has_more == 1);
+        CHECK(pending_offline_count(&f, "bob@example.test") == 1);
+        CHECK(mdg_message_async_offline_take(
+                  f.async, msg_conn_id(f.bob_r1->conn), f.bob_r1, 2,
+                  100000) == 1);
+        CHECK(msg_async_wait_clear(&f, 4000) == 1);
+        CHECK(f.delivered_count == 3);
+        CHECK(f.offline_updates == 2 && f.offline_last_has_more == 0);
+        CHECK(pending_offline_count(&f, "bob@example.test") == 0);
+        fixture_destroy(&f);
+    }
+
+    /* Gate rollback leaves rows pending for a later take. */
+    {
+        fixture f;
+        mdg_out out;
+        int has_more = 1;
+        char gate[MDG_TEST_PATH_MAX + 32];
+        char release[MDG_TEST_PATH_MAX + 64];
+        char fail[MDG_TEST_PATH_MAX + 64];
+        static const char *const sx =
+            "<message xmlns='jabber:client' from='alice@example.test/r1'"
+            " to='bob@example.test' type='chat' id='rb'><body>x</body>"
+            "</message>";
+
+        fixture_async_init(&f);
+        if (!f.async) {
+            fixture_destroy(&f);
+            return;
+        }
+        CHECK(append_offline_row_ex(&f, "bob@example.test",
+                                    "alice@example.test", 1767225600000LL,
+                                    (const unsigned char *)sx, strlen(sx),
+                                    "x", 0, NULL) == 0);
+        CHECK(append_offline_row_ex(&f, "bob@example.test",
+                                    "alice@example.test", 1767225601000LL,
+                                    (const unsigned char *)sx, strlen(sx),
+                                    "x", 0, NULL) == 0);
+        snprintf(gate, sizeof gate, "%s/offline_take_fail", f.dir);
+        snprintf(release, sizeof release, "%s.release", gate);
+        snprintf(fail, sizeof fail, "%s.fail", gate);
+        CHECK(mdg_test_write_file(release, "1") == 0);
+        CHECK(mdg_test_write_file(fail, "1") == 0);
+        set_msg_env("MDG_TEST_ASYNC_GATE", gate);
+        set_msg_env("MDG_TEST_ASYNC_GATE_OP", "message_offline_take");
+        CHECK(mdg_message_async_offline_take(
+                  f.async, msg_conn_id(f.bob_r1->conn), f.bob_r1, 16,
+                  100000) == 1);
+        CHECK(msg_async_wait_clear(&f, 4000) == 1);
+        set_msg_env("MDG_TEST_ASYNC_GATE", NULL);
+        set_msg_env("MDG_TEST_ASYNC_GATE_OP", NULL);
+        CHECK(f.delivered_count == 0);
+        CHECK(f.offline_updates == 1 && f.offline_last_has_more == 0);
+        CHECK(pending_offline_count(&f, "bob@example.test") == 2);
+        memset(&out, 0, sizeof out);
+        CHECK(mdg_message_offline_step(&f.messages, f.bob_r1, 16, 100000,
+                                       &out, &has_more) == 0);
+        CHECK(out.count == 2 && has_more == 0);
+        mdg_out_free(&out);
+        fixture_destroy(&f);
+    }
+
+    /* Over-cap page response rolls back before claim. */
+    {
+        fixture f;
+        unsigned char *big = (unsigned char *)malloc(40000);
+        char *bigbody = (char *)malloc(30001);
+
+        CHECK(big != NULL && bigbody != NULL);
+        if (!big || !bigbody) {
+            free(big);
+            free(bigbody);
+            return;
+        }
+        memset(big, 'x', 40000);
+        memset(bigbody, 'b', 30000);
+        bigbody[30000] = '\0';
+        fixture_async_init(&f);
+        if (!f.async) {
+            free(big);
+            free(bigbody);
+            fixture_destroy(&f);
+            return;
+        }
+        CHECK(append_offline_row_ex(&f, "bob@example.test",
+                                    "alice@example.test", 1767225600000LL,
+                                    big, 40000, bigbody, 0, NULL) == 0);
+        CHECK(mdg_message_async_offline_take(
+                  f.async, msg_conn_id(f.bob_r1->conn), f.bob_r1, 16,
+                  100000) == 1);
+        CHECK(msg_async_wait_clear(&f, 4000) == 1);
+        CHECK(f.delivered_count == 0);
+        CHECK(f.offline_updates == 1 && f.offline_last_has_more == 0);
+        CHECK(pending_offline_count(&f, "bob@example.test") == 1);
+        free(big);
+        free(bigbody);
+        fixture_destroy(&f);
+    }
+}
+
+static void test_async_offline_take_no_timeout_and_detach(void)
+{
+    fixture f;
+    char gate[MDG_TEST_PATH_MAX + 32];
+    char reached[MDG_TEST_PATH_MAX + 64];
+    char release[MDG_TEST_PATH_MAX + 64];
+    static const char *const sx =
+        "<message xmlns='jabber:client' from='alice@example.test/r1'"
+        " to='bob@example.test' type='chat' id='nt'><body>x</body>"
+        "</message>";
+
+    fixture_async_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    CHECK(append_offline_row_ex(&f, "bob@example.test",
+                                "alice@example.test", 1767225600000LL,
+                                (const unsigned char *)sx, strlen(sx), "x", 0,
+                                NULL) == 0);
+    CHECK(append_offline_row_ex(&f, "bob@example.test",
+                                "alice@example.test", 1767225601000LL,
+                                (const unsigned char *)sx, strlen(sx), "x", 0,
+                                NULL) == 0);
+    snprintf(gate, sizeof gate, "%s/offline_take_hold", f.dir);
+    snprintf(reached, sizeof reached, "%s.reached", gate);
+    snprintf(release, sizeof release, "%s.release", gate);
+    set_msg_env("MDG_TEST_ASYNC_GATE", gate);
+    set_msg_env("MDG_TEST_ASYNC_GATE_OP", "message_offline_take");
+    mdg_async_test_set_timeout_ms(f.async, 5);
+    CHECK(mdg_message_async_offline_take(
+              f.async, msg_conn_id(f.bob_r1->conn), f.bob_r1, 16,
+              100000) == 1);
+    CHECK(msg_wait_path(reached, 3000) == 1);
+    CHECK(f.delivered_count == 0);
+    mdg_async_test_expire_pending(f.async);
+    mdg_thread_sleep_ms(20);
+    mdg_async_poll(f.async);
+    CHECK(f.delivered_count == 0);
+    CHECK(f.offline_updates == 0);
+    CHECK(mdg_async_pending_count(f.async) == 1);
+    mdg_async_conn_dropped(f.async, msg_conn_id(f.bob_r1->conn));
+    CHECK(mdg_test_write_file(release, "1") == 0);
+    CHECK(msg_async_wait_clear(&f, 4000) == 1);
+    set_msg_env("MDG_TEST_ASYNC_GATE", NULL);
+    set_msg_env("MDG_TEST_ASYNC_GATE_OP", NULL);
+    CHECK(f.delivered_count == 0);
+    CHECK(f.offline_updates == 1 && f.offline_last_has_more == 0);
+    CHECK(pending_offline_count(&f, "bob@example.test") == 0);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
+    if (xp_io_global_init() != 0) {
+        fprintf(stderr, "mdg_message: platform init failed\n");
+        return 1;
+    }
     test_validation_and_errors();
     test_routing_bare_priorities();
     test_routing_full_jid();
@@ -3849,6 +5355,13 @@ int main(void)
     test_prefs_offline_denied_hidden();
     test_prefs_self_message_online_and_offline();
     test_prefs_self_never_full_target();
+    test_async_message_codecs();
+    test_async_archive_parity();
+    test_async_archive_errors_and_duplicate();
+    test_async_archive_timeout_late_and_detach();
+    test_async_offline_take_basic_and_rollback();
+    test_async_offline_take_no_timeout_and_detach();
+    xp_io_global_cleanup();
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

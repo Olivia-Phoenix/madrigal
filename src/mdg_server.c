@@ -21,6 +21,7 @@
 #include "mdg_mam.h"
 #include "mdg_mam_async.h"
 #include "mdg_message.h"
+#include "mdg_message_async.h"
 #include "mdg_presence_async.h"
 #include "mdg_muc.h"
 #include "mdg_presence.h"
@@ -1262,20 +1263,16 @@ static int mdg_server_worker_session_available(mdg_server *srv,
     return avail && prio >= 0;
 }
 
-/* One bounded offline message claim/delivery step on the state-owner thread,
- * matching direct-mode batch limits; outputs go through frozen delivery
- * batches. Returns 1 when more rows remain. The worker pulls further batches
- * by sending MDG_WM_DRAIN_START when its outbound queue is below low water. */
-static int mdg_server_worker_offline_step_once(mdg_server *srv,
-                                               mdg_session *session)
+/* Submits one bounded async offline-take WRITE on the state-owner thread.
+ * Completion delivers via frozen batches and updates the drain pull list.
+ * Returns 1 when submitted, 0 on validation/store/submit failure. */
+static int mdg_server_worker_offline_submit(mdg_server *srv,
+                                            mdg_session *session)
 {
     mdg_conn_id conn_id;
     uint32_t worker = 0;
-    mdg_out out;
-    int has_more = 0;
-    int rc;
 
-    if (!srv || !session)
+    if (!srv || !session || !srv->async)
         return 0;
     if (!mdg_server_worker_session_current(srv, session) ||
         !mdg_server_worker_session_available(srv, session))
@@ -1285,21 +1282,14 @@ static int mdg_server_worker_offline_step_once(mdg_server *srv,
                                     NULL) != 0 ||
         worker >= srv->worker_count || !srv->workers[worker])
         return 0;
-    memset(&out, 0, sizeof out);
-    rc = mdg_message_offline_step(&srv->messages, session,
-                                  MDG_SRV_OFFLINE_BATCH_ITEMS,
-                                  MDG_SRV_OFFLINE_BATCH_BYTES, &out,
-                                  &has_more);
-    if (rc != 0) {
+    if (!mdg_message_async_offline_take(
+            srv->async, conn_id, session, MDG_SRV_OFFLINE_BATCH_ITEMS,
+            MDG_SRV_OFFLINE_BATCH_BYTES)) {
         mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                 "offline message step failed");
-        mdg_out_free(&out);
         return 0;
     }
-    if (out.count > 0)
-        (void)mdg_state_owner_queue_out_routed(srv->state_owner, &out);
-    mdg_out_free(&out);
-    return has_more;
+    return 1;
 }
 
 static void mdg_server_worker_trigger_drain(mdg_server *srv,
@@ -1311,9 +1301,7 @@ static void mdg_server_worker_trigger_drain(mdg_server *srv,
         mdg_server_worker_drain_remove(srv, session);
         return;
     }
-    if (mdg_server_worker_offline_step_once(srv, session))
-        (void)mdg_server_worker_drain_add(srv, session);
-    else
+    if (!mdg_server_worker_offline_submit(srv, session))
         mdg_server_worker_drain_remove(srv, session);
 }
 
@@ -1336,9 +1324,7 @@ static void mdg_server_worker_drain_request(mdg_server *srv,
     session = (mdg_session *)user;
     if (!mdg_server_worker_drain_contains(srv, session))
         return;
-    if (mdg_server_worker_offline_step_once(srv, session))
-        (void)mdg_server_worker_drain_add(srv, session);
-    else
+    if (!mdg_server_worker_offline_submit(srv, session))
         mdg_server_worker_drain_remove(srv, session);
 }
 
@@ -1786,6 +1772,30 @@ static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
         mdg_out out;
 
         memset(&out, 0, sizeof out);
+        if (srv->worker_mode && srv->async &&
+            be->sender_conn != MDG_WM_CONN_NONE) {
+            int m_submitted = 0;
+            int h = mdg_message_async_handle(
+                srv->async, be->sender_conn, session, root, &out,
+                &m_submitted);
+            if (h > 0) {
+                if (m_submitted) {
+                    mdg_out_free(&out);
+                    return 1;
+                }
+                be->deliver_out(be->ctx, srv, &out);
+                mdg_out_free(&out);
+                return 0;
+            }
+            if (h < 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "message handling failed");
+                mdg_out_free(&out);
+                return 0;
+            }
+            mdg_out_free(&out);
+            memset(&out, 0, sizeof out);
+        }
         if (mdg_message_handle(&srv->messages, session, root, &out) != 0) {
             mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                     "message handling failed");
@@ -2036,6 +2046,46 @@ static struct mdg_roster *mdg_server_async_roster(void *ctx)
     mdg_server *srv = (mdg_server *)ctx;
 
     return srv ? &srv->roster : NULL;
+}
+
+static struct mdg_message *mdg_server_async_messages(void *ctx)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+
+    return srv ? &srv->messages : NULL;
+}
+
+static int mdg_server_async_offline_drain_update(void *ctx, mdg_conn_id conn,
+                                                 uint64_t session_serial,
+                                                 const char *bare,
+                                                 const char *full,
+                                                 int has_more)
+{
+    mdg_server *srv = (mdg_server *)ctx;
+    uint32_t worker = 0;
+    void *user = NULL;
+    mdg_session *session;
+
+    if (!srv || !srv->state_owner || conn == MDG_WM_CONN_NONE)
+        return 0;
+    if (mdg_state_owner_conn_lookup(srv->state_owner, conn, &worker,
+                                    &user) != 0 ||
+        !user) {
+        return 0;
+    }
+    session = (mdg_session *)user;
+    if (!mdg_server_worker_session_current(srv, session) ||
+        session->serial != session_serial || !bare || !full ||
+        strcmp(session->bare, bare) != 0 ||
+        strcmp(session->full, full) != 0) {
+        mdg_server_worker_drain_remove(srv, session);
+        return 0;
+    }
+    if (!has_more || !mdg_server_worker_session_available(srv, session)) {
+        mdg_server_worker_drain_remove(srv, session);
+        return 0;
+    }
+    return mdg_server_worker_drain_add(srv, session) == 0 ? 1 : 0;
 }
 
 static void mdg_server_worker_stanza(mdg_server *srv, uint32_t worker_index,
@@ -3027,6 +3077,9 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
             acb.roster_push = mdg_server_async_roster_push;
             acb.presence = mdg_server_async_presence;
             acb.roster = mdg_server_async_roster;
+            acb.messages = mdg_server_async_messages;
+            acb.offline_drain_update =
+                mdg_server_async_offline_drain_update;
             srv->async = mdg_async_create(
                 mdg_state_owner_loop(srv->state_owner), srv->store, &acb);
             if (!srv->async) {
