@@ -6,6 +6,7 @@
 
 #include "mdg_muc.h"
 
+#include "mdg_muc_async.h"
 #include "mdg_disco.h"
 #include "mdg_jid.h"
 #include "mdg_log.h"
@@ -2387,49 +2388,45 @@ static int build_notice(mdg_out *out, const mdg_muc_room *r,
     return 0;
 }
 
-static int apply_reconfigure(mdg_muc *m, mdg_muc_room *r,
-                             const mdg_session *sender, const sp_node *root,
-                             const muc_config *cfg, mdg_out *out)
+static int apply_activate_after(mdg_muc_room *r,
+                                const mdg_session *sender,
+                                const sp_node *root, const muc_config *cfg,
+                                int reply_allowed, mdg_out *out)
+{
+    r->cfg = *cfg;
+    r->state = XMP_ROOM_ACTIVE;
+    r->has_lock_deadline = 0;
+    r->lock_deadline_ms = 0;
+    if (reply_allowed && append_iq_result(out, sender, root, r->bare) != 0) {
+        return -1;
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "activated room %s", r->bare);
+    return 0;
+}
+
+static int apply_reconfigure_after(mdg_muc *m, mdg_muc_room *r,
+                                   const mdg_session *sender,
+                                   const sp_node *root, const muc_config *cfg,
+                                   int destroyed, int reply_allowed,
+                                   mdg_out *out)
 {
     muc_config old = r->cfg;
-    char old_from[MDG_JID_MAX + 4];
-    char dummy_from[MDG_JID_MAX + 4];
     size_t i;
     bool zero_occupant = r->occ_count == 0 && !cfg->persistent;
-    int all_none = 1;
-    int destroy;
 
-    (void)old_from;
-    (void)dummy_from;
-    for (i = 0; i < r->occ_count; i++) {
-        if (r->occ[i].affiliation != XMP_AFF_NONE) {
-            all_none = 0;
-            break;
-        }
-    }
-    destroy = !cfg->persistent &&
-              (r->occ_count == 0 || (cfg->membersonly && all_none));
-    if (store_configure_room(m, r->bare, cfg, destroy) != 0) {
-        if (iq_reject(out, sender, root, r->bare, "wait",
-                      "internal-server-error", "muc store failure") != 0) {
-            mdg_out_free(out);
-            return -1;
-        }
-        return 0;
-    }
     if (zero_occupant) {
         char rb[MDG_JID_MAX];
 
         copy_str(rb, sizeof rb, r->bare);
         room_drop_index(m, room_find_index(m, rb));
-        if (append_iq_result(out, sender, root, rb) != 0) {
+        if (reply_allowed && append_iq_result(out, sender, root, rb) != 0) {
             mdg_out_free(out);
             return -1;
         }
         return 0;
     }
     r->cfg = *cfg;
-    if (append_iq_result(out, sender, root, r->bare) != 0) {
+    if (reply_allowed && append_iq_result(out, sender, root, r->bare) != 0) {
         mdg_out_free(out);
         return -1;
     }
@@ -2437,7 +2434,6 @@ static int apply_reconfigure(mdg_muc *m, mdg_muc_room *r,
     /* Remove non-members when the room is members-only. */
     if (r->cfg.membersonly) {
         size_t victims = 0;
-        size_t n = 0;
 
         typedef struct {
             mdg_session *session;
@@ -2480,7 +2476,6 @@ static int apply_reconfigure(mdg_muc *m, mdg_muc_room *r,
                 }
                 r->occ_count = w;
             }
-            (void)n;
             for (i = 0; i < victims; i++) {
                 char from[MDG_JID_MAX + 4];
                 const int self_codes[2] = { 110, 322 };
@@ -2616,6 +2611,176 @@ static int apply_reconfigure(mdg_muc *m, mdg_muc_room *r,
             }
         }
     }
+    if (destroyed && r->occ_count == 0 && !r->cfg.persistent) {
+        room_drop_index(m, room_find_index(m, r->bare));
+    }
+    return 0;
+}
+
+static int apply_reconfigure(mdg_muc *m, mdg_muc_room *r,
+                             const mdg_session *sender, const sp_node *root,
+                             const muc_config *cfg, mdg_out *out)
+{
+    size_t i;
+    int all_none = 1;
+    int destroy;
+
+    for (i = 0; i < r->occ_count; i++) {
+        if (r->occ[i].affiliation != XMP_AFF_NONE) {
+            all_none = 0;
+            break;
+        }
+    }
+    destroy = !cfg->persistent &&
+              (r->occ_count == 0 || (cfg->membersonly && all_none));
+    if (store_configure_room(m, r->bare, cfg, destroy) != 0) {
+        if (iq_reject(out, sender, root, r->bare, "wait",
+                      "internal-server-error", "muc store failure") != 0) {
+            mdg_out_free(out);
+            return -1;
+        }
+        return 0;
+    }
+    return apply_reconfigure_after(m, r, sender, root, cfg, destroy, 1, out);
+}
+
+static int apply_cancel_destroy_after(mdg_muc *m, mdg_muc_room *r,
+                                      const mdg_session *sender,
+                                      const sp_node *root, const char *nick,
+                                      int reply_allowed, mdg_out *out)
+{
+    char from[MDG_JID_MAX + 4];
+    muc_presence_spec sp;
+
+    if (reply_allowed) {
+        if (append_iq_result(out, sender, root, r->bare) != 0) {
+            return -1;
+        }
+        if (build_from_jid(from, sizeof from, r->bare, nick ? nick : "") !=
+            0) {
+            return -1;
+        }
+        memset(&sp, 0, sizeof sp);
+        sp.from = from;
+        sp.to = sender->full;
+        sp.unavailable = 1;
+        sp.aff = XMP_AFF_NONE;
+        sp.role = XMP_ROLE_NONE;
+        sp.destroy = 1;
+        if (out_add_presence(out, sender->conn, &sp) != 0) {
+            return -1;
+        }
+    }
+    room_drop_index(m, room_find_index(m, r->bare));
+    return 0;
+}
+
+static int parse_owner_destroy_node(const sp_node *destroy, char *alt_jid,
+                                    size_t alt_cap, int *has_alt,
+                                    char *reason, size_t reason_cap,
+                                    int *has_reason)
+{
+    size_t i;
+
+    *has_alt = 0;
+    *has_reason = 0;
+    if (alt_jid && alt_cap)
+        alt_jid[0] = '\0';
+    if (reason && reason_cap)
+        reason[0] = '\0';
+    if (destroy->attr_count > 0 && !destroy->attrs) {
+        return -1;
+    }
+    for (i = 0; i < destroy->attr_count; i++) {
+        const sp_attr *a = &destroy->attrs[i];
+        const char *ans = a->ns ? a->ns : "";
+
+        if (ans[0] != '\0' || !a->local || strcmp(a->local, "jid") != 0 ||
+            *has_alt || !a->value) {
+            return -1;
+        }
+        {
+            mdg_jid parsed;
+
+            if (mdg_jid_parse(a->value, &parsed) != MDG_JID_OK) {
+                return -1;
+            }
+            if (alt_jid && alt_cap) {
+                copy_str(alt_jid, alt_cap,
+                         parsed.has_resource ? parsed.full : parsed.bare);
+            }
+            *has_alt = 1;
+        }
+    }
+    if (destroy->child_count > 0 && !destroy->children) {
+        return -1;
+    }
+    for (i = 0; i < destroy->child_count; i++) {
+        const sp_node *c = &destroy->children[i];
+        const char *cns = c->ns ? c->ns : "";
+        const char *clocal = c->local ? c->local : "";
+
+        if (strcmp(cns, MDG_MUC_OWNER_NS) != 0 && cns[0] != '\0') {
+            return -1;
+        }
+        if (strcmp(clocal, "reason") == 0) {
+            const char *text;
+
+            if (*has_reason || c->attr_count != 0 || c->child_count != 0) {
+                return -1;
+            }
+            text = c->text ? c->text : "";
+            if (strlen(text) > MDG_MUC_TEXT_MAX) {
+                return -1;
+            }
+            if (reason && reason_cap) {
+                copy_str(reason, reason_cap, text);
+            }
+            *has_reason = text[0] != '\0';
+        } else if (strcmp(clocal, "password") == 0) {
+            return -1;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int apply_owner_destroy_after(mdg_muc *m, mdg_muc_room *r,
+                                     const mdg_session *sender,
+                                     const sp_node *root, const char *alt_jid,
+                                     const char *reason, int reply_allowed,
+                                     mdg_out *out)
+{
+    size_t i;
+
+    for (i = 0; i < r->occ_count; i++) {
+        mdg_muc_occupant *o = &r->occ[i];
+        char from[MDG_JID_MAX + 4];
+        muc_presence_spec sp;
+
+        if (build_from_jid(from, sizeof from, r->bare, o->nick) != 0) {
+            return -1;
+        }
+        memset(&sp, 0, sizeof sp);
+        sp.from = from;
+        sp.to = o->session->full;
+        sp.unavailable = 1;
+        sp.aff = XMP_AFF_NONE;
+        sp.role = XMP_ROLE_NONE;
+        sp.destroy = 1;
+        sp.destroy_jid = alt_jid;
+        sp.destroy_reason = reason;
+        if (out_add_presence(out, o->session->conn, &sp) != 0) {
+            return -1;
+        }
+    }
+    if (reply_allowed &&
+        append_iq_result(out, sender, root, r->bare) != 0) {
+        return -1;
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "destroyed room %s", r->bare);
+    room_drop_index(m, room_find_index(m, r->bare));
     return 0;
 }
 
@@ -2628,60 +2793,10 @@ static int handle_owner_destroy(mdg_muc *m, mdg_muc_room *r,
     char reason[MDG_MUC_TEXT_MAX + 1];
     int has_alt = 0;
     int has_reason = 0;
-    size_t i;
 
-    memset(alt_jid, 0, sizeof alt_jid);
-    memset(reason, 0, sizeof reason);
-    if (destroy->attr_count > 0 && !destroy->attrs) {
+    if (parse_owner_destroy_node(destroy, alt_jid, sizeof alt_jid, &has_alt,
+                                 reason, sizeof reason, &has_reason) != 0) {
         goto bad;
-    }
-    for (i = 0; i < destroy->attr_count; i++) {
-        const sp_attr *a = &destroy->attrs[i];
-        const char *ans = a->ns ? a->ns : "";
-
-        if (ans[0] != '\0' || !a->local || strcmp(a->local, "jid") != 0 ||
-            has_alt || !a->value) {
-            goto bad;
-        }
-        {
-            mdg_jid parsed;
-
-            if (mdg_jid_parse(a->value, &parsed) != MDG_JID_OK) {
-                goto bad;
-            }
-            copy_str(alt_jid, sizeof alt_jid,
-                     parsed.has_resource ? parsed.full : parsed.bare);
-            has_alt = 1;
-        }
-    }
-    if (destroy->child_count > 0 && !destroy->children) {
-        goto bad;
-    }
-    for (i = 0; i < destroy->child_count; i++) {
-        const sp_node *c = &destroy->children[i];
-        const char *cns = c->ns ? c->ns : "";
-        const char *clocal = c->local ? c->local : "";
-
-        if (strcmp(cns, MDG_MUC_OWNER_NS) != 0 && cns[0] != '\0') {
-            goto bad;
-        }
-        if (strcmp(clocal, "reason") == 0) {
-            const char *text;
-
-            if (has_reason || c->attr_count != 0 || c->child_count != 0) {
-                goto bad;
-            }
-            text = c->text ? c->text : "";
-            if (strlen(text) > MDG_MUC_TEXT_MAX) {
-                goto bad;
-            }
-            copy_str(reason, sizeof reason, text);
-            has_reason = text[0] != '\0';
-        } else if (strcmp(clocal, "password") == 0) {
-            goto bad;
-        } else {
-            goto bad;
-        }
     }
     if (store_destroy_room(m, r->bare) != 0) {
         if (iq_reject(out, sender, root, r->bare, "wait",
@@ -2691,36 +2806,12 @@ static int handle_owner_destroy(mdg_muc *m, mdg_muc_room *r,
         }
         return 0;
     }
-    for (i = 0; i < r->occ_count; i++) {
-        mdg_muc_occupant *o = &r->occ[i];
-        char from[MDG_JID_MAX + 4];
-        muc_presence_spec sp;
-
-        if (build_from_jid(from, sizeof from, r->bare, o->nick) != 0) {
-            mdg_out_free(out);
-            return -1;
-        }
-        memset(&sp, 0, sizeof sp);
-        sp.from = from;
-        sp.to = o->session->full;
-        sp.unavailable = 1;
-        sp.aff = XMP_AFF_NONE;
-        sp.role = XMP_ROLE_NONE;
-        sp.destroy = 1;
-        sp.destroy_jid = has_alt ? alt_jid : NULL;
-        sp.destroy_reason = has_reason ? reason : NULL;
-        if (out_add_presence(out, o->session->conn, &sp) != 0) {
-            mdg_out_free(out);
-            return -1;
-        }
-    }
-    if (append_iq_result(out, sender, root, r->bare) != 0) {
+    if (apply_owner_destroy_after(m, r, sender, root,
+                                  has_alt ? alt_jid : NULL,
+                                  has_reason ? reason : NULL, 1, out) != 0) {
         mdg_out_free(out);
         return -1;
     }
-    mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT, "destroyed room %s",
-            r->bare);
-    room_drop_index(m, room_find_index(m, r->bare));
     return 0;
 
 bad:
@@ -2816,9 +2907,7 @@ static int handle_owner_iq(mdg_muc *m, const mdg_session *sender,
             }
             if (r->state == XMP_ROOM_LOCKED) {
                 mdg_muc_occupant *occ = occ_find_session(r, sender);
-                char from[MDG_JID_MAX + 4];
                 const char *nick = occ ? occ->nick : "";
-                muc_presence_spec sp;
 
                 if (store_destroy_room(m, room_bare) != 0) {
                     if (iq_reject(out, sender, root, room_bare, "wait",
@@ -2829,26 +2918,11 @@ static int handle_owner_iq(mdg_muc *m, const mdg_session *sender,
                     }
                     return 0;
                 }
-                if (append_iq_result(out, sender, root, room_bare) != 0) {
+                if (apply_cancel_destroy_after(m, r, sender, root, nick, 1,
+                                               out) != 0) {
                     mdg_out_free(out);
                     return -1;
                 }
-                if (build_from_jid(from, sizeof from, r->bare, nick) != 0) {
-                    mdg_out_free(out);
-                    return -1;
-                }
-                memset(&sp, 0, sizeof sp);
-                sp.from = from;
-                sp.to = sender->full;
-                sp.unavailable = 1;
-                sp.aff = XMP_AFF_NONE;
-                sp.role = XMP_ROLE_NONE;
-                sp.destroy = 1;
-                if (out_add_presence(out, sender->conn, &sp) != 0) {
-                    mdg_out_free(out);
-                    return -1;
-                }
-                room_drop_index(m, room_find_index(m, room_bare));
                 return 0;
             }
             if (append_iq_result(out, sender, root, room_bare) != 0) {
@@ -2877,16 +2951,11 @@ static int handle_owner_iq(mdg_muc *m, const mdg_session *sender,
                     }
                     return 0;
                 }
-                r->cfg = cfg;
-                r->state = XMP_ROOM_ACTIVE;
-                r->has_lock_deadline = 0;
-                r->lock_deadline_ms = 0;
-                if (append_iq_result(out, sender, root, room_bare) != 0) {
+                if (apply_activate_after(r, sender, root, &cfg, 1, out) !=
+                    0) {
                     mdg_out_free(out);
                     return -1;
                 }
-                mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT,
-                        "activated room %s", room_bare);
                 return 0;
             }
             return apply_reconfigure(m, r, sender, root, &cfg, out);
@@ -4973,11 +5042,14 @@ static int admin_send_presence(mdg_out *out, mdg_conn_token conn,
     return 0;
 }
 
-/* Apply validated role items. */
-static int apply_role_items(mdg_muc *m, mdg_muc_room *r,
-                            const mdg_session *sender, const sp_node *root,
-                            const muc_admin_item *items, size_t count,
-                            const char *actor, mdg_out *out)
+/* Apply validated role items after commit (sync passes destroyed computed from
+ * validation; async passes committed destroy result). */
+static int apply_role_items_after(mdg_muc *m, mdg_muc_room *r,
+                                  const mdg_session *sender,
+                                  const sp_node *root,
+                                  const muc_admin_item *items, size_t count,
+                                  const char *actor, int destroyed,
+                                  int reply_allowed, mdg_out *out)
 {
     typedef struct {
         mdg_session *session;
@@ -4991,9 +5063,6 @@ static int apply_role_items(mdg_muc *m, mdg_muc_room *r,
     resolved *res = NULL;
     size_t i;
     size_t j;
-    int has_kick = 0;
-    int will_empty = 0;
-    int store_done = 0;
     const int self_kick_codes[2] = { 110, 307 };
     const int rem_kick_codes[1] = { 307 };
     const int one_110[1] = { 110 };
@@ -5020,27 +5089,6 @@ static int apply_role_items(mdg_muc *m, mdg_muc_room *r,
         if (items[i].has_reason) {
             copy_str(res[i].reason, sizeof res[i].reason, items[i].reason);
         }
-        if (items[i].role == XMP_ROLE_NONE) {
-            has_kick = 1;
-        }
-    }
-    if (has_kick && !r->cfg.persistent) {
-        size_t kicked = 0;
-
-        for (i = 0; i < count; i++) {
-            if (res[i].new_role == XMP_ROLE_NONE) {
-                kicked++;
-            }
-        }
-        will_empty = kicked >= r->occ_count;
-    }
-    if (will_empty) {
-        if (store_destroy_room(m, r->bare) != 0) {
-            free(res);
-            return admin_error(out, sender, root, r->bare, "wait",
-                               "internal-server-error", "muc store failure");
-        }
-        store_done = 1;
     }
     /* 1. Kicked occupants' self-unavailable presences. */
     for (i = 0; i < count; i++) {
@@ -5060,7 +5108,8 @@ static int apply_role_items(mdg_muc *m, mdg_muc_room *r,
         }
     }
     /* 2. Result IQ. */
-    if (append_iq_result(out, sender, root, r->bare) != 0) {
+    if (reply_allowed &&
+        append_iq_result(out, sender, root, r->bare) != 0) {
         free(res);
         mdg_out_free(out);
         return -1;
@@ -5137,77 +5186,31 @@ static int apply_role_items(mdg_muc *m, mdg_muc_room *r,
             }
         }
     }
-    if (store_done) {
+    if (destroyed) {
         room_drop_index(m, room_find_index(m, r->bare));
     }
     free(res);
-    (void)m;
     return 0;
 }
 
-static int apply_aff_items(mdg_muc *m, mdg_muc_room *r,
-                           const mdg_session *sender, const sp_node *root,
-                           const muc_admin_item *items, size_t count,
-                           const char *actor, mdg_out *out)
+/* Apply validated affiliation items after commit. */
+static int apply_aff_items_after(mdg_muc *m, mdg_muc_room *r,
+                                 const mdg_session *sender,
+                                 const sp_node *root,
+                                 const muc_admin_item *items, size_t count,
+                                 const char *actor, int destroyed,
+                                 int reply_allowed, mdg_out *out)
 {
-    xmp_txn *tx = NULL;
-    xmp_error err;
-    xmp_status st;
     size_t i;
     size_t j;
-    int will_empty = 0;
-    int store_done = 0;
 
-    if (!r->cfg.persistent) {
-        size_t outcast_occ = 0;
-
-        for (i = 0; i < r->occ_count; i++) {
-            for (j = 0; j < count; j++) {
-                if (items[j].aff == XMP_AFF_OUTCAST &&
-                    strcmp(items[j].jid, r->occ[i].session->bare) == 0) {
-                    outcast_occ++;
-                    break;
-                }
-            }
-        }
-        will_empty = outcast_occ >= r->occ_count;
-    }
-    xmp_error_clear(&err);
-    st = xmp_write_begin(m->store, &tx, &err);
-    if (st != XMP_OK || !tx) {
-        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                "muc admin write begin failed (status %d)", (int)st);
-        return admin_error(out, sender, root, r->bare, "wait",
-                           "internal-server-error", "muc store failure");
-    }
-    xmp_error_clear(&err);
-    if (mdg_muc_admin_aff_txn(tx, r->bare, items, count, will_empty,
-                              &err) != 0) {
-        xmp_rollback(tx);
-        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                "muc admin aff batch failed (status %d)",
-                err.code ? (int)err.code : (int)XMP_UNAVAILABLE);
-        return admin_error(out, sender, root, r->bare, "wait",
-                           "internal-server-error", "muc store failure");
-    }
-    if (will_empty) {
-        store_done = 1;
-    }
-    xmp_error_clear(&err);
-    st = xmp_commit(tx, &err);
-    if (st != XMP_OK) {
-        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
-                "muc admin commit failed (status %d)", (int)st);
-        return admin_error(out, sender, root, r->bare, "wait",
-                           "internal-server-error", "muc store failure");
-    }
-    if (append_iq_result(out, sender, root, r->bare) != 0) {
+    if (reply_allowed &&
+        append_iq_result(out, sender, root, r->bare) != 0) {
         mdg_out_free(out);
         return -1;
     }
     for (i = 0; i < count; i++) {
         if (items[i].aff == XMP_AFF_OUTCAST) {
-            /* Collect matching occupant sessions first. */
             size_t matched = 0;
 
             for (j = 0; j < r->occ_count; j++) {
@@ -5239,7 +5242,6 @@ static int apply_aff_items(mdg_muc *m, mdg_muc_room *r,
                         k++;
                     }
                 }
-                /* Remove all matching occupants. */
                 for (j = 0; j < r->occ_count;) {
                     if (strcmp(r->occ[j].session->bare, items[i].jid) ==
                         0) {
@@ -5319,32 +5321,93 @@ static int apply_aff_items(mdg_muc *m, mdg_muc_room *r,
             }
         }
     }
-    if (store_done) {
+    if (destroyed) {
         room_drop_index(m, room_find_index(m, r->bare));
     }
     return 0;
 }
 
-static int handle_admin_set(mdg_muc *m, const mdg_session *sender,
-                            const sp_node *root, mdg_muc_room *r,
-                            const sp_node *query, mdg_out *out)
+static int apply_aff_items(mdg_muc *m, mdg_muc_room *r,
+                           const mdg_session *sender, const sp_node *root,
+                           const muc_admin_item *items, size_t count,
+                           const char *actor, int destroy, mdg_out *out)
 {
-    size_t count = query->child_count;
-    muc_admin_item *items = NULL;
-    size_t i;
+    xmp_txn *tx = NULL;
+    xmp_error err;
+    xmp_status st;
+
+    xmp_error_clear(&err);
+    st = xmp_write_begin(m->store, &tx, &err);
+    if (st != XMP_OK || !tx) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc admin write begin failed (status %d)", (int)st);
+        return admin_error(out, sender, root, r->bare, "wait",
+                           "internal-server-error", "muc store failure");
+    }
+    xmp_error_clear(&err);
+    if (mdg_muc_admin_aff_txn(tx, r->bare, items, count, destroy,
+                              &err) != 0) {
+        xmp_rollback(tx);
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc admin aff batch failed (status %d)",
+                err.code ? (int)err.code : (int)XMP_UNAVAILABLE);
+        return admin_error(out, sender, root, r->bare, "wait",
+                           "internal-server-error", "muc store failure");
+    }
+    xmp_error_clear(&err);
+    st = xmp_commit(tx, &err);
+    if (st != XMP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                "muc admin commit failed (status %d)", (int)st);
+        return admin_error(out, sender, root, r->bare, "wait",
+                           "internal-server-error", "muc store failure");
+    }
+    return apply_aff_items_after(m, r, sender, root, items, count, actor,
+                                 destroy, 1, out);
+}
+
+typedef struct {
+    mdg_muc_admin_item *items;
+    size_t count;
     int kind_aff;
-    char actor_buf[MDG_RESOURCE_MAX];
-    const char *actor = NULL;
-    mdg_muc_occupant *self_occ = occ_find_session(r, sender);
+    int destroy;
+    int has_actor;
+    char actor[MDG_RESOURCE_MAX];
+    xmp_affiliation actor_aff;
+    xmp_role actor_role;
+} mdg_admin_set_plan;
+
+static int admin_plan_error(mdg_out *out, const mdg_session *sender,
+                            const sp_node *root, const char *room,
+                            const char *err_type, const char *cond,
+                            const char *reason, mdg_muc_admin_item *items)
+{
     int rc;
 
+    free(items);
+    rc = admin_error(out, sender, root, room, err_type, cond, reason);
+    return rc == 0 ? 0 : -1;
+}
+
+static int admin_set_plan(mdg_muc *m, const mdg_session *sender,
+                          const sp_node *root, mdg_muc_room *r,
+                          const sp_node *query, mdg_admin_set_plan *plan,
+                          mdg_out *out)
+{
+    size_t count = query->child_count;
+    mdg_muc_admin_item *items = NULL;
+    size_t i;
+    int kind_aff;
+    mdg_muc_occupant *self_occ = occ_find_session(r, sender);
+
+    memset(plan, 0, sizeof *plan);
     if (query->attr_count != 0) {
-        return admin_error(out, sender, root, r->bare, "modify",
-                           "bad-request", "admin query attrs");
+        return admin_plan_error(out, sender, root, r->bare, "modify",
+                                "bad-request", "admin query attrs", NULL);
     }
     if (count < 1 || count > MDG_MUC_ADMIN_ITEMS_MAX || !query->children) {
-        return admin_error(out, sender, root, r->bare, "modify",
-                           "bad-request", "admin item count");
+        return admin_plan_error(out, sender, root, r->bare, "modify",
+                                "bad-request", "admin item count", NULL);
     }
     items = calloc(count, sizeof *items);
     if (!items) {
@@ -5353,32 +5416,33 @@ static int handle_admin_set(mdg_muc *m, const mdg_session *sender,
     }
     for (i = 0; i < count; i++) {
         if (parse_admin_item(&query->children[i], &items[i]) != 0) {
-            free(items);
-            return admin_error(out, sender, root, r->bare, "modify",
-                               "bad-request", "malformed admin item");
+            return admin_plan_error(out, sender, root, r->bare, "modify",
+                                    "bad-request", "malformed admin item",
+                                    items);
         }
     }
     kind_aff = items[0].is_aff;
     for (i = 1; i < count; i++) {
         if (items[i].is_aff != kind_aff) {
-            free(items);
-            return admin_error(out, sender, root, r->bare, "modify",
-                               "bad-request", "mixed admin items");
+            return admin_plan_error(out, sender, root, r->bare, "modify",
+                                    "bad-request", "mixed admin items",
+                                    items);
         }
     }
     if (self_occ) {
-        copy_str(actor_buf, sizeof actor_buf, self_occ->nick);
-        actor = actor_buf;
+        copy_str(plan->actor, sizeof plan->actor, self_occ->nick);
+        plan->has_actor = 1;
+        plan->actor_aff = self_occ->affiliation;
+        plan->actor_role = self_occ->role;
     }
     if (!kind_aff) {
-        /* Validate all role items. */
         mdg_muc_occupant *req = self_occ;
         int req_rank;
+        int has_kick = 0;
 
         if (!req || req->role != XMP_ROLE_MODERATOR) {
-            free(items);
-            return admin_error(out, sender, root, r->bare, "auth",
-                               "forbidden", "not moderator");
+            return admin_plan_error(out, sender, root, r->bare, "auth",
+                                    "forbidden", "not moderator", items);
         }
         req_rank = aff_rank(req->affiliation);
         for (i = 0; i < count; i++) {
@@ -5387,43 +5451,57 @@ static int handle_admin_set(mdg_muc *m, const mdg_session *sender,
             size_t k;
 
             if (!t) {
-                free(items);
-                return admin_error(out, sender, root, r->bare, "cancel",
-                                   "item-not-found", "no such occupant");
+                return admin_plan_error(out, sender, root, r->bare,
+                                        "cancel", "item-not-found",
+                                        "no such occupant", items);
             }
             for (k = 0; k < i; k++) {
                 if (strcmp(items[k].nick, items[i].nick) == 0) {
-                    free(items);
-                    return admin_error(out, sender, root, r->bare, "modify",
-                                       "bad-request", "duplicate target");
+                    return admin_plan_error(out, sender, root, r->bare,
+                                            "modify", "bad-request",
+                                            "duplicate target", items);
                 }
             }
             t_rank = aff_rank(t->affiliation);
             if (req_rank < t_rank) {
-                free(items);
-                return admin_error(out, sender, root, r->bare, "cancel",
-                                   "not-allowed", "target affiliation");
+                return admin_plan_error(out, sender, root, r->bare, "cancel",
+                                        "not-allowed", "target affiliation",
+                                        items);
             }
             if ((t->role == XMP_ROLE_MODERATOR ||
                  items[i].role == XMP_ROLE_MODERATOR) &&
                 req_rank < 2) {
-                free(items);
-                return admin_error(out, sender, root, r->bare, "auth",
-                                   "forbidden", "moderator role change");
+                return admin_plan_error(out, sender, root, r->bare, "auth",
+                                        "forbidden",
+                                        "moderator role change", items);
             }
             if (t_rank >= 2 && items[i].role != XMP_ROLE_MODERATOR &&
                 req_rank < 3) {
-                free(items);
-                return admin_error(out, sender, root, r->bare, "cancel",
-                                   "not-allowed", "admin/owner role");
+                return admin_plan_error(out, sender, root, r->bare, "cancel",
+                                        "not-allowed", "admin/owner role",
+                                        items);
             }
             if (items[i].role == XMP_ROLE_NONE && t == req) {
-                free(items);
-                return admin_error(out, sender, root, r->bare, "cancel",
-                                   "conflict", "self kick");
+                return admin_plan_error(out, sender, root, r->bare,
+                                        "cancel", "conflict", "self kick",
+                                        items);
+            }
+            if (items[i].role == XMP_ROLE_NONE) {
+                has_kick = 1;
             }
         }
-        rc = apply_role_items(m, r, sender, root, items, count, actor, out);
+        if (has_kick && !r->cfg.persistent) {
+            size_t kicked = 0;
+
+            for (i = 0; i < count; i++) {
+                if (items[i].role == XMP_ROLE_NONE) {
+                    kicked++;
+                }
+            }
+            if (kicked >= r->occ_count) {
+                plan->destroy = 1;
+            }
+        }
     } else {
         xmp_affiliation_list alist;
         xmp_affiliation req_aff;
@@ -5432,9 +5510,9 @@ static int handle_admin_set(mdg_muc *m, const mdg_session *sender,
         size_t owners_after;
 
         if (store_aff_list(m, r->bare, &alist) != 0) {
-            free(items);
-            return admin_error(out, sender, root, r->bare, "wait",
-                               "internal-server-error", "muc store failure");
+            return admin_plan_error(out, sender, root, r->bare, "wait",
+                                    "internal-server-error",
+                                    "muc store failure", items);
         }
         for (i = 0; i < alist.count; i++) {
             if (alist.items[i].affiliation == XMP_AFF_OWNER) {
@@ -5445,9 +5523,8 @@ static int handle_admin_set(mdg_muc *m, const mdg_session *sender,
         req_rank = aff_rank(req_aff);
         if (req_rank < 2) {
             xmp_affiliation_list_free(&alist);
-            free(items);
-            return admin_error(out, sender, root, r->bare, "auth",
-                               "forbidden", "not admin");
+            return admin_plan_error(out, sender, root, r->bare, "auth",
+                                    "forbidden", "not admin", items);
         }
         owners_after = owners;
         for (i = 0; i < count; i++) {
@@ -5457,38 +5534,35 @@ static int handle_admin_set(mdg_muc *m, const mdg_session *sender,
             for (k = 0; k < i; k++) {
                 if (strcmp(items[k].jid, items[i].jid) == 0) {
                     xmp_affiliation_list_free(&alist);
-                    free(items);
-                    return admin_error(out, sender, root, r->bare, "modify",
-                                       "bad-request", "duplicate target");
+                    return admin_plan_error(out, sender, root, r->bare,
+                                            "modify", "bad-request",
+                                            "duplicate target", items);
                 }
             }
             if ((items[i].aff == XMP_AFF_ADMIN ||
                  items[i].aff == XMP_AFF_OWNER) &&
                 req_rank < 3) {
                 xmp_affiliation_list_free(&alist);
-                free(items);
-                return admin_error(out, sender, root, r->bare, "auth",
-                                   "forbidden", "owner only");
+                return admin_plan_error(out, sender, root, r->bare, "auth",
+                                        "forbidden", "owner only", items);
             }
             if (req_rank < 3 && aff_rank(cur) >= 2) {
                 xmp_affiliation_list_free(&alist);
-                free(items);
-                return admin_error(out, sender, root, r->bare, "cancel",
-                                   "not-allowed", "admin/owner target");
+                return admin_plan_error(out, sender, root, r->bare, "cancel",
+                                        "not-allowed", "admin/owner target",
+                                        items);
             }
             if (items[i].aff == XMP_AFF_OUTCAST &&
                 strcmp(items[i].jid, sender->bare) == 0) {
                 xmp_affiliation_list_free(&alist);
-                free(items);
-                return admin_error(out, sender, root, r->bare, "cancel",
-                                   "conflict", "self ban");
+                return admin_plan_error(out, sender, root, r->bare, "cancel",
+                                        "conflict", "self ban", items);
             }
             if (cur == XMP_AFF_OWNER && items[i].aff != XMP_AFF_OWNER &&
                 strcmp(items[i].jid, sender->bare) == 0 && owners <= 1) {
                 xmp_affiliation_list_free(&alist);
-                free(items);
-                return admin_error(out, sender, root, r->bare, "cancel",
-                                   "conflict", "last owner");
+                return admin_plan_error(out, sender, root, r->bare, "cancel",
+                                        "conflict", "last owner", items);
             }
             if (cur == XMP_AFF_OWNER && items[i].aff != XMP_AFF_OWNER) {
                 owners_after--;
@@ -5499,14 +5573,66 @@ static int handle_admin_set(mdg_muc *m, const mdg_session *sender,
         }
         if (owners_after < 1) {
             xmp_affiliation_list_free(&alist);
-            free(items);
-            return admin_error(out, sender, root, r->bare, "cancel",
-                               "conflict", "last owner");
+            return admin_plan_error(out, sender, root, r->bare, "cancel",
+                                    "conflict", "last owner", items);
         }
         xmp_affiliation_list_free(&alist);
-        rc = apply_aff_items(m, r, sender, root, items, count, actor, out);
+        if (!r->cfg.persistent) {
+            size_t outcast_occ = 0;
+
+            for (i = 0; i < r->occ_count; i++) {
+                size_t j;
+
+                for (j = 0; j < count; j++) {
+                    if (items[j].aff == XMP_AFF_OUTCAST &&
+                        strcmp(items[j].jid,
+                               r->occ[i].session->bare) == 0) {
+                        outcast_occ++;
+                        break;
+                    }
+                }
+            }
+            if (outcast_occ >= r->occ_count) {
+                plan->destroy = 1;
+            }
+        }
     }
-    free(items);
+    plan->items = items;
+    plan->count = count;
+    plan->kind_aff = kind_aff;
+    return 1;
+}
+
+static int handle_admin_set(mdg_muc *m, const mdg_session *sender,
+                            const sp_node *root, mdg_muc_room *r,
+                            const sp_node *query, mdg_out *out)
+{
+    mdg_admin_set_plan plan;
+    int pr;
+    int rc;
+    const char *actor;
+
+    pr = admin_set_plan(m, sender, root, r, query, &plan, out);
+    if (pr < 0) {
+        return -1;
+    }
+    if (pr == 0) {
+        return 0;
+    }
+    actor = plan.has_actor ? plan.actor : NULL;
+    if (!plan.kind_aff) {
+        if (plan.destroy && store_destroy_room(m, r->bare) != 0) {
+            free(plan.items);
+            return admin_error(out, sender, root, r->bare, "wait",
+                               "internal-server-error", "muc store failure");
+        }
+        rc = apply_role_items_after(m, r, sender, root, plan.items,
+                                    plan.count, actor, plan.destroy, 1, out);
+    } else {
+        rc = apply_aff_items(m, r, sender, root, plan.items, plan.count,
+                             actor, plan.destroy, out);
+    }
+    free(plan.items);
     return rc;
 }
 
@@ -5529,6 +5655,294 @@ static int handle_admin_iq(mdg_muc *m, const mdg_session *sender,
         return handle_admin_get(m, sender, root, r, query, out);
     }
     return handle_admin_set(m, sender, root, r, query, out);
+}
+
+static void fill_cfg_request_common(mdg_muc_cfg_request *req,
+                                    uint8_t subop, const mdg_muc_room *r,
+                                    const mdg_session *sender,
+                                    const mdg_muc_occupant *occ)
+{
+    memset(req, 0, sizeof *req);
+    req->subop = subop;
+    copy_str(req->room, sizeof req->room, r->bare);
+    copy_str(req->archive, sizeof req->archive,
+             r->archive ? r->archive : "");
+    req->room_gen = r->gen;
+    copy_str(req->actor_bare, sizeof req->actor_bare, sender->bare);
+    copy_str(req->actor_full, sizeof req->actor_full, sender->full);
+    if (occ) {
+        copy_str(req->actor_nick, sizeof req->actor_nick, occ->nick);
+        req->actor_aff = occ->affiliation;
+        req->actor_role = occ->role;
+    } else {
+        req->actor_aff = XMP_AFF_NONE;
+        req->actor_role = XMP_ROLE_NONE;
+    }
+    req->cfg = r->cfg;
+}
+
+int mdg_muc_cfg_prepare_iq(mdg_muc *m, const mdg_session *sender,
+                           const sp_node *root, mdg_muc_cfg_request *req,
+                           mdg_out *sync_out)
+{
+    mdg_jid to;
+    const char *to_attr;
+    const char *type_s;
+    const char *err_type = NULL;
+    const char *cond = NULL;
+    const sp_node *child;
+    sg_node *clone = NULL;
+    int fits;
+    mdg_muc_room *r;
+    mdg_muc_occupant *self;
+
+    if (!m || !sender || !root || !req)
+        return -1;
+    memset(req, 0, sizeof *req);
+    if (!m->enabled)
+        return 0;
+    if (!root->ns || strcmp(root->ns, "jabber:client") != 0 ||
+        !root->local || strcmp(root->local, "iq") != 0)
+        return 0;
+    to_attr = mdg_sp_attr(root, "to");
+    if (!to_attr || mdg_jid_parse(to_attr, &to) != MDG_JID_OK ||
+        !mdg_domain_equal(to.domain, m->muc_domain))
+        return 0;
+    type_s = mdg_sp_attr(root, "type");
+    if (type_s &&
+        (strcmp(type_s, "result") == 0 || strcmp(type_s, "error") == 0))
+        return 0;
+    if (!check_sender_from(root, sender, &err_type, &cond))
+        return 0;
+    if (!iq_attr_id(root))
+        return 0;
+    if (!type_s ||
+        (strcmp(type_s, "get") != 0 && strcmp(type_s, "set") != 0))
+        return 0;
+    if (to.has_resource ||
+        (!to.has_localpart && !mdg_disco_is_query(root)))
+        return 0;
+    if (mdg_sg_from_sp(root, NULL, &clone) != MDG_SG_OK || !clone) {
+        mdg_sg_free(clone);
+        return 0;
+    }
+    fits = mdg_sg_measure(clone, MDG_MUC_XML_MAX);
+    mdg_sg_free(clone);
+    if (fits != 1)
+        return 0;
+    if (mdg_disco_is_query(root))
+        return 0;
+    if (root->child_count != 1 || !root->children)
+        return 0;
+    child = &root->children[0];
+    if (child->ns && strcmp(child->ns, MDG_MUC_OWNER_NS) == 0 &&
+        child->local && strcmp(child->local, "query") == 0) {
+        const sp_node *op;
+
+        if (!to.has_localpart)
+            return 0;
+        r = room_find(m, to.bare);
+        if (!r)
+            return 0;
+        if (child->attr_count != 0)
+            return 0;
+        if (owner_check(m, r, sender) != 1)
+            return 0;
+        if (strcmp(type_s, "get") == 0)
+            return 0;
+        if (child->child_count != 1 || !child->children)
+            return 0;
+        op = &child->children[0];
+        self = occ_find_session(r, sender);
+        if (op->ns && strcmp(op->ns, MDG_MUC_DATA_NS) == 0 &&
+            op->local && strcmp(op->local, "x") == 0) {
+            const char *x_type = mdg_sp_attr(op, "type");
+            size_t i;
+            int only_type_attr = 1;
+
+            if (!x_type)
+                return 0;
+            for (i = 0; i < op->attr_count; i++) {
+                const sp_attr *a = &op->attrs[i];
+                const char *ans = a->ns ? a->ns : "";
+
+                if (ans[0] != '\0' || !a->local ||
+                    strcmp(a->local, "type") != 0) {
+                    only_type_attr = 0;
+                }
+            }
+            if (!only_type_attr)
+                return 0;
+            if (strcmp(x_type, "cancel") == 0) {
+                if (op->child_count != 0)
+                    return 0;
+                if (r->state != XMP_ROOM_LOCKED)
+                    return 0;
+                fill_cfg_request_common(req, MDG_MUC_SUB_CANCEL_DESTROY, r,
+                                        sender, self);
+                req->send_self = 1;
+                return 1;
+            }
+            if (strcmp(x_type, "submit") != 0)
+                return 0;
+            {
+                int was_locked = r->state == XMP_ROOM_LOCKED;
+                muc_config cfg;
+
+                if (parse_config_form(op, was_locked, &cfg) != 0)
+                    return 0;
+                if (was_locked) {
+                    fill_cfg_request_common(req, MDG_MUC_SUB_ACTIVATE, r,
+                                            sender, self);
+                    req->cfg = cfg;
+                    req->destroy = 0;
+                    req->had_occupants = r->occ_count > 0 ? 1 : 0;
+                    return 1;
+                }
+                {
+                    size_t k;
+                    int all_none = 1;
+                    int destroy;
+
+                    for (k = 0; k < r->occ_count; k++) {
+                        if (r->occ[k].affiliation != XMP_AFF_NONE) {
+                            all_none = 0;
+                            break;
+                        }
+                    }
+                    destroy = !cfg.persistent &&
+                              (r->occ_count == 0 ||
+                               (cfg.membersonly && all_none));
+                    fill_cfg_request_common(req, MDG_MUC_SUB_RECONFIGURE,
+                                            r, sender, self);
+                    req->cfg = cfg;
+                    req->destroy = destroy;
+                    req->had_occupants = r->occ_count > 0 ? 1 : 0;
+                    return 1;
+                }
+            }
+        }
+        if (op->ns && strcmp(op->ns, MDG_MUC_OWNER_NS) == 0 &&
+            op->local && strcmp(op->local, "destroy") == 0) {
+            char alt[MDG_JID_MAX];
+            char reason[MDG_MUC_TEXT_MAX + 1];
+            int has_alt = 0;
+            int has_reason = 0;
+
+            if (parse_owner_destroy_node(op, alt, sizeof alt, &has_alt,
+                                         reason, sizeof reason,
+                                         &has_reason) != 0)
+                return 0;
+            fill_cfg_request_common(req, MDG_MUC_SUB_OWNER_DESTROY, r,
+                                    sender, self);
+            req->destroy = 1;
+            req->has_destroy_alt = has_alt;
+            if (has_alt)
+                copy_str(req->destroy_alt, sizeof req->destroy_alt, alt);
+            req->has_destroy_reason = has_reason;
+            if (has_reason) {
+                copy_str(req->destroy_reason, sizeof req->destroy_reason,
+                         reason);
+            }
+            return 1;
+        }
+        return 0;
+    }
+    if (child->ns && strcmp(child->ns, MDG_MUC_ADMIN_NS) == 0 &&
+        child->local && strcmp(child->local, "query") == 0) {
+        mdg_admin_set_plan plan;
+        int pr;
+
+        if (strcmp(type_s, "get") == 0)
+            return 0;
+        r = room_find(m, to.bare);
+        if (!r || r->state != XMP_ROOM_ACTIVE) {
+            if (iq_reject(sync_out, sender, root, to.bare, "cancel",
+                          "item-not-found", "no active room") != 0)
+                return -1;
+            return 2;
+        }
+        memset(&plan, 0, sizeof plan);
+        pr = admin_set_plan(m, sender, root, r, child, &plan, sync_out);
+        if (pr < 0)
+            return -1;
+        if (pr == 0)
+            return 2;
+        self = occ_find_session(r, sender);
+        fill_cfg_request_common(
+            req, plan.kind_aff ? MDG_MUC_SUB_ADMIN_AFF
+                               : MDG_MUC_SUB_ADMIN_ROLE,
+            r, sender, self);
+        if (plan.has_actor) {
+            copy_str(req->actor_nick, sizeof req->actor_nick, plan.actor);
+            req->actor_aff = plan.actor_aff;
+            req->actor_role = plan.actor_role;
+        }
+        req->destroy = plan.destroy;
+        req->had_occupants = r->occ_count > 0 ? 1 : 0;
+        req->item_count = (uint32_t)plan.count;
+        req->items = plan.items;
+        return 1;
+    }
+    return 0;
+}
+
+int mdg_muc_cfg_apply_async(mdg_muc *m, const mdg_muc_cfg_request *req,
+                            const mdg_muc_cfg_response *resp,
+                            const mdg_session *initiator,
+                            const sp_node *root, int reply_allowed,
+                            mdg_out *out)
+{
+    mdg_muc_room *r;
+    const char *actor;
+
+    if (!m || !req || !resp || !initiator || !root || !out)
+        return -1;
+    r = room_find(m, req->room);
+    if (!r || r->gen != req->room_gen)
+        return 0;
+    actor = req->actor_nick[0] != '\0' ? req->actor_nick : NULL;
+    switch ((mdg_muc_subop)req->subop) {
+    case MDG_MUC_SUB_ACTIVATE:
+        if (apply_activate_after(r, initiator, root, &resp->cfg,
+                                 reply_allowed, out) != 0)
+            return -1;
+        return 1;
+    case MDG_MUC_SUB_RECONFIGURE:
+        if (apply_reconfigure_after(m, r, initiator, root, &resp->cfg,
+                                    resp->destroyed, reply_allowed,
+                                    out) != 0)
+            return -1;
+        return 1;
+    case MDG_MUC_SUB_OWNER_DESTROY:
+        if (apply_owner_destroy_after(
+                m, r, initiator, root,
+                req->has_destroy_alt ? req->destroy_alt : NULL,
+                req->has_destroy_reason ? req->destroy_reason : NULL,
+                reply_allowed, out) != 0)
+            return -1;
+        return 1;
+    case MDG_MUC_SUB_CANCEL_DESTROY:
+        if (apply_cancel_destroy_after(m, r, initiator, root,
+                                       req->actor_nick, reply_allowed,
+                                       out) != 0)
+            return -1;
+        return 1;
+    case MDG_MUC_SUB_ADMIN_AFF:
+        if (apply_aff_items_after(m, r, initiator, root, req->items,
+                                  req->item_count, actor, resp->destroyed,
+                                  reply_allowed, out) != 0)
+            return -1;
+        return 1;
+    case MDG_MUC_SUB_ADMIN_ROLE:
+        if (apply_role_items_after(m, r, initiator, root, req->items,
+                                   req->item_count, actor, resp->destroyed,
+                                   reply_allowed, out) != 0)
+            return -1;
+        return 1;
+    default:
+        return -1;
+    }
 }
 
 /* ---- lifecycle ---------------------------------------------------------- */

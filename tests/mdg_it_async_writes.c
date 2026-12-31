@@ -111,6 +111,7 @@ static int setup_dirs(unsigned workers)
     snprintf(key_path, sizeof key_path, "%s/server.key", MDG_TEST_CERT_DIR);
     n = snprintf(text, sizeof text,
                  "domain = example.test\n"
+                 "muc_domain = conference.example.test\n"
                  "listen = 127.0.0.1:0\n"
                  "cert = %s\n"
                  "key = %s\n"
@@ -526,6 +527,14 @@ static void expect_prefs_result(mdg_tc *tc, const char *label, const char *id,
 static void check_db_prefs(const char *owner, const char *def,
                            int always_n, int never_n);
 
+static void muc_join_creator(mdg_tc *tc, const char *room,
+                             const char *nick);
+static void muc_owner_send(mdg_tc *tc, const char *id, const char *room,
+                           const char *fields);
+static int wait_db_muc_text(const char *kind, const char *room,
+                            const char *arg, const char *want,
+                            int timeout_ms);
+
 static void test_direct_mode_not_gated(void)
 {
     int before = g_failures;
@@ -563,6 +572,17 @@ static void test_direct_mode_not_gated(void)
                                     "roster", "bob@example.test",
                                     "carol@example.test");
                 check_db_prefs("admin@example.test", "roster", 1, 1);
+                {
+                    const char *room =
+                        "directmuc@conference.example.test";
+
+                    muc_join_creator(a, room, "n1");
+                    muc_owner_send(a, "d4", room, NULL);
+                    expect_result_id(a, "direct muc activate result", "d4",
+                                     NULL);
+                    CHECK(wait_db_muc_text("state", room, NULL, "active",
+                                           3000) == 1);
+                }
                 CHECK(!file_exists(gate_suffix(gate, "reached")));
                 CHECK(child.running != 0);
             }
@@ -4048,6 +4068,941 @@ static void test_offline_take_late_close(void)
     mdg_test_remove_dir(g_dir);
 }
 
+#define MUC_ROOMCONF_FORM                                                      \
+    "<field var='FORM_TYPE'><value>"                                          \
+    "http://jabber.org/protocol/muc#roomconfig</value></field>"
+
+static int db_muc_get_text(const char *sql_kind, const char *room,
+                           const char *arg, char *out, size_t cap)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    const char *sql = NULL;
+    int rc;
+    int found = 0;
+
+    if (out && cap > 0)
+        out[0] = '\0';
+    if (strcmp(sql_kind, "state") == 0) {
+        sql = "SELECT state FROM rooms WHERE jid=?1";
+    } else if (strcmp(sql_kind, "config") == 0) {
+        sql = "SELECT value FROM room_config WHERE room=?1 AND var=?2";
+    } else if (strcmp(sql_kind, "aff") == 0) {
+        sql = "SELECT affiliation FROM room_affiliations "
+              "WHERE room=?1 AND jid=?2";
+    } else {
+        return -1;
+    }
+    if (sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, room, -1, SQLITE_TRANSIENT);
+    if (strcmp(sql_kind, "state") != 0)
+        sqlite3_bind_text(st, 2, arg, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        const unsigned char *txt = sqlite3_column_text(st, 0);
+
+        if (out && cap > 0)
+            snprintf(out, cap, "%s", txt ? (const char *)txt : "");
+        found = 1;
+    } else if (rc != SQLITE_DONE) {
+        found = -1;
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return found;
+}
+
+static int db_muc_room_exists(const char *room)
+{
+    char state[32];
+
+    return db_muc_get_text("state", room, NULL, state, sizeof state);
+}
+
+static int wait_db_muc_text(const char *kind, const char *room,
+                            const char *arg, const char *want,
+                            int timeout_ms)
+{
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        char got[512];
+
+        if (db_muc_get_text(kind, room, arg, got, sizeof got) == 1 &&
+            strcmp(got, want) == 0)
+            return 1;
+        if (xp_wall_ms() >= deadline)
+            return 0;
+        mdg_thread_sleep_ms(10);
+    }
+}
+
+static void send_muc_xml(mdg_tc *tc, const char *xml)
+{
+    sp_node *sp = NULL;
+    sg_node *sg = NULL;
+
+    CHECK(mdg_sp_parse_stanza(xml, strlen(xml), &sp) == MDG_SG_OK && sp);
+    if (sp) {
+        CHECK(mdg_sg_from_sp(sp, NULL, &sg) == MDG_SG_OK && sg);
+        if (sg)
+            CHECK(mdg_tc_send_stanza(tc, sg) == 0);
+    }
+    mdg_sg_free(sg);
+    mdg_sp_free(sp);
+}
+
+static void muc_join_send(mdg_tc *tc, const char *room, const char *nick)
+{
+    char xml[1024];
+
+    snprintf(xml, sizeof xml,
+             "<presence to='%s/%s'>"
+             "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+             room, nick);
+    send_muc_xml(tc, xml);
+}
+
+static void muc_join_creator(mdg_tc *tc, const char *room, const char *nick)
+{
+    sp_node *s;
+
+    muc_join_send(tc, room, nick);
+    s = collect_stanza(tc, "muc creator join", 4000);
+    if (s) {
+        CHECK(s->local && strcmp(s->local, "presence") == 0);
+        mdg_tc_stanza_free(s);
+    }
+}
+
+static void muc_join_active(mdg_tc *tc, const char *room, const char *nick)
+{
+    sp_node *s;
+
+    muc_join_send(tc, room, nick);
+    s = collect_stanza(tc, "muc active join", 4000);
+    if (s)
+        mdg_tc_stanza_free(s);
+}
+
+static void muc_owner_send(mdg_tc *tc, const char *id, const char *room,
+                           const char *fields)
+{
+    char xml[4096];
+
+    snprintf(xml, sizeof xml,
+             "<iq type='set' id='%s' to='%s'>"
+             "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+             "<x xmlns='jabber:x:data' type='submit'>%s</x>"
+             "</query></iq>",
+             id, room, fields ? fields : "");
+    send_muc_xml(tc, xml);
+}
+
+static void muc_admin_send(mdg_tc *tc, const char *id, const char *room,
+                           const char *items)
+{
+    char xml[4096];
+
+    snprintf(xml, sizeof xml,
+             "<iq type='set' id='%s' to='%s'>"
+             "<query xmlns='http://jabber.org/protocol/muc#admin'>"
+             "%s</query></iq>",
+             id, room, items);
+    send_muc_xml(tc, xml);
+}
+
+static void muc_owner_destroy_send(mdg_tc *tc, const char *id,
+                                   const char *room, const char *alt,
+                                   const char *reason)
+{
+    char xml[2048];
+
+    if (alt && reason) {
+        snprintf(xml, sizeof xml,
+                 "<iq type='set' id='%s' to='%s'>"
+                 "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                 "<destroy jid='%s'><reason>%s</reason></destroy>"
+                 "</query></iq>",
+                 id, room, alt, reason);
+    } else {
+        snprintf(xml, sizeof xml,
+                 "<iq type='set' id='%s' to='%s'>"
+                 "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                 "<destroy/></query></iq>",
+                 id, room);
+    }
+    send_muc_xml(tc, xml);
+}
+
+static void muc_cancel_send(mdg_tc *tc, const char *id, const char *room)
+{
+    char xml[1024];
+
+    snprintf(xml, sizeof xml,
+             "<iq type='set' id='%s' to='%s'>"
+             "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+             "<x xmlns='jabber:x:data' type='cancel'/></query></iq>",
+             id, room);
+    send_muc_xml(tc, xml);
+}
+
+static int sp_tree_has_text(const sp_node *n, const char *want)
+{
+    size_t i;
+
+    if (!n)
+        return 0;
+    if (n->text && strcmp(n->text, want) == 0)
+        return 1;
+    for (i = 0; i < n->child_count; i++) {
+        if (sp_tree_has_text(&n->children[i], want))
+            return 1;
+    }
+    return 0;
+}
+
+static int sp_tree_has_local_name(const sp_node *n, const char *want)
+{
+    size_t i;
+
+    if (!n)
+        return 0;
+    if (n->local && strcmp(n->local, want) == 0)
+        return 1;
+    for (i = 0; i < n->child_count; i++) {
+        if (sp_tree_has_local_name(&n->children[i], want))
+            return 1;
+    }
+    return 0;
+}
+
+static void expect_muc_error(mdg_tc *tc, const char *label, const char *id,
+                             const char *err_type, const char *cond)
+{
+    sp_node *s = collect_stanza(tc, label, 4000);
+    const sp_node *err = NULL;
+    size_t i;
+
+    if (!s)
+        return;
+    CHECK(s->local && strcmp(s->local, "iq") == 0);
+    CHECK_STR(mdg_sp_attr(s, "type"), "error");
+    CHECK_STR(mdg_sp_attr(s, "id"), id);
+    for (i = 0; i < s->child_count; i++) {
+        if (s->children[i].local &&
+            strcmp(s->children[i].local, "error") == 0) {
+            err = &s->children[i];
+            break;
+        }
+    }
+    CHECK(err != NULL);
+    if (err) {
+        CHECK_STR(mdg_sp_attr(err, "type"), err_type);
+        CHECK(sp_tree_has_local_name(err, cond));
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_muc_notice(mdg_tc *tc, const char *label, const char *code)
+{
+    sp_node *s = collect_stanza(tc, label, 4000);
+
+    if (!s)
+        return;
+    CHECK(s->local && strcmp(s->local, "message") == 0);
+    CHECK(sp_tree_has_text(s, "104"));
+    CHECK(sp_tree_has_text(s, code));
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_muc_presence_unavail(mdg_tc *tc, const char *label,
+                                        int want_322)
+{
+    sp_node *s = collect_stanza(tc, label, 4000);
+
+    if (!s)
+        return;
+    CHECK(s->local && strcmp(s->local, "presence") == 0);
+    CHECK_STR(mdg_sp_attr(s, "type"), "unavailable");
+    if (want_322) {
+        CHECK(sp_tree_has_text(s, "110"));
+        CHECK(sp_tree_has_text(s, "322"));
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void test_muc_activate_commit_before_emit_rollback(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "muc_config", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            if (a && connect_account(a, port, "alice", "secret", "r1") == 0) {
+                const char *room = "actw@conference.example.test";
+                char got[64];
+
+                muc_join_creator(a, room, "n1");
+                muc_owner_send(a, "a1", room,
+                               MUC_ROOMCONF_FORM
+                               "<field var='muc#roomconfig_persistentroom'>"
+                               "<value>1</value></field>");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_no_stanza(a, "activate held no IQ", 150);
+                CHECK(db_muc_get_text("state", room, NULL, got,
+                                      sizeof got) == 1);
+                CHECK_STR(got, "locked");
+                CHECK(db_muc_get_text(
+                          "config", room, "muc#roomconfig_persistentroom",
+                          got, sizeof got) != 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_result_id(a, "activate result", "a1", NULL);
+                CHECK(wait_db_muc_text("state", room, NULL, "active",
+                                       3000) == 1);
+                CHECK(wait_db_muc_text(
+                          "config", room, "muc#roomconfig_persistentroom",
+                          "1", 3000) == 1);
+
+                /* Rollback failure keeps locked room/config unchanged. */
+                muc_join_creator(a, "actfail@conference.example.test", "n1");
+                CHECK(mdg_test_write_file(gate_suffix(gate, "fail"), "1") ==
+                      0);
+                muc_owner_send(
+                    a, "a2", "actfail@conference.example.test",
+                    MUC_ROOMCONF_FORM
+                    "<field var='muc#roomconfig_persistentroom'>"
+                    "<value>1</value></field>");
+                expect_muc_error(a, "activate rollback error", "a2", "wait",
+                                 "internal-server-error");
+                expect_no_stanza(a, "activate rollback single error", 150);
+                CHECK(db_muc_get_text("state",
+                                      "actfail@conference.example.test",
+                                      NULL, got, sizeof got) == 1);
+                CHECK_STR(got, "locked");
+                CHECK(db_muc_get_text(
+                          "config", "actfail@conference.example.test",
+                          "muc#roomconfig_persistentroom", got,
+                          sizeof got) != 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "muc activate commit before emit");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+
+static void test_muc_reconfigure_single_tx_victim_and_destroy(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "muc_config", NULL, NULL) ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                const char *room = "rcw@conference.example.test";
+                const char *room2 = "rcfail@conference.example.test";
+                char got[64];
+                uint64_t deadline;
+
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                muc_join_creator(a, room, "n1");
+                muc_owner_send(a, "act0", room, NULL);
+                expect_result_id(a, "setup activate", "act0", NULL);
+                muc_join_active(b, room, "n2");
+                send_presence_msg(a, NULL, "unavailable",
+                                  "rcw@conference.example.test/n1", NULL);
+                drain_stanzas(a);
+                drain_stanzas(b);
+                remove(gate_suffix(gate, "release"));
+                remove(gate_suffix(gate, "reached"));
+                muc_owner_send(a, "rc1", room,
+                               MUC_ROOMCONF_FORM
+                               "<field var='muc#roomconfig_persistentroom'>"
+                               "<value>0</value></field>"
+                               "<field var='muc#roomconfig_membersonly'>"
+                               "<value>1</value></field>"
+                               "<field var='muc#roomconfig_whois'>"
+                               "<value>moderators</value></field>"
+                               "<field var='muc#roomconfig_maxusers'>"
+                               "<value>50</value></field>");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_no_stanza(a, "reconfigure held no IQ", 150);
+                expect_no_stanza(b, "reconfigure held no victim", 100);
+                CHECK(db_muc_room_exists(room) == 1);
+                CHECK(db_muc_get_text("config", room,
+                                      "muc#roomconfig_membersonly", got,
+                                      sizeof got) == 1);
+                CHECK_STR(got, "0");
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_result_id(a, "reconfigure result", "rc1", NULL);
+                expect_muc_presence_unavail(b, "reconfigure victim", 1);
+                deadline = xp_wall_ms() + 3000u;
+                while (db_muc_room_exists(room) == 1 &&
+                       xp_wall_ms() < deadline)
+                    mdg_thread_sleep_ms(10);
+                CHECK(db_muc_room_exists(room) == 0);
+
+                /* Setup second room while release exists, then fail. */
+                muc_join_creator(a, room2, "n1");
+                muc_owner_send(a, "act1", room2, NULL);
+                expect_result_id(a, "setup activate 2", "act1", NULL);
+                muc_join_active(b, room2, "n2");
+                send_presence_msg(a, NULL, "unavailable",
+                                  "rcfail@conference.example.test/n1", NULL);
+                drain_stanzas(a);
+                drain_stanzas(b);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "fail"), "1") ==
+                      0);
+                muc_owner_send(a, "rc2", room2,
+                               MUC_ROOMCONF_FORM
+                               "<field var='muc#roomconfig_persistentroom'>"
+                               "<value>0</value></field>"
+                               "<field var='muc#roomconfig_membersonly'>"
+                               "<value>1</value></field>"
+                               "<field var='muc#roomconfig_whois'>"
+                               "<value>moderators</value></field>"
+                               "<field var='muc#roomconfig_maxusers'>"
+                               "<value>50</value></field>");
+                expect_muc_error(a, "reconfigure rollback error", "rc2",
+                                 "wait", "internal-server-error");
+                expect_no_stanza(a, "reconfigure rollback no extra", 150);
+                expect_no_stanza(b, "reconfigure rollback no victim", 100);
+                CHECK(db_muc_room_exists(room2) == 1);
+                CHECK(db_muc_get_text("config", room2,
+                                      "muc#roomconfig_membersonly", got,
+                                      sizeof got) == 1);
+                CHECK_STR(got, "0");
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "muc reconfigure single tx");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_muc_owner_destroy_and_cancel_commit_before_emit(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "muc_owner_destroy", NULL,
+                        NULL) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                const char *room = "dsty@conference.example.test";
+                sp_node *s;
+
+                muc_join_creator(a, room, "n1");
+                muc_owner_send(a, "p1", room,
+                               MUC_ROOMCONF_FORM
+                               "<field var='muc#roomconfig_persistentroom'>"
+                               "<value>1</value></field>");
+                expect_result_id(a, "destroy setup activate", "p1", NULL);
+                muc_join_active(b, room, "n2");
+                drain_stanzas(a);
+                drain_stanzas(b);
+                muc_owner_destroy_send(a, "d1", room,
+                                       "alt@example.test/room", "bye");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_no_stanza(a, "destroy held no IQ", 150);
+                expect_no_stanza(b, "destroy held no presence", 100);
+                CHECK(db_muc_room_exists(room) == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                s = collect_stanza(a, "destroy alice presence", 4000);
+                if (s) {
+                    CHECK_STR(s->local, "presence");
+                    CHECK_STR(mdg_sp_attr(s, "type"), "unavailable");
+                    mdg_tc_stanza_free(s);
+                }
+                expect_result_id(a, "owner destroy result", "d1", NULL);
+                s = collect_stanza(b, "destroy bob presence", 4000);
+                if (s) {
+                    CHECK_STR(s->local, "presence");
+                    CHECK_STR(mdg_sp_attr(s, "type"), "unavailable");
+                    mdg_tc_stanza_free(s);
+                }
+                CHECK(wait_db_muc_text("state", room, NULL, "", 1) == 0);
+                {
+                    uint64_t deadline = xp_wall_ms() + 3000u;
+
+                    while (db_muc_room_exists(room) == 1 &&
+                           xp_wall_ms() < deadline)
+                        mdg_thread_sleep_ms(10);
+                    CHECK(db_muc_room_exists(room) == 0);
+                }
+
+                /* Rollback failure leaves locked room intact. */
+                muc_join_creator(a, "dfail@conference.example.test", "n1");
+                CHECK(mdg_test_write_file(gate_suffix(gate, "fail"), "1") ==
+                      0);
+                muc_owner_destroy_send(a, "d2",
+                                       "dfail@conference.example.test", NULL,
+                                       NULL);
+                expect_muc_error(a, "owner destroy rollback error", "d2",
+                                 "wait", "internal-server-error");
+                expect_no_stanza(a, "owner destroy rollback no extra", 150);
+                CHECK(db_muc_room_exists("dfail@conference.example.test") ==
+                      1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "muc owner destroy commit before emit");
+
+    /* Cancel locked-room destroy with its own gate selector. */
+    memset(&child, 0, sizeof child);
+    loop = NULL;
+    a = NULL;
+    b = NULL;
+    port = 0;
+    if (setup_dirs(2) == 0) {
+        gate = gate_path();
+        if (start_server_ex(&child, &port, gate, "muc_cancel_destroy", NULL,
+                            NULL) == 0) {
+            loop = xp_io_create();
+            CHECK(loop != NULL);
+            if (loop) {
+                a = new_client(loop);
+                if (a &&
+                    connect_account(a, port, "alice", "secret", "r1") == 0) {
+                    const char *room = "cancw@conference.example.test";
+                    const char *room2 = "canfail@conference.example.test";
+                    sp_node *s;
+
+                    muc_join_creator(a, room, "n1");
+                    muc_cancel_send(a, "c1", room);
+                    CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                         3000) == 1);
+                    expect_no_stanza(a, "cancel held no IQ", 150);
+                    CHECK(db_muc_room_exists(room) == 1);
+                    CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                              "1") == 0);
+                    expect_result_id(a, "cancel locked result", "c1", NULL);
+                    s = collect_stanza(a, "cancel destroy presence", 4000);
+                    if (s) {
+                        CHECK_STR(s->local, "presence");
+                        CHECK_STR(mdg_sp_attr(s, "type"), "unavailable");
+                        mdg_tc_stanza_free(s);
+                    }
+                    {
+                        uint64_t deadline = xp_wall_ms() + 3000u;
+
+                        while (db_muc_room_exists(room) == 1 &&
+                               xp_wall_ms() < deadline)
+                            mdg_thread_sleep_ms(10);
+                        CHECK(db_muc_room_exists(room) == 0);
+                    }
+                    muc_join_creator(a, room2, "n1");
+                    CHECK(mdg_test_write_file(gate_suffix(gate, "fail"),
+                                              "1") == 0);
+                    muc_cancel_send(a, "c2", room2);
+                    expect_muc_error(a, "cancel rollback error", "c2",
+                                     "wait", "internal-server-error");
+                    expect_no_stanza(a, "cancel rollback no extra", 150);
+                    CHECK(db_muc_room_exists(room2) == 1);
+                    CHECK(child.running != 0);
+                }
+            }
+        }
+        mdg_tc_destroy(a);
+        mdg_tc_destroy(b);
+        if (loop)
+            xp_io_destroy(loop);
+        stop_server(&child, "muc cancel destroy commit before emit");
+        mdg_test_remove_dir(g_dir);
+    }
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+}
+
+static void test_muc_admin_commit_before_emit_rollback(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    mdg_tc *c = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "muc_admin", NULL, NULL) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            c = new_client(loop);
+            if (a && b && c &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0 &&
+                connect_account(c, port, "carol", "secret", "r1") == 0) {
+                const char *room = "admw@conference.example.test";
+                char got[64];
+
+                muc_join_creator(a, room, "n1");
+                muc_owner_send(a, "p1", room,
+                               MUC_ROOMCONF_FORM
+                               "<field var='muc#roomconfig_persistentroom'>"
+                               "<value>1</value></field>");
+                expect_result_id(a, "admin setup activate", "p1", NULL);
+                muc_join_active(b, room, "n2");
+                muc_join_active(c, room, "n3");
+                drain_stanzas(a);
+                drain_stanzas(b);
+                drain_stanzas(c);
+
+                /* Affiliation batch held, then commits with IQ-before-pushes. */
+                muc_admin_send(a, "m1", room,
+                               "<item affiliation='member' "
+                               "jid='bob@example.test'/>");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_no_stanza(a, "admin aff held no IQ", 150);
+                expect_no_stanza(b, "admin aff held no presence", 100);
+                expect_no_stanza(c, "admin aff held no presence c", 100);
+                CHECK(db_muc_get_text("aff", room, "bob@example.test", got,
+                                      sizeof got) != 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_result_id(a, "admin aff result", "m1", NULL);
+                {
+                    sp_node *ps = collect_stanza(
+                        a, "admin aff presence order", 4000);
+
+                    if (ps) {
+                        CHECK_STR(ps->local, "presence");
+                        mdg_tc_stanza_free(ps);
+                    }
+                }
+                drain_stanzas(a);
+                drain_stanzas(b);
+                drain_stanzas(c);
+                CHECK(wait_db_muc_text("aff", room, "bob@example.test",
+                                       "member", 3000) == 1);
+
+                /* Rollback leaves affiliation and room state unchanged. */
+                CHECK(mdg_test_write_file(gate_suffix(gate, "fail"), "1") ==
+                      0);
+                muc_admin_send(a, "m2", room,
+                               "<item affiliation='member' "
+                               "jid='carol@example.test'/>");
+                expect_muc_error(a, "admin aff rollback error", "m2", "wait",
+                                 "internal-server-error");
+                expect_no_stanza(a, "admin aff rollback no extra", 150);
+                expect_no_stanza(b, "admin aff rollback no presence b", 100);
+                expect_no_stanza(c, "admin aff rollback no presence c", 100);
+                CHECK(db_muc_get_text("aff", room, "carol@example.test", got,
+                                      sizeof got) != 1);
+
+                /* Role batch success: IQ result before role presences. */
+                remove(gate_suffix(gate, "fail"));
+                muc_admin_send(a, "r1", room,
+                               "<item nick='n2' role='moderator'/>");
+                expect_result_id(a, "admin role result", "r1", NULL);
+                {
+                    sp_node *ps = collect_stanza(
+                        a, "admin role presence order", 4000);
+
+                    if (ps) {
+                        CHECK_STR(ps->local, "presence");
+                        mdg_tc_stanza_free(ps);
+                    }
+                }
+                drain_stanzas(a);
+                drain_stanzas(b);
+                drain_stanzas(c);
+                CHECK(db_muc_room_exists(room) == 1);
+
+                /* Role batch failure emits one error and no presences. */
+                CHECK(mdg_test_write_file(gate_suffix(gate, "fail"), "1") ==
+                      0);
+                muc_admin_send(a, "r2", room,
+                               "<item nick='n3' role='visitor'/>");
+                expect_muc_error(a, "admin role rollback error", "r2", "wait",
+                                 "internal-server-error");
+                expect_no_stanza(a, "admin role rollback no extra", 150);
+                expect_no_stanza(b, "admin role rollback no presence b", 100);
+                expect_no_stanza(c, "admin role rollback no presence c", 100);
+                CHECK(db_muc_room_exists(room) == 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    mdg_tc_destroy(c);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "muc admin commit before emit");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_muc_config_timeout_late_and_closed(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    mdg_tc *c = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "muc_config", NULL, "500") ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            c = new_client(loop);
+            if (a && b && c &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0 &&
+                connect_account(c, port, "carol", "secret", "r1") == 0) {
+                const char *room = "tow@conference.example.test";
+                char got[64];
+
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                muc_join_creator(a, room, "n1");
+                muc_owner_send(a, "p0", room,
+                               MUC_ROOMCONF_FORM
+                               "<field var='muc#roomconfig_persistentroom'>"
+                               "<value>1</value></field>");
+                expect_result_id(a, "timeout setup activate", "p0", NULL);
+                muc_join_active(b, room, "n2");
+                muc_join_active(c, room, "n3");
+                drain_stanzas(a);
+                drain_stanzas(b);
+                drain_stanzas(c);
+                remove(gate_suffix(gate, "release"));
+                remove(gate_suffix(gate, "reached"));
+                muc_owner_send(a, "to1", room,
+                               MUC_ROOMCONF_FORM
+                               "<field var='muc#roomconfig_persistentroom'>"
+                               "<value>1</value></field>"
+                               "<field var='muc#roomconfig_whois'>"
+                               "<value>anyone</value></field>"
+                               "<field var='muc#roomconfig_maxusers'>"
+                               "<value>50</value></field>");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_muc_error(a, "muc config timeout error", "to1",
+                                 "wait", "internal-server-error");
+                expect_no_stanza(a, "muc timeout single error", 150);
+                expect_no_stanza(b, "muc timeout no early notice", 100);
+                CHECK(db_muc_get_text("config", room,
+                                      "muc#roomconfig_whois", got,
+                                      sizeof got) == 1);
+                CHECK_STR(got, "moderators");
+                CHECK(log_count("async muc config timed out") == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(wait_db_muc_text("config", room,
+                                       "muc#roomconfig_whois", "anyone",
+                                       3000) == 1);
+                expect_muc_notice(b, "muc timeout late bob notice", "172");
+                expect_muc_notice(c, "muc timeout late carol notice", "172");
+                expect_no_stanza(a, "muc timeout late no duplicate IQ", 150);
+                CHECK(log_count("async muc config timed out") == 1);
+                CHECK(child.running != 0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    mdg_tc_destroy(c);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "muc config timeout late");
+
+    /* Closed initiator: commit and notify others, suppress stale output. */
+    memset(&child, 0, sizeof child);
+    loop = NULL;
+    a = NULL;
+    b = NULL;
+    c = NULL;
+    port = 0;
+    if (setup_dirs(2) == 0) {
+        gate = gate_path();
+        if (start_server_ex(&child, &port, gate, "muc_config", NULL,
+                            "20000") == 0) {
+            loop = xp_io_create();
+            CHECK(loop != NULL);
+            if (loop) {
+                a = new_client(loop);
+                b = new_client(loop);
+                if (a && b &&
+                    connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                    connect_account(b, port, "bob", "secret", "r1") == 0) {
+                    const char *room = "clw@conference.example.test";
+
+                    CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                              "1") == 0);
+                    muc_join_creator(a, room, "n1");
+                    muc_owner_send(a, "p1", room,
+                                   MUC_ROOMCONF_FORM
+                                   "<field var='muc#roomconfig_persistentroom'>"
+                                   "<value>1</value></field>");
+                    expect_result_id(a, "closed setup activate", "p1", NULL);
+                    muc_join_active(b, room, "n2");
+                    drain_stanzas(a);
+                    drain_stanzas(b);
+                    remove(gate_suffix(gate, "release"));
+                    remove(gate_suffix(gate, "reached"));
+                    muc_owner_send(a, "cl1", room,
+                                   MUC_ROOMCONF_FORM
+                                   "<field var='muc#roomconfig_persistentroom'>"
+                                   "<value>1</value></field>"
+                                   "<field var='muc#roomconfig_whois'>"
+                                   "<value>anyone</value></field>"
+                                   "<field var='muc#roomconfig_maxusers'>"
+                                   "<value>50</value></field>");
+                    CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                         3000) == 1);
+                    CHECK(mdg_tc_close(a) == 0);
+                    (void)mdg_tc_pump(a, 100);
+                    CHECK(mdg_test_wait_log(
+                              g_log, "write gate deferred event kind 3", 3000) ==
+                          1);
+                    CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                              "1") == 0);
+                    CHECK(wait_db_muc_text("config", room,
+                                           "muc#roomconfig_whois", "anyone",
+                                           3000) == 1);
+                    expect_muc_notice(b, "closed late bob notice", "172");
+                    CHECK(mdg_test_wait_log(
+                              g_log, "write gate replay event kind 3", 3000) ==
+                          1);
+                    CHECK(child.running != 0);
+                }
+            }
+        }
+        mdg_tc_destroy(a);
+        mdg_tc_destroy(b);
+        if (loop)
+            xp_io_destroy(loop);
+        stop_server(&child, "muc config closed requester");
+        mdg_test_remove_dir(g_dir);
+    }
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -4080,6 +5035,11 @@ int main(void)
     test_offline_take_commit_before_emit();
     test_offline_take_rollback_retry();
     test_offline_take_late_close();
+    test_muc_activate_commit_before_emit_rollback();
+    test_muc_reconfigure_single_tx_victim_and_destroy();
+    test_muc_owner_destroy_and_cancel_commit_before_emit();
+    test_muc_admin_commit_before_emit_rollback();
+    test_muc_config_timeout_late_and_closed();
     test_direct_mode_not_gated();
     xp_io_global_cleanup();
     if (g_failures) {

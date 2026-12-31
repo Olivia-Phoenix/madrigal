@@ -80,7 +80,8 @@ and `regionq` are linked PRIVATE.
   worker/mailbox mode only, reader_threads=1, completion wake = xp_io_wake on
   the state-owner loop; generic op-descriptor framework `mdg_async_ops.h`
   defines `mdg_async_kind` (including `MUC_CONFIG`/`MUC_ARCHIVE`/`MUC_LEAVE_BG`/
-  `MUC_SWEEP` kinds; MUC descriptors register from M2), ordering keys
+  `MUC_SWEEP` kinds; `MUC_CONFIG` registered in M2, other MUC descriptors
+  later), ordering keys
   `mdg_async_key` (`GLOBAL`/`ACCOUNT`/`ROOM`/`ARCHIVE`, max 4; account/room
   exact value match, zero-length `ARCHIVE` matches only `ARCHIVE`, global or
   zero-key write blocks all), `mdg_async_pending_view` (token, kind, conn,
@@ -213,6 +214,24 @@ and `regionq` are linked PRIVATE.
   `mdg_muc_test_bump_room_gen`/`mdg_muc_test_room_lock_deadline`;
   `mdg_muc_session_room_keys` emits deduped occupied `ROOM` keys for a session
   and returns `SIZE_MAX` on cap overflow for GLOBAL collapse),
+  `mdg_muc_async.[ch]` (Phase 4.3 M2 MUC config/owner/admin async writes:
+  `mdg_async_desc_muc_config` with bounded mdg_muc_cfg_request/response codecs
+  for `ACTIVATE`, `RECONFIGURE`, `OWNER_DESTROY`, `CANCEL_DESTROY`, `ADMIN_AFF`
+  and `ADMIN_ROLE` including admin item arrays/config/destroy snapshot DTOs;
+  exec runs shared MUC txn helpers on the writer (`muc_config`/`muc_owner_destroy`/
+  `muc_cancel_destroy`/`muc_admin` gate selectors), single-tx Q2 reconfigure
+  destroy; state-owner wrapper validates owner/admin IQ writes (owner errors
+  fall back sync, admin validation errors return exact sync error without
+  submit; submit failure maps wait/internal, never sync fallback) and submits
+  with `ROOM` + `ACCOUNT` keys; continuation guards room `gen`, applies
+  committed RAM config/victim/destroy/admin mutations and emits exact sync
+  order (IQ result, 110/322 victims, destroy presences, role/aff updates,
+  notices) via frozen delivery, suppresses stale initiator conn output on
+  timeout/detach/superseded while keeping other-occupant side effects,
+  timeout emits one wait/internal IQ; duplicate late completion ignored and
+  op_ctx freed once; server worker MUC IQ branch routes writes through
+  `mdg_muc_async_handle_iq`, reads/validation fallback sync; direct `workers=1`
+  unchanged),
   `mdg_presence.[ch]` (RAM-only per-session presence state, RFC 6121 presence
   rules and Appendix A subscription transitions, pending re-delivery, removal
   side effects, directed target list with geometric vector growth and a hashed
@@ -334,7 +353,8 @@ and `regionq` are linked PRIVATE.
   `MDG_TEST_HOOKS`-only gate/timeout env hooks `MDG_TEST_ASYNC_GATE` file
   (`<gate>.reached`/`.release`/`.fail`), `MDG_TEST_ASYNC_GATE_OP` op selector
   (`roster_get`/`test_write`/`mam_prefs_set`/`roster_set`/`presence_sub`/
-  `roster_remove`/`message_archive`/`message_offline_take`),
+  `roster_remove`/`message_archive`/`message_offline_take`/`muc_config`/
+  `muc_owner_destroy`/`muc_cancel_destroy`/`muc_admin`),
   `MDG_TEST_ASYNC_SYNTHETIC_WRITE` synthetic
   write stanza trigger and `MDG_TEST_ASYNC_TIMEOUT_MS` proving
   no roster-get response before completion, strict pipelined request ordering
@@ -897,7 +917,8 @@ and `regionq` are linked PRIVATE.
   Transitional write invariant (Phase 4.3 Tasks 2-7): the service writer thread
   handles converted writes (MAM prefs set, non-remove roster set, presence
   subscription/denied-probe writes, roster removal side effects, message
-  archive writes and offline-take writes) while the global write gate blocks
+  archive writes, offline-take writes, and MUC owner config/reconfigure/destroy,
+  admin affiliation/role writes) while the global write gate blocks
   worker dispatch until pending writes complete;
   unconverted synchronous writes still run on the
   state owner only in quiescent gate intervals under the borrowed persistence

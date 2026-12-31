@@ -3,6 +3,7 @@
 #include "mdg_log.h"
 #include "mdg_mam_async.h"
 #include "mdg_message_async.h"
+#include "mdg_muc_async.h"
 #include "mdg_presence_async.h"
 #include "mdg_settings.h"
 #include "mdg_stanza.h"
@@ -283,6 +284,8 @@ const mdg_async_op_desc *mdg_async_op_desc_for(mdg_async_kind kind)
         return &mdg_async_desc_message_archive;
     case MDG_ASYNC_KIND_MESSAGE_OFFLINE_TAKE:
         return &mdg_async_desc_message_offline_take;
+    case MDG_ASYNC_KIND_MUC_CONFIG:
+        return &mdg_async_desc_muc_config;
 #ifdef MDG_TEST_HOOKS
     case MDG_ASYNC_KIND_TEST_WRITE:
         return &g_test_write_desc;

@@ -24,6 +24,7 @@
 #include "mdg_message_async.h"
 #include "mdg_presence_async.h"
 #include "mdg_muc.h"
+#include "mdg_muc_async.h"
 #include "mdg_presence.h"
 #include "mdg_registry.h"
 #include "mdg_roster.h"
@@ -1683,6 +1684,31 @@ static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
         int rc;
 
         memset(&mout, 0, sizeof mout);
+        if (strcmp(root->local, "iq") == 0 && srv->worker_mode &&
+            srv->async && be->sender_conn != MDG_WM_CONN_NONE) {
+            int submitted = 0;
+            int h = mdg_muc_async_handle_iq(
+                srv->async, &srv->muc, be->sender_conn, session, root,
+                &mout, &submitted);
+
+            if (h > 0) {
+                if (submitted) {
+                    mdg_out_free(&mout);
+                    return 1;
+                }
+                be->deliver_out(be->ctx, srv, &mout);
+                mdg_out_free(&mout);
+                return 0;
+            }
+            if (h < 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "muc async iq handling failed");
+                mdg_out_free(&mout);
+                return 0;
+            }
+            mdg_out_free(&mout);
+            memset(&mout, 0, sizeof mout);
+        }
         if (strcmp(root->local, "presence") == 0) {
             rc = mdg_muc_handle_presence(&srv->muc, session, root, &mout);
         } else if (strcmp(root->local, "message") == 0) {
