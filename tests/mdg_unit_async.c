@@ -1449,6 +1449,17 @@ static void test_submit_fail_hook(void)
     fixture_destroy(&f);
 }
 
+static void test_sync_write_tripwire(void)
+{
+    mdg_async_test_reset_sync_write_count();
+    CHECK(mdg_async_test_sync_write_count() == 0);
+    mdg_async_test_note_sync_write();
+    mdg_async_test_note_sync_write();
+    CHECK(mdg_async_test_sync_write_count() == 2);
+    mdg_async_test_reset_sync_write_count();
+    CHECK(mdg_async_test_sync_write_count() == 0);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -1467,6 +1478,7 @@ int main(void)
     test_write_detach_and_duplicate();
     test_archive_key_valid_and_intersects();
     test_submit_fail_hook();
+    test_sync_write_tripwire();
     xp_io_global_cleanup();
     if (g_failures) {
         fprintf(stderr, "mdg_unit_async: %d failure(s)\n", g_failures);

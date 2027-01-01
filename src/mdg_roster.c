@@ -1,5 +1,6 @@
 #include "mdg_roster.h"
 
+#include "mdg_async.h"
 #include "mdg_jid.h"
 #include "mdg_log.h"
 #include "mdg_presence.h"
@@ -731,7 +732,7 @@ static int handle_remove(mdg_roster *r, const mdg_session *sender,
     sg_node *result;
 
     xmp_error_clear(&err);
-    st = xmp_write_begin(r->store, &tx, &err);
+    st = (MDG_NOTE_SYNC_WRITE(), xmp_write_begin(r->store, &tx, &err));
     if (st != XMP_OK || !tx) {
         log_store_error("roster remove begin", st);
         return fail_with_error(a, out, sender, root, "wait",
@@ -856,7 +857,7 @@ static int handle_set(mdg_roster *r, const mdg_session *sender,
 
     xmp_error_clear(&err);
     memset(&stored, 0, sizeof stored);
-    st = xmp_write_begin(r->store, &tx, &err);
+    st = (MDG_NOTE_SYNC_WRITE(), xmp_write_begin(r->store, &tx, &err));
     if (st != XMP_OK || !tx) {
         log_store_error("roster set begin", st);
         return fail_with_error(a, out, sender, root, "wait",

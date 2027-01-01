@@ -6,6 +6,7 @@
 
 #include "mdg_message.h"
 
+#include "mdg_async.h"
 #include "mdg_jid.h"
 #include "mdg_log.h"
 #include "mdg_stanza.h"
@@ -720,7 +721,7 @@ static int archive_and_deliver(mdg_message *m, const mdg_session *sender,
     }
 
     xmp_error_clear(&err);
-    if (xmp_write_begin(m->store, &tx, &err) != XMP_OK || !tx) {
+    if ((MDG_NOTE_SYNC_WRITE(), xmp_write_begin(m->store, &tx, &err)) != XMP_OK || !tx) {
         if (tx) {
             xmp_rollback(tx);
             tx = NULL;
@@ -1274,7 +1275,7 @@ int mdg_message_offline_step(mdg_message *m, const mdg_session *session,
 
     memset(&page, 0, sizeof page);
     xmp_error_clear(&err);
-    if (xmp_write_begin(m->store, &tx, &err) != XMP_OK || !tx) {
+    if ((MDG_NOTE_SYNC_WRITE(), xmp_write_begin(m->store, &tx, &err)) != XMP_OK || !tx) {
         if (tx) {
             xmp_rollback(tx);
         }

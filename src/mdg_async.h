@@ -61,6 +61,14 @@ struct mdg_muc;
 #define MDG_ASYNC_DEFER_MAX_STANZAS 64u
 #define MDG_ASYNC_DEFER_MAX_BYTES (512u * 1024u)
 
+/* M7 sync-write tripwire: test builds count synchronous handler writes; all
+ * production builds compile to a no-op. */
+#ifdef MDG_TEST_HOOKS
+#define MDG_NOTE_SYNC_WRITE() mdg_async_test_note_sync_write()
+#else
+#define MDG_NOTE_SYNC_WRITE() ((void)0)
+#endif
+
 typedef struct mdg_async_callbacks {
     void *ctx;
     /* Returns nonzero when opaque conn still maps to a current active session
@@ -189,6 +197,9 @@ void mdg_async_test_set_timeout_ms(mdg_async *a, unsigned timeout_ms);
 int mdg_async_test_gate(void);
 int mdg_async_test_gate_op(const char *op_name);
 void mdg_async_test_fail_next_submit(int count);
+void mdg_async_test_note_sync_write(void);
+size_t mdg_async_test_sync_write_count(void);
+void mdg_async_test_reset_sync_write_count(void);
 int mdg_async_test_submit_write(mdg_async *a, mdg_conn_id conn,
                                 uint64_t session_serial,
                                 const char *sender_bare,

@@ -112,10 +112,26 @@ static int desc_valid_basic(const mdg_async_op_desc *desc)
 
 #ifdef MDG_TEST_HOOKS
 static int g_test_fail_next_submit;
+static size_t g_test_sync_write_count;
 
 void mdg_async_test_fail_next_submit(int count)
 {
     g_test_fail_next_submit = count > 0 ? count : 0;
+}
+
+void mdg_async_test_note_sync_write(void)
+{
+    g_test_sync_write_count++;
+}
+
+size_t mdg_async_test_sync_write_count(void)
+{
+    return g_test_sync_write_count;
+}
+
+void mdg_async_test_reset_sync_write_count(void)
+{
+    g_test_sync_write_count = 0;
 }
 
 int mdg_async_test_gate_op(const char *op_name)

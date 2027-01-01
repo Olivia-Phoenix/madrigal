@@ -3,6 +3,7 @@
 #include "mdg_test_client.h"
 #include "mdg_test_support.h"
 #include "mdg_test_template.h"
+#include "sqlite3.h"
 #include "xmpp_auth_sqlite.h"
 #include "xmpp_i18n.h"
 #include "xmpp_io.h"
@@ -269,6 +270,15 @@ static int match_iq_id(const sp_node *s, const char *id)
     return attr_value(s, "id") && strcmp(attr_value(s, "id"), id) == 0;
 }
 
+static void expect_iq_id(mdg_tc *tc, const char *id)
+{
+    sp_node *s = collect_matching(tc, 5000, match_iq_id, id, 50);
+
+    CHECK(s != NULL);
+    if (s)
+        mdg_tc_stanza_free(s);
+}
+
 static int match_message_id(const sp_node *s, const char *id)
 {
     if (!s || !s->local || strcmp(s->local, "message") != 0)
@@ -276,18 +286,90 @@ static int match_message_id(const sp_node *s, const char *id)
     return attr_value(s, "id") && strcmp(attr_value(s, "id"), id) == 0;
 }
 
-static int match_groupchat_body(const sp_node *s, const char *body)
+static const sp_node *child_text_node(const sp_node *s, const char *local)
 {
-    const sp_node *b;
+    const sp_node *c;
 
-    if (!s || !s->local || strcmp(s->local, "message") != 0)
+    if (!s)
+        return NULL;
+    c = sp_child(s, "jabber:client", local);
+    if (!c)
+        c = sp_child(s, "", local);
+    return c;
+}
+
+static int collect_expected_texts(mdg_tc *tc, const char *local,
+                                  const char *const *wants, size_t n,
+                                  int timeout_ms)
+{
+    unsigned char seen[16];
+    uint64_t deadline = xp_io_now_ms(NULL) + (uint64_t)timeout_ms;
+    size_t got = 0;
+
+    if (!tc || !local || !wants || n == 0 || n > sizeof seen)
         return 0;
-    if (!attr_value(s, "type") || strcmp(attr_value(s, "type"), "groupchat") != 0)
-        return 0;
-    b = sp_child(s, "jabber:client", "body");
-    if (!b)
-        b = sp_child(s, "", "body");
-    return b && b->text && strcmp(b->text, body) == 0;
+    memset(seen, 0, sizeof seen);
+    while (got < n) {
+        sp_node *s = NULL;
+        int r = mdg_tc_collect_stanza(tc, 50, &s);
+
+        if (r == 1 && s) {
+            if (s->local && strcmp(s->local, "message") == 0 &&
+                attr_value(s, "type") &&
+                strcmp(attr_value(s, "type"), "groupchat") == 0) {
+                const sp_node *t = child_text_node(s, local);
+
+                if (t && t->text) {
+                    size_t i;
+
+                    for (i = 0; i < n; i++) {
+                        if (!seen[i] && strcmp(t->text, wants[i]) == 0) {
+                            seen[i] = 1;
+                            got++;
+                            break;
+                        }
+                    }
+                }
+            }
+            mdg_tc_stanza_free(s);
+        } else if (r == -1) {
+            return 0;
+        }
+        if (xp_io_now_ms(NULL) >= deadline)
+            return 0;
+    }
+    return 1;
+}
+
+static int db_muc_stress_count(int messages)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    const char *sql_rooms =
+        "SELECT COUNT(*) FROM rooms WHERE jid IN "
+        "('stressroom@conference.example.test',"
+        "'stressroom2@conference.example.test')";
+    const char *sql_msgs =
+        "SELECT COUNT(*) FROM messages WHERE archive IN "
+        "(SELECT jid || '#' || generation FROM rooms WHERE jid IN "
+        "('stressroom@conference.example.test',"
+        "'stressroom2@conference.example.test'))";
+    int count = -1;
+
+    if (sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    if (sqlite3_prepare_v2(db, messages ? sql_msgs : sql_rooms, -1, &st,
+                           NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW)
+        count = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return count;
 }
 
 static void drain_briefly(mdg_tc *tc, int quiet_ms)
@@ -442,59 +524,140 @@ int main(void)
     for (i = 0; i < STRESS_CLIENTS; i++)
         CHECK(!mdg_tc_had_error(clients[i]));
 
-    /* MUC: clients 1..3 join a room, exchange a groupchat body. */
+    /* MUC: two persistent rooms, concurrent bodies/subjects, config
+     * reconfigure and join/leave churn across three clients. */
     {
-        const char *room = "stressroom@conference.example.test";
-        sp_node *s;
-        char xml[512];
+        const char *rooms[2] = {
+            "stressroom@conference.example.test",
+            "stressroom2@conference.example.test"
+        };
+        const char *act_fields =
+            "<field var='FORM_TYPE'><value>"
+            "http://jabber.org/protocol/muc#roomconfig"
+            "</value></field>"
+            "<field var='muc#roomconfig_persistentroom'>"
+            "<value>1</value></field>"
+            "<field var='muc#roomconfig_changesubject'>"
+            "<value>1</value></field>"
+            "<field var='muc#roomconfig_whois'>"
+            "<value>anyone</value></field>"
+            "<field var='muc#roomconfig_maxusers'>"
+            "<value>50</value></field>";
+        char xml[2048];
+        char bodies[6][32];
+        const char *body_ptrs[6];
+        const char *subjects[2] = { "stress-subj-0", "stress-subj-1" };
+        int r;
+        int bcount = 0;
 
-        snprintf(xml, sizeof xml,
-                 "<presence id='j1' to='%s/n1'>"
-                 "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
-                 room);
-        CHECK(send_xml(clients[1], xml) == 0);
-        drain_briefly(clients[1], 120);
-        (void)s;
-        /* Instant unlock the newly created locked room. */
-        snprintf(xml, sizeof xml,
-                 "<iq type='set' id='inst1' to='%s'>"
-                 "<query xmlns='http://jabber.org/protocol/muc#owner'>"
-                 "<x xmlns='jabber:x:data' type='submit'/></query></iq>",
-                 room);
-        CHECK(send_xml(clients[1], xml) == 0);
-        for (round = 0; round < 100; round++) {
-            sp_node *i_ = NULL;
-            int r = mdg_tc_collect_stanza(clients[1], 30, &i_);
-
-            if (r == 1 && i_) {
-                int matched = match_iq_id(i_, "inst1");
-                mdg_tc_stanza_free(i_);
-                if (matched)
-                    break;
-            } else if (r == -1) {
-                break;
-            }
-        }
-        for (i = 2; i <= 3; i++) {
+        for (r = 0; r < 2; r++) {
             snprintf(xml, sizeof xml,
-                     "<presence id='j%u' to='%s/n%u'>"
+                     "<presence id='j1r%d' to='%s/n1'>"
                      "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
-                     (unsigned)i, room, (unsigned)i);
-            CHECK(send_xml(clients[i], xml) == 0);
+                     r, rooms[r]);
+            CHECK(send_xml(clients[1], xml) == 0);
+            drain_briefly(clients[1], 80);
+            snprintf(xml, sizeof xml,
+                     "<iq type='set' id='inst%d' to='%s'>"
+                     "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                     "<x xmlns='jabber:x:data' type='submit'>%s</x>"
+                     "</query></iq>",
+                     r, rooms[r], act_fields);
+            CHECK(send_xml(clients[1], xml) == 0);
+            snprintf(xml, sizeof xml, "inst%d", r);
+            expect_iq_id(clients[1], xml);
+            for (i = 2; i <= 3; i++) {
+                snprintf(xml, sizeof xml,
+                         "<presence id='j%ur%d' to='%s/n%u'>"
+                         "<x xmlns='http://jabber.org/protocol/muc'/>"
+                         "</presence>",
+                         (unsigned)i, r, rooms[r], (unsigned)i);
+                CHECK(send_xml(clients[i], xml) == 0);
+            }
         }
         for (i = 1; i <= 3; i++)
             drain_briefly(clients[i], 120);
-        CHECK(send_xml(clients[1],
-                       "<message type='groupchat' id='g1' "
-                       "to='stressroom@conference.example.test'>"
-                       "<body>stress-hello</body></message>") == 0);
-        for (i = 1; i <= 3; i++) {
-            sp_node *got = collect_matching(clients[i], 5000,
-                                            match_groupchat_body,
-                                            "stress-hello", 50);
-            CHECK(got != NULL);
-            mdg_tc_stanza_free(got);
+
+        for (r = 0; r < 2; r++) {
+            for (i = 1; i <= 3; i++) {
+                snprintf(bodies[bcount], sizeof bodies[bcount],
+                         "stress-r%d-s%u", r, (unsigned)i);
+                snprintf(xml, sizeof xml,
+                         "<message type='groupchat' id='gb%d' to='%s'>"
+                         "<body>%s</body></message>",
+                         bcount, rooms[r], bodies[bcount]);
+                CHECK(send_xml(clients[i], xml) == 0);
+                bcount++;
+            }
         }
+        for (i = 0; i < 6; i++)
+            body_ptrs[i] = bodies[i];
+        for (i = 1; i <= 3; i++)
+            CHECK(collect_expected_texts(clients[i], "body", body_ptrs, 6,
+                                         6000) == 1);
+
+        for (r = 0; r < 2; r++) {
+            snprintf(xml, sizeof xml,
+                     "<message type='groupchat' id='gs%d' to='%s'>"
+                     "<subject>%s</subject></message>",
+                     r, rooms[r], subjects[r]);
+            CHECK(send_xml(clients[1], xml) == 0);
+        }
+        for (i = 1; i <= 3; i++)
+            CHECK(collect_expected_texts(clients[i], "subject", subjects, 2,
+                                         6000) == 1);
+
+        for (r = 0; r < 2; r++) {
+            snprintf(xml, sizeof xml,
+                     "<iq type='set' id='recfg%d' to='%s'>"
+                     "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                     "<x xmlns='jabber:x:data' type='submit'>"
+                     "<field var='FORM_TYPE'><value>"
+                     "http://jabber.org/protocol/muc#roomconfig"
+                     "</value></field>"
+                     "<field var='muc#roomconfig_persistentroom'>"
+                     "<value>1</value></field>"
+                     "<field var='muc#roomconfig_changesubject'>"
+                     "<value>1</value></field>"
+                     "<field var='muc#roomconfig_whois'>"
+                     "<value>anyone</value></field>"
+                     "<field var='muc#roomconfig_maxusers'>"
+                     "<value>60</value></field>"
+                     "</x></query></iq>",
+                     r, rooms[r]);
+            CHECK(send_xml(clients[1], xml) == 0);
+            snprintf(xml, sizeof xml, "recfg%d", r);
+            expect_iq_id(clients[1], xml);
+        }
+
+        for (round = 0; round < 2; round++) {
+            for (i = 1; i <= 3; i++) {
+                snprintf(xml, sizeof xml,
+                         "<presence type='unavailable' id='lv%u%u' "
+                         "to='%s/n%u'/>",
+                         (unsigned)round, (unsigned)i, rooms[1],
+                         (unsigned)i);
+                CHECK(send_xml(clients[i], xml) == 0);
+            }
+            for (i = 1; i <= 3; i++)
+                drain_briefly(clients[i], 60);
+            for (i = 1; i <= 3; i++) {
+                snprintf(xml, sizeof xml,
+                         "<presence id='rj%u%u' to='%s/n%u'>"
+                         "<x xmlns='http://jabber.org/protocol/muc'/>"
+                         "</presence>",
+                         (unsigned)round, (unsigned)i, rooms[1],
+                         (unsigned)i);
+                CHECK(send_xml(clients[i], xml) == 0);
+            }
+            for (i = 1; i <= 3; i++)
+                drain_briefly(clients[i], 80);
+        }
+        CHECK(!mdg_tc_had_error(clients[1]));
+        CHECK(!mdg_tc_had_error(clients[2]));
+        CHECK(!mdg_tc_had_error(clients[3]));
+        CHECK(db_muc_stress_count(0) == 2);
+        CHECK(db_muc_stress_count(1) >= 8);
     }
 
 close_clients:

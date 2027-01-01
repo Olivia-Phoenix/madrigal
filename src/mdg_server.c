@@ -3143,6 +3143,18 @@ static void mdg_server_on_completion(void *user,
     mdg_server_service_needs_drive(srv);
 }
 
+static void mdg_server_log_sync_writes(void)
+{
+#ifdef MDG_TEST_HOOKS
+    const char *v = getenv("MDG_TEST_LOG_SYNC_WRITES");
+
+    if (v && strcmp(v, "1") == 0)
+        mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT,
+                "mdg_test_hook sync_writes=%zu",
+                mdg_async_test_sync_write_count());
+#endif
+}
+
 static int mdg_server_run_workers(mdg_server *srv)
 {
     int rc = 0;
@@ -3199,6 +3211,7 @@ shutdown:
         mdg_async_destroy(srv->async);
         srv->async = NULL;
     }
+    mdg_server_log_sync_writes();
     mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "stopped");
     return rc;
 }
@@ -3534,6 +3547,7 @@ int mdg_server_run(mdg_server *srv)
             srv->drain_timer = NULL;
         }
     }
+    mdg_server_log_sync_writes();
     mdg_log(MDG_LOG_INFO, MDG_SRV_COMPONENT, "stopped");
     return rc;
 }

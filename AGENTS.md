@@ -109,7 +109,15 @@ and `regionq` are linked PRIVATE.
   continue_completion with reply_allowed=0 then frees op_ctx and releases
   keys); `mdg_async_writes_pending` and `mdg_async_keys_blocked` feed the Task
   2 write gate; `MDG_TEST_HOOKS`-only `mdg_async_test_fail_next_submit(count)`
-  forces the next submit(s) to fail without creating pending entries; optional
+  forces the next submit(s) to fail without creating pending entries, and the
+  M7 sync-write tripwire (`MDG_NOTE_SYNC_WRITE()` no-op in production,
+  `mdg_async_test_note_sync_write/count/reset` in test builds) counts
+  synchronous handler `xmp_write_begin` sites (MUC via `muc_sync_write_begin`
+  wrappers; presence/roster/message/MAM inline wrappers; MUC startup restore is
+  intentionally excluded). `mdg_server` logs
+  `mdg_test_hook sync_writes=<n>` before `stopped` when test env
+  `MDG_TEST_LOG_SYNC_WRITES=1`, proving worker-mode writes stay async while
+  direct mode remains synchronous; optional
   `muc`, `session_current`, and `session_leave_done` (M6 deferred session
   release callback)
   callbacks plus getters/forwarders let MUC continuations resolve live MUC and
@@ -348,7 +356,11 @@ and `regionq` are linked PRIVATE.
   `bench/bench_server.c` is the black-box server harness (spawns `madrigald`
   and drives real TLS/SCRAM clients through login churn, concurrent login
   batch, presence fan-out, sequential/pipelined and multi-pair archived
-  messaging, offline drain, per-connection memory and server CPU time;
+  messaging, offline drain, MUC groupchat/config workload
+  (`--muc-iters N`, default 0; one active persistent room over `--clients` members,
+  rotating groupchat senders, interleaved owner form get/config set and
+  join/leave cycle, reports `muc_groupchat count/total_ms/msgs_per_s/p50/p95/
+  p99_ms/server_cpu_ms`), per-connection memory and server CPU time;
   `--workers` spawns multi-process worker clients for clean server-side login
   and per-worker presence fan-out ceilings; `--db-sync full|normal` selects the
   benchmark server `db_sync` mode);
@@ -366,7 +378,7 @@ and `regionq` are linked PRIVATE.
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
   `run-tests.ps1` (`madrigal` is the last runner item).
-- **Tests (42):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
+- **Tests (43):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
   `mdg_cli_it`, `mdg_jid`, `mdg_stanza`, `mdg_worker_msg`, `mdg_delivery`,
   `mdg_worker`, `mdg_registry`, `mdg_roster`,
   `mdg_presence`, `mdg_message`, `mdg_router`, `mdg_mam`, `mdg_disco`,
@@ -380,8 +392,15 @@ and `regionq` are linked PRIVATE.
   `MDG_TEST_HOOKS`-only `MDG_TEST_WORKERS=2` / `=1` environment override),
   `mdg_worker_sweep_it` (workers=2 MUC locked-room sweep via state-owner tick
   with test-only `MDG_TEST_MUC_SWEEP_MS`/`MDG_TEST_MUC_LOCK_MS` overrides),
+  `mdg_muc_async_verify_it` (M7 tripwire: workers=2 run exercises all MUC
+  join/config/admin/archive/subject/leave/cancel/destroy/sweep/close-chain ops
+  and asserts `mdg_test_hook sync_writes=0`; direct workers=1 run asserts
+  `sync_writes>0` and synchronous behavior; separately registered so
+  `mdg_async_writes_it` stays under the Windows 60 s timeout),
   `mdg_workers_stress_it` (workers=3 multi-client concurrent login/presence/
-  routed messages/MUC stress with log/no-error and delivery checks),
+  routed messages plus two-room persistent MUC stress with concurrent
+  bodies/subjects, config reconfigure, 3-client join/leave churn, delivery and
+  SQLite room/archive-row checks and no-error log assertions),
   `mdg_write_gate` (global/expired-write blocking, keyed conflict/FIFO-prefix
   replay, overflow fail-closed conn close/selective drop, stale action skip,
   stop-on-submit, key extraction) and `mdg_async_writes_it` (workers=2
@@ -501,9 +520,12 @@ and `regionq` are linked PRIVATE.
   acceptor + worker threads + state-owner/control loop mailbox mode; test
   builds with `MDG_TEST_HOOKS` accept `MDG_TEST_WORKERS=N` to force mailbox mode
   with N workers including `N=1` for test-only integration runs; worker-mode
-  test hooks also read `MDG_TEST_MUC_SWEEP_MS` and `MDG_TEST_MUC_LOCK_MS`).
+  test hooks also read `MDG_TEST_MUC_SWEEP_MS` and `MDG_TEST_MUC_LOCK_MS`; the
+  M7 tripwire logs its count on shutdown when test env
+  `MDG_TEST_LOG_SYNC_WRITES=1`).
   `bench/bench_server.c` accepts `--server-workers N` (default 1) to compare
-  direct vs mailbox worker counts.
+  direct vs mailbox worker counts and `--muc-iters N` (default 0) for the MUC
+  groupchat/config workload.
   `#`/`;` full-line comments,
   lowercase keys; unknown/duplicate keys and missing required values are errors;
   relative paths (`auth_db`, `madrigal_db`, cert/key/ca/crl) resolve against the

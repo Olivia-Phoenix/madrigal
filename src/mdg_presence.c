@@ -1,5 +1,6 @@
 #include "mdg_presence.h"
 
+#include "mdg_async.h"
 #include "mdg_jid.h"
 #include "mdg_log.h"
 #include "mdg_stanza.h"
@@ -1718,7 +1719,7 @@ static int handle_probe(mdg_presence *p, const mdg_session *sender,
 
     /* Denied probe: apply inbound unsubscribed to the prober's item. */
     xmp_error_clear(&err);
-    if (xmp_write_begin(p->store, &tx, &err) != XMP_OK || !tx) {
+    if ((MDG_NOTE_SYNC_WRITE(), xmp_write_begin(p->store, &tx, &err)) != XMP_OK || !tx) {
         if (tx) {
             xmp_rollback(tx);
         }
@@ -2420,7 +2421,7 @@ static int handle_self_subscription(mdg_presence *p, const mdg_session *sender,
 
     memset(&res, 0, sizeof res);
     xmp_error_clear(&err);
-    if (xmp_write_begin(p->store, &tx, &err) != XMP_OK || !tx) {
+    if ((MDG_NOTE_SYNC_WRITE(), xmp_write_begin(p->store, &tx, &err)) != XMP_OK || !tx) {
         if (tx) {
             xmp_rollback(tx);
         }
@@ -2471,7 +2472,7 @@ static int handle_subscription_pair(mdg_presence *p, const mdg_session *sender,
 
     memset(&res, 0, sizeof res);
     xmp_error_clear(&err);
-    if (xmp_write_begin(p->store, &tx, &err) != XMP_OK || !tx) {
+    if ((MDG_NOTE_SYNC_WRITE(), xmp_write_begin(p->store, &tx, &err)) != XMP_OK || !tx) {
         if (tx) {
             xmp_rollback(tx);
         }
@@ -3039,7 +3040,7 @@ int mdg_presence_remove_txn(xmp_persistence *store, xa_db *auth_db,
         return remove_fail(out, MDG_PRESENCE_TXN_STORE_ERROR);
     if (err)
         xmp_error_clear(err);
-    if (xmp_write_begin(store, &tx, err) != XMP_OK || !tx) {
+    if ((MDG_NOTE_SYNC_WRITE(), xmp_write_begin(store, &tx, err)) != XMP_OK || !tx) {
         if (tx)
             xmp_rollback(tx);
         return remove_fail(out, MDG_PRESENCE_TXN_STORE_ERROR);
@@ -3154,7 +3155,7 @@ int mdg_presence_roster_remove(mdg_presence *p, mdg_roster *roster,
                                  "internal-server-error", out);
     }
     xmp_error_clear(&err);
-    if (xmp_write_begin(p->store, &tx, &err) != XMP_OK || !tx) {
+    if ((MDG_NOTE_SYNC_WRITE(), xmp_write_begin(p->store, &tx, &err)) != XMP_OK || !tx) {
         mdg_log(MDG_LOG_ERROR, MDG_PRESENCE_COMPONENT,
                 "roster removal write begin failed for %s", sender->full);
         if (tx)

@@ -15,6 +15,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "mdg_stanza.h"
 #include "mdg_test_client.h"
 #include "mdg_test_support.h"
 
@@ -151,6 +152,7 @@ static int setup_env(unsigned clients, unsigned login_batch, unsigned workers,
     snprintf(ca, sizeof ca, "%s/ca.pem", MDG_TEST_CERT_DIR);
     n = snprintf(text, sizeof text,
                  "domain = %s\n"
+                 "muc_domain = conference.example.test\n"
                  "listen = *:0\n"
                  "cert = %s\n"
                  "key = %s\n"
@@ -1389,13 +1391,212 @@ out:
     return rc;
 }
 
+static int send_raw_xml(mdg_tc *tc, const char *xml)
+{
+    sp_node *sp = NULL;
+    sg_node *sg = NULL;
+    int ok = -1;
+
+    if (mdg_sp_parse_stanza(xml, strlen(xml), &sp) == MDG_SG_OK && sp &&
+        mdg_sg_from_sp(sp, NULL, &sg) == MDG_SG_OK && sg &&
+        mdg_tc_send_stanza(tc, sg) == 0)
+        ok = 0;
+    mdg_sp_free(sp);
+    mdg_sg_free(sg);
+    return ok;
+}
+
+static int wait_presence_room(mdg_tc *tc, const char *room,
+                              const char *want_type, int timeout_ms)
+{
+    uint64_t deadline = xp_io_now_ms(NULL) + (uint64_t)timeout_ms;
+    size_t rlen = strlen(room);
+
+    for (;;) {
+        sp_node *s = NULL;
+        int r = mdg_tc_collect_stanza(tc, 50, &s);
+
+        if (r == 1 && s) {
+            const char *from = attr_local(s, "from");
+            const char *type = attr_local(s, "type");
+
+            if (s->local && strcmp(s->local, "presence") == 0 && from &&
+                strncmp(from, room, rlen) == 0 && from[rlen] == '/') {
+                int ok = want_type
+                             ? (type && strcmp(type, want_type) == 0)
+                             : (!type || strcmp(type, "available") == 0);
+
+                if (ok) {
+                    mdg_tc_stanza_free(s);
+                    return 0;
+                }
+                if (type && strcmp(type, "error") == 0) {
+                    mdg_tc_stanza_free(s);
+                    return -1;
+                }
+            }
+            mdg_tc_stanza_free(s);
+        } else if (r == -1) {
+            return -1;
+        }
+        if (xp_io_now_ms(NULL) >= deadline)
+            return -1;
+    }
+}
+
+static int muc_join_room(mdg_tc *tc, const char *room, const char *nick)
+{
+    char xml[512];
+
+    snprintf(xml, sizeof xml,
+             "<presence to='%s/%s'>"
+             "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+             room, nick);
+    if (send_raw_xml(tc, xml) != 0 ||
+        wait_presence_room(tc, room, NULL, 5000) != 0)
+        return -1;
+    return 0;
+}
+
+static int muc_owner_set(xp_io *loop, mdg_tc *tc, const char *id,
+                         const char *room, const char *fields)
+{
+    char xml[4096];
+
+    snprintf(xml, sizeof xml,
+             "<iq type='set' id='%s' to='%s'>"
+             "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+             "<x xmlns='jabber:x:data' type='submit'>"
+             "<field var='FORM_TYPE'><value>"
+             "http://jabber.org/protocol/muc#roomconfig"
+             "</value></field>%s</x></query></iq>",
+             id, room, fields);
+    if (send_raw_xml(tc, xml) != 0)
+        return -1;
+    return wait_iq_id(loop, tc, tc, id);
+}
+
+static int send_muc_groupchat(mdg_tc *tc, const char *id, const char *room,
+                              const char *body)
+{
+    char xml[4096];
+
+    snprintf(xml, sizeof xml,
+             "<message type='groupchat' id='%s' to='%s'>"
+             "<body>%s</body></message>",
+             id, room, body);
+    return send_raw_xml(tc, xml);
+}
+
+static int run_muc_benchmark(xp_io *loop, mdg_tc **clients,
+                             unsigned nclients, unsigned muc_iters,
+                             mdg_test_child *child, uint64_t *samples)
+{
+    const char *room = "benchmuc@conference.example.test";
+    const char *fields =
+        "<field var='muc#roomconfig_persistentroom'>"
+        "<value>1</value></field>"
+        "<field var='muc#roomconfig_changesubject'>"
+        "<value>1</value></field>"
+        "<field var='muc#roomconfig_whois'>"
+        "<value>anyone</value></field>"
+        "<field var='muc#roomconfig_maxusers'>"
+        "<value>50</value></field>";
+    char xml[4096];
+    uint64_t total = 0;
+    double cpu_start, cpu_end;
+    unsigned iter;
+    unsigned i;
+
+    if (muc_join_room(clients[0], room, "n1") != 0 ||
+        muc_owner_set(loop, clients[0], "muc-init", room, fields) != 0)
+        return -1;
+    for (i = 1; i < nclients; i++) {
+        char nick[32];
+
+        snprintf(nick, sizeof nick, "n%u", i + 1);
+        if (muc_join_room(clients[i], room, nick) != 0)
+            return -1;
+    }
+    drain_all(loop, clients, nclients, 80);
+
+    cpu_start = read_server_cpu_ms((long)child->pid);
+    for (iter = 0; iter < muc_iters; iter++) {
+        char id[32];
+        unsigned sender = iter % nclients;
+        uint64_t t0 = now_ns();
+        unsigned c;
+
+        snprintf(id, sizeof id, "mg%u", iter);
+        if (send_muc_groupchat(clients[sender], id, room, "muc-bench-body") !=
+            0)
+            return -1;
+        for (c = 0; c < nclients; c++) {
+            if (wait_message_id(loop, clients[c], clients[c], id) != 0)
+                return -1;
+        }
+        samples[iter] = now_ns() - t0;
+        total += samples[iter];
+
+        if ((iter % 20) == 5) {
+            char iid[32];
+
+            snprintf(iid, sizeof iid, "mucget%u", iter);
+            snprintf(xml, sizeof xml,
+                     "<iq type='get' id='%s' to='%s'>"
+                     "<query xmlns='http://jabber.org/protocol/muc#owner'/>"
+                     "</iq>",
+                     iid, room);
+            if (send_raw_xml(clients[0], xml) != 0 ||
+                wait_iq_id(loop, clients[0], clients[0], iid) != 0)
+                return -1;
+        } else if ((iter % 20) == 10) {
+            char sid[32];
+
+            snprintf(sid, sizeof sid, "mucset%u", iter);
+            if (muc_owner_set(loop, clients[0], sid, room, fields) != 0)
+                return -1;
+        } else if ((iter % 50) == 25 && nclients >= 2 &&
+                   iter + 1 < muc_iters) {
+            char nick[32];
+
+            snprintf(nick, sizeof nick, "n%u", nclients);
+            snprintf(xml, sizeof xml,
+                     "<presence type='unavailable' to='%s/%s'/>", room,
+                     nick);
+            if (send_raw_xml(clients[nclients - 1], xml) != 0 ||
+                wait_presence_room(clients[nclients - 1], room,
+                                   "unavailable", 5000) != 0 ||
+                muc_join_room(clients[nclients - 1], room, nick) != 0)
+                return -1;
+        }
+    }
+    cpu_end = read_server_cpu_ms((long)child->pid);
+    if (muc_iters > 0) {
+        uint64_t p50, p95, p99;
+
+        qsort(samples, muc_iters, sizeof *samples, cmp_u64);
+        p50 = samples[(muc_iters - 1) * 50 / 100];
+        p95 = samples[(muc_iters - 1) * 95 / 100];
+        p99 = samples[(muc_iters - 1) * 99 / 100];
+        printf("muc_groupchat count=%u total_ms=%.2f msgs_per_s=%.1f "
+               "p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f server_cpu_ms=%.1f\n",
+               muc_iters, (double)total / 1e6,
+               total > 0 ? (double)muc_iters * 1e9 / (double)total : 0.0,
+               (double)p50 / 1e6, (double)p95 / 1e6,
+               (double)p99 / 1e6,
+               cpu_end > cpu_start ? cpu_end - cpu_start : 0.0);
+    }
+    return 0;
+}
+
 static int run_benchmark(unsigned port, mdg_test_child *child,
                          unsigned nclients, unsigned login_iters,
                          unsigned login_batch_count, unsigned msg_iters,
                          unsigned pipe_iters, unsigned multi_iters,
                          unsigned opt_pairs, unsigned window,
                          unsigned presence_iters, unsigned offline_iters,
-                         unsigned payload_len)
+                         unsigned payload_len, unsigned muc_iters)
 {
     xp_io *loop = NULL;
     mdg_tc *clients[64];
@@ -1404,7 +1605,7 @@ static int run_benchmark(unsigned port, mdg_test_child *child,
     char *payload = NULL;
     uint64_t *samples = NULL;
     size_t max_samples = login_iters + login_batch_count + msg_iters +
-                         presence_iters + 16;
+                         presence_iters + muc_iters + 16;
     unsigned long long base_vm = 0, base_rss = 0;
     unsigned i;
     int rc = 1;
@@ -1805,6 +2006,14 @@ static int run_benchmark(unsigned port, mdg_test_child *child,
         }
     }
 
+    if (muc_iters > 0) {
+        if (run_muc_benchmark(loop, clients, nclients, muc_iters, child,
+                              samples) != 0) {
+            fprintf(stderr, "bench_server: MUC workload failed\n");
+            goto cleanup;
+        }
+    }
+
     rc = 0;
 
 cleanup:
@@ -1843,6 +2052,7 @@ int main(int argc, char **argv)
     unsigned presence_iters = 50;
     unsigned offline_iters = 100;
     unsigned payload_len = 128;
+    unsigned muc_iters = 0;
     unsigned workers = 0;
     unsigned server_workers = 1;
     unsigned worker_clients = 8;
@@ -1880,6 +2090,8 @@ int main(int argc, char **argv)
             offline_iters = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--payload") == 0 && i + 1 < argc) {
             payload_len = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--muc-iters") == 0 && i + 1 < argc) {
+            muc_iters = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
             workers = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--worker-clients") == 0 &&
@@ -1911,6 +2123,7 @@ int main(int argc, char **argv)
                    "                   [--pairs N] [--window N]\n"
                    "                   [--presence-iters N]\n"
                    "                   [--offline-iters N] [--payload N]\n"
+                   "                   [--muc-iters N]\n"
                    "                   [--workers N] [--worker-clients N]\n"
                    "                   [--worker-recipients N]\n"
                    "                   [--mp-presence-iters N]\n"
@@ -1960,6 +2173,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "bench_server: pairs must be at most 32\n");
         return 2;
     }
+    if (muc_iters > 100000) {
+        fprintf(stderr, "bench_server: muc-iters must be at most 100000\n");
+        return 2;
+    }
     if (workers > 32) {
         fprintf(stderr, "bench_server: workers must be at most 32\n");
         return 2;
@@ -1994,7 +2211,8 @@ int main(int argc, char **argv)
            MDG_BINARY, clients, login_batch, workers, server_workers, port);
     rc = run_benchmark(port, &child, clients, login_iters, login_batch,
                        msg_iters, pipe_iters, multi_iters, pairs, window,
-                       presence_iters, offline_iters, payload_len);
+                       presence_iters, offline_iters, payload_len,
+                       muc_iters);
     if (rc == 0 && workers > 0) {
         if (run_multiprocess(port, &child, self, workers, worker_clients,
                              worker_recipients, mp_presence_iters) != 0) {

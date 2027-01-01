@@ -7,6 +7,7 @@
 #include "mdg_muc.h"
 
 #include "mdg_muc_async.h"
+#include "mdg_async.h"
 #include "mdg_disco.h"
 #include "mdg_jid.h"
 #include "mdg_log.h"
@@ -26,6 +27,16 @@
 #ifdef MDG_TEST_HOOKS
 static int g_muc_test_fail_archive_phase;
 #endif
+
+/* Handlers use this wrapper so the M7 test tripwire observes every
+ * synchronous MUC persistence write; startup restore calls xmp_write_begin
+ * directly and is intentionally not counted. */
+static xmp_status muc_sync_write_begin(xmp_persistence *store, xmp_txn **tx,
+                                       xmp_error *err)
+{
+    MDG_NOTE_SYNC_WRITE();
+    return xmp_write_begin(store, tx, err);
+}
 
 static unsigned muc_lock_timeout_ms(void)
 {
@@ -844,7 +855,7 @@ static int join_create(mdg_muc *m, const mdg_session *sender,
                              "internal-server-error", "muc store failure");
     }
     xmp_error_clear(&err);
-    st = xmp_write_begin(m->store, &tx, &err);
+    st = muc_sync_write_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
                 "muc join write begin failed (status %d)", (int)st);
@@ -1362,7 +1373,7 @@ static int leave_room(mdg_muc *m, const mdg_session *sender,
         muc_presence_spec sp;
 
         xmp_error_clear(&err);
-        st = xmp_write_begin(m->store, &tx, &err);
+        st = muc_sync_write_begin(m->store, &tx, &err);
         if (st == XMP_OK && tx) {
             xmp_error_clear(&err);
             if (mdg_muc_leave_destroy_txn(tx, r->bare, &err) != 0) {
@@ -1474,7 +1485,7 @@ static int leave_room(mdg_muc *m, const mdg_session *sender,
         xmp_status st;
 
         xmp_error_clear(&err);
-        st = xmp_write_begin(m->store, &tx, &err);
+        st = muc_sync_write_begin(m->store, &tx, &err);
         if (st == XMP_OK && tx) {
             xmp_error_clear(&err);
             if (mdg_muc_leave_destroy_txn(tx, r->bare, &err) != 0) {
@@ -2316,7 +2327,7 @@ static int store_activate_room(mdg_muc *m, const char *room_bare,
     xmp_status st;
 
     xmp_error_clear(&err);
-    st = xmp_write_begin(m->store, &tx, &err);
+    st = muc_sync_write_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
                 "muc config write begin failed (status %d)", (int)st);
@@ -2348,7 +2359,7 @@ static int store_configure_room(mdg_muc *m, const char *room_bare,
     xmp_status st;
 
     xmp_error_clear(&err);
-    st = xmp_write_begin(m->store, &tx, &err);
+    st = muc_sync_write_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
                 "muc configure write begin failed (status %d)", (int)st);
@@ -2380,7 +2391,7 @@ static int store_destroy_room(mdg_muc *m, const char *room_bare)
     int destroyed = 0;
 
     xmp_error_clear(&err);
-    st = xmp_write_begin(m->store, &tx, &err);
+    st = muc_sync_write_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
                 "muc destroy write begin failed (status %d)", (int)st);
@@ -4221,7 +4232,7 @@ static int handle_groupchat_body(mdg_muc *m, const mdg_session *sender,
     req.distinct_count = dcount;
 
     xmp_error_clear(&err);
-    st = xmp_write_begin(m->store, &tx, &err);
+    st = muc_sync_write_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
                 "muc message write begin failed (status %d)", (int)st);
@@ -4354,7 +4365,7 @@ static int handle_groupchat_subject(mdg_muc *m, const mdg_session *sender,
     copy_str(req.subject, sizeof req.subject, subject_text);
 
     xmp_error_clear(&err);
-    st = xmp_write_begin(m->store, &tx, &err);
+    st = muc_sync_write_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
                 "muc subject write begin failed (status %d)", (int)st);
@@ -5415,7 +5426,7 @@ static int apply_aff_items(mdg_muc *m, mdg_muc_room *r,
     xmp_status st;
 
     xmp_error_clear(&err);
-    st = xmp_write_begin(m->store, &tx, &err);
+    st = muc_sync_write_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
                 "muc admin write begin failed (status %d)", (int)st);
@@ -7294,7 +7305,7 @@ int mdg_muc_sweep(mdg_muc *m, int64_t now_ms, mdg_out *out)
     }
     memset(&removed, 0, sizeof removed);
     xmp_error_clear(&err);
-    st = xmp_write_begin(m->store, &tx, &err);
+    st = muc_sync_write_begin(m->store, &tx, &err);
     if (st != XMP_OK || !tx) {
         mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
                 "muc sweep write begin failed (status %d)", (int)st);

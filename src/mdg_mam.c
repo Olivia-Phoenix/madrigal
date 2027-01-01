@@ -6,6 +6,7 @@
 
 #include "mdg_mam.h"
 
+#include "mdg_async.h"
 #include "mdg_jid.h"
 #include "mdg_log.h"
 #include "regionq.h"
@@ -1748,7 +1749,7 @@ static int handle_prefs_set(rq_arena *a, mdg_mam *m,
         return -1;
     }
     xmp_error_clear(&err);
-    st = xmp_write_begin(m->store, &tx, &err);
+    st = (MDG_NOTE_SYNC_WRITE(), xmp_write_begin(m->store, &tx, &err));
     if (st != XMP_OK || !tx) {
         mdg_mam_prefs_spec_free(&spec);
         log_store_error("prefs write begin", st);
