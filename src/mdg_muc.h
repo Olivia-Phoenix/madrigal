@@ -240,6 +240,26 @@ int mdg_muc_handle_message(mdg_muc *m, const mdg_session *sender,
                            const sp_node *root, mdg_out *out);
 int mdg_muc_session_leave_all(mdg_muc *m, const mdg_session *session,
                               mdg_out *out);
+
+/* M6 leave-all planning: performs RAM-only leaves synchronously into
+ * sync_out (active room with remaining occupants or persistent empty room)
+ * and snapshots destroy-needed occupied rooms (locked or active nonpersistent
+ * empty) in room order into deferred[] without mutating them. Returns 0 on
+ * success (deferred_count set), -1 on invalid arguments/capacity. */
+typedef struct {
+    char room[MDG_JID_MAX];
+    char archive[MDG_JID_MAX + 24];
+    uint64_t room_gen;
+    char nick[MDG_RESOURCE_MAX];
+    xmp_affiliation aff;
+    xmp_role role;
+} mdg_muc_leave_plan;
+
+int mdg_muc_session_leave_plan(mdg_muc *m, const mdg_session *session,
+                               int send_self, mdg_out *sync_out,
+                               mdg_muc_leave_plan *deferred,
+                               size_t deferred_cap, size_t *deferred_count);
+
 void mdg_muc_shutdown(mdg_muc *m, mdg_out *out);
 
 /* Presence state-owner preparation plan shared by the async wrapper. SYNC

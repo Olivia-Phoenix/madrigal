@@ -1746,6 +1746,62 @@ int mdg_muc_session_leave_all(mdg_muc *m, const mdg_session *session,
     return failed ? -1 : 0;
 }
 
+int mdg_muc_session_leave_plan(mdg_muc *m, const mdg_session *session,
+                               int send_self, mdg_out *sync_out,
+                               mdg_muc_leave_plan *deferred,
+                               size_t deferred_cap, size_t *deferred_count)
+{
+    size_t i = 0;
+    size_t n = 0;
+
+    if (!m || !session || !sync_out || !deferred_count ||
+        (deferred_cap > 0 && !deferred))
+        return -1;
+    memset(sync_out, 0, sizeof *sync_out);
+    *deferred_count = 0;
+    if (!m->enabled || m->shutting_down)
+        return 0;
+    while (i < m->room_count) {
+        mdg_muc_room *r = m->rooms[i];
+        mdg_muc_occupant *occ = occ_find_session(r, session);
+
+        if (!occ) {
+            i++;
+            continue;
+        }
+        if (r->state != XMP_ROOM_LOCKED &&
+            !(r->occ_count == 1 && !r->cfg.persistent)) {
+            /* No persistent write: apply the RAM-only leave and its outputs
+             * now, exactly like mdg_muc_session_leave_all. */
+            if (leave_room(m, session, NULL, r, send_self, sync_out) != 0) {
+                mdg_out_free(sync_out);
+                memset(sync_out, 0, sizeof *sync_out);
+                return -1;
+            }
+            if (i < m->room_count && m->rooms[i] == r)
+                i++;
+            continue;
+        }
+        if (n >= deferred_cap) {
+            mdg_out_free(sync_out);
+            memset(sync_out, 0, sizeof *sync_out);
+            return -1;
+        }
+        memset(&deferred[n], 0, sizeof deferred[n]);
+        copy_str(deferred[n].room, sizeof deferred[n].room, r->bare);
+        copy_str(deferred[n].archive, sizeof deferred[n].archive,
+                 r->archive ? r->archive : "");
+        deferred[n].room_gen = r->gen;
+        copy_str(deferred[n].nick, sizeof deferred[n].nick, occ->nick);
+        deferred[n].aff = occ->affiliation;
+        deferred[n].role = occ->role;
+        n++;
+        i++;
+    }
+    *deferred_count = n;
+    return 0;
+}
+
 void mdg_muc_shutdown(mdg_muc *m, mdg_out *out)
 {
     size_t i;
@@ -6531,6 +6587,141 @@ int mdg_muc_leave_empty_apply_async(
             snapshot->full, r->bare, nick);
     if (r->occ_count == 0 && !r->cfg.persistent)
         room_drop_index(m, room_find_index(m, r->bare));
+    return 1;
+}
+
+int mdg_muc_leave_bg_apply_async(mdg_muc *m,
+                                 const mdg_muc_leave_bg_request *req,
+                                 const mdg_muc_leave_bg_response *resp,
+                                 const mdg_session *live,
+                                 const mdg_session *snapshot, mdg_out *out)
+{
+    mdg_muc_room *r;
+    size_t idx = SIZE_MAX;
+    size_t i;
+    char nick[MDG_RESOURCE_MAX];
+    char from[MDG_JID_MAX + 4];
+    xmp_affiliation aff;
+    xmp_role role;
+    int locked;
+
+    (void)resp;
+    if (!m || !req || !resp || !snapshot || !out)
+        return -1;
+    r = room_find(m, req->room);
+    if (!r || r->gen != req->room_gen)
+        return 0;
+    for (i = 0; i < r->occ_count; i++) {
+        if (live && r->occ[i].session == live) {
+            idx = i;
+            break;
+        }
+        if (!live && r->occ[i].session &&
+            strcmp(r->occ[i].session->full, req->leaver_full) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == SIZE_MAX)
+        return 1;
+    locked = r->state == XMP_ROOM_LOCKED;
+    copy_str(nick, sizeof nick, r->occ[idx].nick);
+    aff = r->occ[idx].affiliation;
+    role = r->occ[idx].role;
+    occ_remove_at(r, idx);
+    if (build_from_jid(from, sizeof from, r->bare, nick) != 0)
+        return -1;
+    if (locked) {
+        if (req->send_self && snapshot->conn) {
+            muc_presence_spec sp;
+
+            memset(&sp, 0, sizeof sp);
+            sp.from = from;
+            sp.to = snapshot->full;
+            sp.unavailable = 1;
+            sp.aff = XMP_AFF_NONE;
+            sp.role = XMP_ROLE_NONE;
+            sp.destroy = 1;
+            if (out_add_presence(out, snapshot->conn, &sp) != 0)
+                return -1;
+        }
+        mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT,
+                "destroyed locked room %s", r->bare);
+        room_drop_index(m, room_find_index(m, r->bare));
+        return 1;
+    }
+    if (req->send_self) {
+        const int code110[1] = { 110 };
+        muc_presence_spec sp;
+
+        memset(&sp, 0, sizeof sp);
+        sp.from = from;
+        sp.to = snapshot->full;
+        sp.unavailable = 1;
+        sp.aff = aff;
+        sp.role = XMP_ROLE_NONE;
+        sp.jid = jid_visible(&r->cfg, role) ? snapshot->full : NULL;
+        sp.codes = code110;
+        sp.code_count = 1;
+        if (snapshot->conn &&
+            out_add_presence(out, snapshot->conn, &sp) != 0)
+            return -1;
+    }
+    for (i = 0; i < r->occ_count; i++) {
+        mdg_muc_occupant *o = &r->occ[i];
+        muc_presence_spec sp;
+
+        memset(&sp, 0, sizeof sp);
+        sp.from = from;
+        sp.to = o->session->full;
+        sp.unavailable = 1;
+        sp.aff = aff;
+        sp.role = XMP_ROLE_NONE;
+        sp.jid = jid_visible(&r->cfg, o->role) ? snapshot->full : NULL;
+        if (out_add_presence(out, o->session->conn, &sp) != 0)
+            return -1;
+    }
+    mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT,
+            "background leave %s left room %s as %s", snapshot->full,
+            r->bare, nick);
+    if (r->occ_count == 0 && !r->cfg.persistent)
+        room_drop_index(m, room_find_index(m, r->bare));
+    return 1;
+}
+
+int mdg_muc_leave_bg_fail_safe(mdg_muc *m,
+                               const mdg_muc_leave_bg_request *req,
+                               const mdg_session *live)
+{
+    mdg_muc_room *r;
+    size_t i;
+
+    if (!m || !req)
+        return -1;
+    r = room_find(m, req->room);
+    if (!r || r->gen != req->room_gen)
+        return 0;
+    for (i = 0; i < r->occ_count; i++) {
+        if (live && r->occ[i].session == live) {
+            occ_remove_at(r, i);
+            break;
+        }
+        if (!live && r->occ[i].session &&
+            strcmp(r->occ[i].session->full, req->leaver_full) == 0) {
+            occ_remove_at(r, i);
+            break;
+        }
+    }
+    if (r->state == XMP_ROOM_LOCKED ||
+        (r->occ_count == 0 && !r->cfg.persistent)) {
+        size_t idx = room_find_index(m, r->bare);
+
+        if (idx != SIZE_MAX)
+            room_drop_index(m, idx);
+    }
+    mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+            "background leave failed for %s; dropped local room state",
+            req->room);
     return 1;
 }
 

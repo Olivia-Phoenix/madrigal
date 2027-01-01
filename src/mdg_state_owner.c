@@ -470,6 +470,41 @@ int mdg_state_owner_conn_lookup(const mdg_state_owner *owner, mdg_conn_id conn,
     return 0;
 }
 
+typedef struct mdg_state_visit_ctx {
+    mdg_state_conn_visit_fn fn;
+    void *ctx;
+} mdg_state_visit_ctx;
+
+static int conn_visit_cb(void *pass, void *key, size_t key_len, void *val,
+                         size_t val_len)
+{
+    mdg_state_visit_ctx *vc = (mdg_state_visit_ctx *)pass;
+    mdg_state_conn_entry entry;
+    mdg_conn_id conn;
+
+    if (!vc || !vc->fn || key_len != sizeof conn ||
+        val_len != sizeof entry)
+        return 0;
+    memcpy(&conn, key, sizeof conn);
+    memcpy(&entry, val, sizeof entry);
+    return vc->fn(vc->ctx, conn, entry.worker, entry.user);
+}
+
+int mdg_state_owner_visit_conns(const mdg_state_owner *owner,
+                                mdg_state_conn_visit_fn fn, void *ctx)
+{
+    mdg_state_visit_ctx vc;
+
+    if (!owner || !owner->conn_table || !fn)
+        return -1;
+    vc.fn = fn;
+    vc.ctx = ctx;
+    return op_hashtable_foreachpair(owner->conn_table, &vc,
+                                    conn_visit_cb) == 0
+               ? 0
+               : -1;
+}
+
 int mdg_state_owner_route_token(void *ctx, mdg_conn_token token,
                                 mdg_conn_id *conn_out, uint32_t *worker_out)
 {

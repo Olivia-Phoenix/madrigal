@@ -521,6 +521,8 @@ close_clients:
         CHECK(strstr(log_text, "mailbox full") == NULL);
         CHECK(strstr(log_text, "dropping stanza") == NULL);
         CHECK(strstr(log_text, "cannot send stanza") == NULL);
+        CHECK(strstr(log_text, "muc leave handling failed") == NULL);
+        CHECK(strstr(log_text, "background muc leave failed") == NULL);
         CHECK(strstr(log_text, " error ") == NULL);
     }
 

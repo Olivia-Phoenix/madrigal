@@ -1423,6 +1423,32 @@ static void test_archive_key_valid_and_intersects(void)
     fixture_destroy(&f);
 }
 
+static void test_submit_fail_hook(void)
+{
+    fixture f;
+    sp_node *root;
+
+    fixture_init(&f);
+    if (!f.async) {
+        fixture_destroy(&f);
+        return;
+    }
+    root = parse_xml(ROSTER_GET_XML);
+    CHECK(root != NULL);
+    mdg_async_test_fail_next_submit(1);
+    CHECK(mdg_async_submit_roster_get(
+              f.async, (mdg_conn_id)0x91, 41, "alice@example.test",
+              "alice@example.test/r1", root) == 0);
+    CHECK(mdg_async_pending_count(f.async) == 0);
+    CHECK(mdg_async_writes_pending(f.async) == 0);
+    CHECK(mdg_async_submit_roster_get(
+              f.async, (mdg_conn_id)0x91, 41, "alice@example.test",
+              "alice@example.test/r1", root) == 1);
+    CHECK(mdg_async_pending_count(f.async) == 1);
+    mdg_sp_free(root);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -1440,6 +1466,7 @@ int main(void)
     test_write_timeout_keeps_entry();
     test_write_detach_and_duplicate();
     test_archive_key_valid_and_intersects();
+    test_submit_fail_hook();
     xp_io_global_cleanup();
     if (g_failures) {
         fprintf(stderr, "mdg_unit_async: %d failure(s)\n", g_failures);

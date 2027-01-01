@@ -1,3 +1,7 @@
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -12,9 +16,11 @@
 #endif
 
 #include "mdg_settings.h"
+#include "mdg_stanza.h"
 #include "mdg_test_client.h"
 #include "mdg_test_support.h"
 #include "mdg_test_template.h"
+#include "mdg_thread.h"
 #include "xmpp_auth_sqlite.h"
 #include "xmpp_i18n.h"
 #include "xmpp_io.h"
@@ -90,6 +96,7 @@ static int setup_dirs(void)
     snprintf(key_path, sizeof key_path, "%s/server.key", MDG_TEST_CERT_DIR);
     n = snprintf(text, sizeof text,
                  "domain = example.test\n"
+                 "muc_domain = conference.example.test\n"
                  "listen = 127.0.0.1:0\n"
                  "cert = %s\n"
                  "key = %s\n"
@@ -159,6 +166,164 @@ static int connect_login(mdg_tc *tc, unsigned port, const char *password,
     return 0;
 }
 
+static void set_env(const char *name, const char *value)
+{
+#ifdef _WIN32
+    (void)_putenv_s(name, value ? value : "");
+#else
+    if (value)
+        setenv(name, value, 1);
+    else
+        unsetenv(name);
+#endif
+}
+
+static char g_gate[MDG_TEST_PATH_MAX];
+
+static char *gate_file(const char *suffix)
+{
+    static char path[MDG_TEST_PATH_MAX + 32];
+
+    if (snprintf(path, sizeof path, "%s.%s", g_gate, suffix) >=
+        (int)sizeof path)
+        return NULL;
+    return path;
+}
+
+static int file_exists(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+
+    if (!fp)
+        return 0;
+    fclose(fp);
+    return 1;
+}
+
+static int wait_file_pump(mdg_tc *tc, const char *path, int timeout_ms)
+{
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        if (file_exists(path))
+            return 1;
+        if (xp_wall_ms() >= deadline)
+            return 0;
+        if (tc)
+            (void)mdg_tc_pump(tc, 1);
+        else
+            mdg_thread_sleep_ms(1);
+    }
+}
+
+static int send_xml(mdg_tc *tc, const char *xml)
+{
+    sp_node *sp = NULL;
+    sg_node *sg = NULL;
+    int ok = -1;
+
+    if (mdg_sp_parse_stanza(xml, strlen(xml), &sp) == MDG_SG_OK && sp &&
+        mdg_sg_from_sp(sp, NULL, &sg) == MDG_SG_OK && sg &&
+        mdg_tc_send_stanza(tc, sg) == 0)
+        ok = 0;
+    mdg_sp_free(sp);
+    mdg_sg_free(sg);
+    return ok;
+}
+
+static sp_node *collect_stanza(mdg_tc *tc, const char *label, int timeout_ms)
+{
+    sp_node *s = NULL;
+    int r = mdg_tc_collect_stanza(tc, timeout_ms, &s);
+
+    if (r == 1 && s)
+        return s;
+    fprintf(stderr, "FAIL [%s]: collect=%d\n", label, r);
+    g_failures++;
+    mdg_tc_stanza_free(s);
+    return NULL;
+}
+
+static void drain_fast(mdg_tc *tc)
+{
+    sp_node *s = NULL;
+
+    while (mdg_tc_collect_stanza(tc, 15, &s) == 1) {
+        mdg_tc_stanza_free(s);
+        s = NULL;
+    }
+}
+
+static void muc_join_creator(mdg_tc *tc, const char *room, const char *nick)
+{
+    char xml[1024];
+    int tries;
+
+    snprintf(xml, sizeof xml,
+             "<presence to='%s/%s'>"
+             "<x xmlns='http://jabber.org/protocol/muc'/></presence>",
+             room, nick);
+    CHECK(send_xml(tc, xml) == 0);
+    for (tries = 0; tries < 6; tries++) {
+        sp_node *s = collect_stanza(tc, "muc creator join", 4000);
+
+        if (!s)
+            return;
+        if (s->local && strcmp(s->local, "presence") == 0) {
+            mdg_tc_stanza_free(s);
+            return;
+        }
+        mdg_tc_stanza_free(s);
+    }
+    CHECK(0);
+}
+
+static void muc_owner_send(mdg_tc *tc, const char *id, const char *room,
+                           const char *fields)
+{
+    char xml[4096];
+    int tries;
+
+    snprintf(xml, sizeof xml,
+             "<iq type='set' id='%s' to='%s'>"
+             "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+             "<x xmlns='jabber:x:data' type='submit'>%s</x>"
+             "</query></iq>",
+             id, room, fields ? fields : "");
+    CHECK(send_xml(tc, xml) == 0);
+    for (tries = 0; tries < 6; tries++) {
+        sp_node *s = collect_stanza(tc, "muc owner result", 4000);
+
+        if (!s)
+            return;
+        if (s->local && strcmp(s->local, "iq") == 0 &&
+            mdg_sp_attr(s, "id") &&
+            strcmp(mdg_sp_attr(s, "id"), id) == 0) {
+            CHECK(mdg_sp_attr(s, "type") &&
+                  strcmp(mdg_sp_attr(s, "type"), "result") == 0);
+            mdg_tc_stanza_free(s);
+            return;
+        }
+        mdg_tc_stanza_free(s);
+    }
+    CHECK(0);
+}
+
+static int log_pos(const char *needle)
+{
+    char *log = NULL;
+    const char *p;
+    int pos = -1;
+
+    if (mdg_test_read_log(g_log, &log) != 0 || !log)
+        return -1;
+    p = strstr(log, needle);
+    if (p)
+        pos = (int)(p - log);
+    free(log);
+    return pos;
+}
+
 static it_sock_t connect_loopback(unsigned port)
 {
     it_sock_t s;
@@ -203,7 +368,18 @@ int main(void)
         xp_io_global_cleanup();
         return 1;
     }
+    if (mdg_test_path_join(g_gate, sizeof g_gate, g_dir, "async_gate") != 0 ||
+        mdg_test_write_file(gate_file("release"), "1") != 0) {
+        fprintf(stderr, "FAIL: gate setup failed\n");
+        mdg_test_remove_dir(g_dir);
+        xp_io_global_cleanup();
+        return 1;
+    }
+    set_env("MDG_TEST_ASYNC_GATE", g_gate);
+    set_env("MDG_TEST_ASYNC_GATE_OP", "");
     CHECK(mdg_test_spawn_bg(argv, g_log, &child) == 0);
+    set_env("MDG_TEST_ASYNC_GATE", NULL);
+    set_env("MDG_TEST_ASYNC_GATE_OP", NULL);
     if (mdg_test_wait_log(g_log, "listening on 127.0.0.1:", 10000) != 1) {
         fprintf(stderr, "FAIL: server did not listen\n");
         if (mdg_test_read_log(g_log, &log_text) == 0 && log_text)
@@ -338,6 +514,250 @@ int main(void)
                 CHECK(mdg_tc_wait_ready(linger, 10000) == 1);
             else
                 CHECK(0);
+
+            /* M6 background leave chain, deferred session release, close
+             * with pending room write and same-full rebind. */
+            {
+                mdg_tc *m1 = new_client(loop);
+                mdg_tc *m2 = new_client(loop);
+                mdg_tc *m3 = NULL;
+                sp_node *s = NULL;
+
+                if (m1 && m2 &&
+                    connect_login(m1, port, "adminpw", "r20") == 0 &&
+                    mdg_tc_wait_ready(m1, 10000) == 1 &&
+                    connect_login(m2, port, "adminpw", "r21") == 0 &&
+                    mdg_tc_wait_ready(m2, 10000) == 1) {
+                    CHECK(mdg_test_write_file(gate_file("release"), "1") ==
+                          0);
+                    send_xml(m1, "<presence/>");
+                    send_xml(m2, "<presence/>");
+                    mdg_thread_sleep_ms(60);
+                    drain_fast(m1);
+                    drain_fast(m2);
+                    muc_join_creator(
+                        m1, "m6glock@conference.example.test", "n1");
+                    muc_join_creator(
+                        m1, "m6gshared@conference.example.test", "n1");
+                    drain_fast(m1);
+                    muc_owner_send(m1, "m6ga",
+                                   "m6gshared@conference.example.test",
+                                   NULL);
+                    drain_fast(m1);
+                    CHECK(send_xml(
+                              m2,
+                              "<presence "
+                              "to='m6gshared@conference.example.test/n2'>"
+                              "<x xmlns='http://jabber.org/protocol/muc'/>"
+                              "</presence>") == 0);
+                    s = collect_stanza(m2, "m2 join shared", 4000);
+                    if (s)
+                        mdg_tc_stanza_free(s);
+                    drain_fast(m1);
+                    drain_fast(m2);
+
+                    /* Global unavailable starts leave chain; RAM-only MUC
+                     * unavailable reaches m2, locked destroy waits. */
+                    remove(gate_file("release"));
+                    remove(gate_file("reached"));
+                    CHECK(send_xml(m1, "<presence type='unavailable'/>") ==
+                          0);
+                    CHECK(wait_file_pump(m2, gate_file("reached"), 3000) ==
+                          1);
+                    mdg_thread_sleep_ms(30);
+                    CHECK(log_pos("destroyed locked room "
+                                  "m6glock@conference.example.test") < 0);
+                    {
+                        int found_shared = 0;
+                        int tries;
+
+                        for (tries = 0; tries < 3 && !found_shared; tries++) {
+                            s = collect_stanza(m2, "m2 shared unavailable",
+                                               3000);
+                            if (!s)
+                                break;
+                            if (s->local &&
+                                strcmp(s->local, "presence") == 0 &&
+                                mdg_sp_attr(s, "type") &&
+                                strcmp(mdg_sp_attr(s, "type"),
+                                       "unavailable") == 0 &&
+                                mdg_sp_attr(s, "from") &&
+                                strcmp(mdg_sp_attr(s, "from"),
+                                       "m6gshared@conference.example.test/n1") ==
+                                    0)
+                                found_shared = 1;
+                            mdg_tc_stanza_free(s);
+                            s = NULL;
+                        }
+                        CHECK(found_shared == 1);
+                    }
+                    CHECK(mdg_test_write_file(gate_file("release"), "1") ==
+                          0);
+                    CHECK(mdg_test_wait_log(
+                              g_log,
+                              "destroyed locked room "
+                              "m6glock@conference.example.test",
+                              3000) == 1);
+
+                    /* Session remains active: available and rejoin works. */
+                    CHECK(send_xml(m1, "<presence/>") == 0);
+                    mdg_thread_sleep_ms(40);
+                    drain_fast(m1);
+                    drain_fast(m2);
+                    muc_join_creator(
+                        m1, "m6rejoin@conference.example.test", "n1");
+
+                    /* Close while a subject archive write is held: close
+                     * waits for the write then chains both leave rooms. */
+                    muc_join_creator(
+                        m1, "m6pend@conference.example.test", "n1");
+                    drain_fast(m1);
+                    muc_owner_send(
+                        m1, "m6pact",
+                        "m6pend@conference.example.test",
+                        "<field var='FORM_TYPE'><value>"
+                        "http://jabber.org/protocol/muc#roomconfig"
+                        "</value></field>"
+                        "<field var='muc#roomconfig_changesubject'>"
+                        "<value>1</value></field>");
+                    drain_fast(m1);
+                    remove(gate_file("release"));
+                    remove(gate_file("reached"));
+                    CHECK(send_xml(
+                              m1,
+                              "<message "
+                              "to='m6pend@conference.example.test' "
+                              "type='groupchat' id='m6sub'>"
+                              "<subject>Held</subject></message>") == 0);
+                    CHECK(wait_file_pump(m1, gate_file("reached"), 3000) ==
+                          1);
+                    CHECK(mdg_tc_close(m1) == 0);
+                    CHECK(mdg_tc_wait_closed(m1, 10000) == 1);
+                    CHECK(mdg_test_wait_log(
+                              g_log,
+                              "write gate deferred event kind 3", 3000) ==
+                          1);
+                    {
+                        sp_node *early = NULL;
+
+                        CHECK(mdg_tc_collect_stanza(m2, 80, &early) == 0);
+                        mdg_tc_stanza_free(early);
+                    }
+                    CHECK(mdg_test_write_file(gate_file("release"), "1") ==
+                          0);
+                    CHECK(mdg_test_wait_log(
+                              g_log,
+                              "deferred session cleanup finished for "
+                              "admin@example.test/r20",
+                              5000) == 1);
+                    {
+                        sp_node *s2;
+                        int got_unavail = 0;
+                        int tries;
+
+                        for (tries = 0; tries < 4 && !got_unavail; tries++) {
+                            s2 = collect_stanza(
+                                m2, "m2 deferred close presence", 4000);
+                            if (!s2)
+                                break;
+                            if (s2->local &&
+                                strcmp(s2->local, "presence") == 0 &&
+                                mdg_sp_attr(s2, "type") &&
+                                strcmp(mdg_sp_attr(s2, "type"),
+                                       "unavailable") == 0 &&
+                                mdg_sp_attr(s2, "from") &&
+                                strcmp(mdg_sp_attr(s2, "from"),
+                                       "admin@example.test/r20") == 0)
+                                got_unavail = 1;
+                            mdg_tc_stanza_free(s2);
+                        }
+                        CHECK(got_unavail == 1);
+                    }
+                    CHECK(mdg_test_wait_log(
+                              g_log,
+                              "destroyed locked room "
+                              "m6rejoin@conference.example.test",
+                              3000) == 1);
+
+                    /* Same full JID rebinds cleanly after deferred finish. */
+                    m3 = new_client(loop);
+                    if (m3 &&
+                        connect_login(m3, port, "adminpw", "r20") == 0) {
+                        CHECK(mdg_tc_wait_ready(m3, 10000) == 1);
+                        CHECK(mdg_tc_close(m3) == 0);
+                        CHECK(mdg_tc_wait_closed(m3, 10000) == 1);
+                    } else {
+                        CHECK(0);
+                    }
+                    CHECK(mdg_tc_close(m2) == 0);
+                    CHECK(mdg_tc_wait_closed(m2, 10000) == 1);
+                    CHECK(mdg_test_wait_log(
+                              g_log,
+                              "deferred session cleanup finished for "
+                              "admin@example.test/r21",
+                              5000) == 1);
+
+                    /* Failure rollback keeps room DB (unit-tested), logs
+                     * fail-safe RAM drop, and still releases the session. */
+                    {
+                        mdg_tc *m4 = new_client(loop);
+
+                        if (m4 &&
+                            connect_login(m4, port, "adminpw", "r22") ==
+                                0 &&
+                            mdg_tc_wait_ready(m4, 10000) == 1) {
+                            CHECK(mdg_test_write_file(
+                                      gate_file("release"), "1") == 0);
+                            muc_join_creator(
+                                m4,
+                                "m6failw@conference.example.test", "n1");
+                            drain_fast(m4);
+                            remove(gate_file("release"));
+                            remove(gate_file("reached"));
+                            CHECK(mdg_tc_close(m4) == 0);
+                            CHECK(mdg_tc_wait_closed(m4, 10000) == 1);
+                            CHECK(mdg_test_wait_log(
+                                      g_log,
+                                      "session end deferred for "
+                                      "admin@example.test/r22",
+                                      5000) == 1);
+                            CHECK(wait_file_pump(
+                                      NULL, gate_file("reached"), 3000) ==
+                                  1);
+                            CHECK(mdg_test_write_file(gate_file("fail"),
+                                                      "1") == 0);
+                            CHECK(mdg_test_write_file(gate_file("release"),
+                                                      "1") == 0);
+                            CHECK(mdg_test_wait_log(
+                                      g_log,
+                                      "background muc leave failed for "
+                                      "m6failw@conference.example.test",
+                                      3000) == 1);
+                            CHECK(mdg_test_wait_log(
+                                      g_log,
+                                      "background leave failed for "
+                                      "m6failw@conference.example.test",
+                                      3000) == 1);
+                            CHECK(mdg_test_wait_log(
+                                      g_log,
+                                      "deferred session cleanup finished for "
+                                      "admin@example.test/r22",
+                                      3000) == 1);
+                            remove(gate_file("fail"));
+                            CHECK(mdg_test_write_file(
+                                      gate_file("release"), "1") == 0);
+                        } else {
+                            CHECK(0);
+                        }
+                        mdg_tc_destroy(m4);
+                    }
+                } else {
+                    CHECK(0);
+                }
+                mdg_tc_destroy(m1);
+                mdg_tc_destroy(m2);
+                mdg_tc_destroy(m3);
+            }
         }
         mdg_tc_destroy(a);
         mdg_tc_destroy(b);
@@ -363,6 +783,13 @@ int main(void)
     }
 
 cleanup:
+    if (g_failures) {
+        char *dbg = NULL;
+
+        if (mdg_test_read_log(g_log, &dbg) == 0 && dbg)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", dbg);
+        free(dbg);
+    }
     free(log_text);
     if (c1 != IT_SOCK_INVALID)
         IT_SOCK_CLOSE(c1);

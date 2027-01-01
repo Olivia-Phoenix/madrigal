@@ -5678,7 +5678,25 @@ typedef struct {
     mdg_session *current;
     muc_capture *cap;
     int conn_current;
+    int leave_done_count;
+    mdg_conn_id leave_done_conn;
+    uint64_t leave_done_serial;
+    char leave_done_full[MDG_JID_MAX];
 } muc_async_env;
+
+static void env_session_leave_done(void *ctx, mdg_conn_id conn,
+                                   uint64_t session_serial, const char *full)
+{
+    muc_async_env *e = (muc_async_env *)ctx;
+
+    if (!e)
+        return;
+    e->leave_done_count++;
+    e->leave_done_conn = conn;
+    e->leave_done_serial = session_serial;
+    snprintf(e->leave_done_full, sizeof e->leave_done_full, "%s",
+             full ? full : "");
+}
 
 static int env_conn_current(void *ctx, mdg_conn_id conn,
                             uint64_t session_serial, const char *full)
@@ -5748,6 +5766,7 @@ static int env_init(muc_async_env *e, fixture *f, muc_capture *cap)
     cb.deliver_out = env_deliver;
     cb.muc = env_muc;
     cb.session_current = env_session_current;
+    cb.session_leave_done = env_session_leave_done;
     e->a = mdg_async_create(e->loop, f->store, &cb);
     if (!e->a) {
         xp_io_destroy(e->loop);
@@ -11251,6 +11270,655 @@ static void test_async_muc_sweep_continuation_commit_only(void)
 }
 
 
+/* ---- M6 background leave chain / deferred release tests ---------------- */
+
+static void m6_activate(fixture *f, const mdg_session *s, const char *room,
+                        int persistent)
+{
+    char xml[2048];
+    mdg_out out;
+    char fields[512];
+
+    fields[0] = '\0';
+    if (persistent) {
+        snprintf(fields, sizeof fields,
+                 MUC_FORM_TYPE
+                 "<field var='muc#roomconfig_persistentroom'>"
+                 "<value>1</value></field>");
+    }
+    snprintf(xml, sizeof xml,
+             "<iq type='set' id='m6a' to='%s'>"
+             "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+             "<x xmlns='jabber:x:data' type='submit'>%s</x>"
+             "</query></iq>",
+             room, fields);
+    memset(&out, 0, sizeof out);
+    CHECK(handle_iq(f, s, xml, &out) == 0);
+    drop_out(&out);
+}
+
+static void m6_join_active_shared(fixture *f, const char *room,
+                                  const char *anick, const char *bnick)
+{
+    mdg_out out;
+
+    memset(&out, 0, sizeof out);
+    join_ok(f, &f->alice_r1, room, anick, &out);
+    drop_out(&out);
+    m6_activate(f, &f->alice_r1, room, 1);
+    memset(&out, 0, sizeof out);
+    join_ok(f, &f->bob_r1, room, bnick, &out);
+    drop_out(&out);
+}
+
+static void test_async_muc_background_leave_codec_corrupt(void)
+{
+    mdg_muc_leave_bg_request req;
+    mdg_muc_leave_bg_response resp;
+    unsigned char buf[MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP + 4u];
+    unsigned char tmp[MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP + 4u];
+    size_t need;
+    size_t packed = 0;
+    size_t i;
+    uint32_t v;
+
+    memset(&req, 0, sizeof req);
+    req.mode = MDG_MUC_LEAVE_BACKGROUND;
+    req.send_self = 0;
+    snprintf(req.room, sizeof req.room, "%s",
+             "bgcodec@conference.example.test");
+    snprintf(req.archive, sizeof req.archive, "%s#7",
+             "bgcodec@conference.example.test");
+    req.room_gen = 99;
+    snprintf(req.leaver_bare, sizeof req.leaver_bare, "%s",
+             "alice@example.test");
+    snprintf(req.leaver_full, sizeof req.leaver_full, "%s",
+             "alice@example.test/r1");
+    snprintf(req.nick, sizeof req.nick, "%s", "n1");
+    req.aff = XMP_AFF_MEMBER;
+    req.role = XMP_ROLE_PARTICIPANT;
+    req.chain_flags = 0;
+    need = mdg_muc_leave_bg_request_size(&req);
+    CHECK(need > 0 && need <= MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP);
+    CHECK(mdg_muc_leave_bg_request_pack(buf, need, &req, &packed) == 0 &&
+          packed == need);
+    {
+        mdg_muc_leave_bg_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_leave_bg_request_unpack(buf, need, &ur) == 0);
+        CHECK(ur.mode == MDG_MUC_LEAVE_BACKGROUND && ur.send_self == 0 &&
+              ur.room_gen == 99 && ur.aff == XMP_AFF_MEMBER &&
+              ur.role == XMP_ROLE_PARTICIPANT &&
+              strcmp(ur.room, req.room) == 0 &&
+              strcmp(ur.archive, req.archive) == 0 &&
+              strcmp(ur.leaver_bare, req.leaver_bare) == 0 &&
+              strcmp(ur.leaver_full, req.leaver_full) == 0 &&
+              strcmp(ur.nick, req.nick) == 0);
+        mdg_muc_leave_bg_request_free(&ur);
+    }
+    for (i = 0; i < need; i++) {
+        mdg_muc_leave_bg_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_leave_bg_request_unpack(buf, i, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    tmp[need] = 0;
+    {
+        mdg_muc_leave_bg_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need + 1, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 2;
+    memcpy(tmp, &v, sizeof v);
+    {
+        mdg_muc_leave_bg_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 0;
+    memcpy(tmp + 4, &v, sizeof v);
+    {
+        mdg_muc_leave_bg_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 2;
+    memcpy(tmp + 8, &v, sizeof v);
+    {
+        mdg_muc_leave_bg_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 1;
+    memcpy(tmp + 12, &v, sizeof v);
+    {
+        mdg_muc_leave_bg_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_leave_bg_request_unpack(tmp, need, &ur) != 0);
+    }
+    memset(buf, 0, MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP + 1u);
+    {
+        mdg_muc_leave_bg_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_leave_bg_request_unpack(
+                  buf, MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP + 1u, &ur) != 0);
+    }
+    req.mode = MDG_MUC_LEAVE_BACKGROUND;
+    req.send_self = 2;
+    CHECK(mdg_muc_leave_bg_request_size(&req) == 0);
+    req.send_self = 0;
+    req.room[0] = '\0';
+    CHECK(mdg_muc_leave_bg_request_size(&req) == 0);
+    snprintf(req.room, sizeof req.room, "%s",
+             "bgcodec@conference.example.test");
+    req.chain_flags = 1;
+    req.aff = XMP_AFF_OUTCAST;
+    req.role = XMP_ROLE_VISITOR;
+    need = mdg_muc_leave_bg_request_size(&req);
+    CHECK(need > 0);
+
+    memset(&resp, 0, sizeof resp);
+    resp.outcome = MDG_MUC_OP_OK;
+    resp.flags = MDG_MUC_LEAVE_BG_RESP_FLAG_DESTROYED;
+    need = mdg_muc_leave_bg_response_size(&resp);
+    CHECK(need == 16);
+    CHECK(mdg_muc_leave_bg_response_pack(tmp, need, &resp, &packed) == 0 &&
+          packed == need);
+    {
+        mdg_muc_leave_bg_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_leave_bg_response_unpack(tmp, need, &ur) == 0);
+        CHECK(ur.outcome == MDG_MUC_OP_OK &&
+              ur.flags == MDG_MUC_LEAVE_BG_RESP_FLAG_DESTROYED);
+    }
+    for (i = 0; i < need; i++) {
+        mdg_muc_leave_bg_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_leave_bg_response_unpack(tmp, i, &ur) != 0);
+    }
+    v = 1;
+    memcpy(tmp + 12, &v, sizeof v);
+    {
+        mdg_muc_leave_bg_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_leave_bg_response_unpack(tmp, need, &ur) != 0);
+    }
+    resp.flags = 0x80;
+    CHECK(mdg_muc_leave_bg_response_size(&resp) == 0);
+    resp.flags = 0;
+    resp.outcome = (mdg_muc_outcome)99;
+    CHECK(mdg_muc_leave_bg_response_size(&resp) == 0);
+}
+
+static void test_async_muc_leave_all_sync_out(void)
+{
+    fixture f;
+    muc_capture cap;
+    muc_capture sc;
+    muc_async_env e;
+    char gate[1024];
+    mdg_out sync;
+    size_t pending = 0;
+    bool found = true;
+    const char *shared = "m6shared@conference.example.test";
+    const char *pempty = "m6pempty@conference.example.test";
+    const char *locked = "m6locked@conference.example.test";
+    const char *empty = "m6empty@conference.example.test";
+    mdg_async_key probe;
+
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&sc, 0, sizeof sc);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) != 0)
+        return;
+    m6_join_active_shared(&f, shared, "n1", "n2");
+    join_ok(&f, &f.alice_r1, pempty, "n1", &sync);
+    drop_out(&sync);
+    m6_activate(&f, &f.alice_r1, pempty, 1);
+    join_ok(&f, &f.alice_r1, locked, "n1", &sync);
+    drop_out(&sync);
+    join_ok(&f, &f.alice_r1, empty, "n1", &sync);
+    drop_out(&sync);
+    m6_activate(&f, &f.alice_r1, empty, 0);
+    if (env_init(&e, &f, &cap) != 0) {
+        fixture_destroy(&f);
+        return;
+    }
+    m3_gate_init(&f, gate, sizeof gate, "muc_leave_bg");
+    e.cap = &cap;
+    e.current = &f.alice_r1;
+    CHECK(mdg_muc_async_leave_all(e.a, &f.muc, &f.alice_r1, 0, 0, &sync,
+                                  &pending) == 0);
+    CHECK(pending == 1);
+    CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+    /* RAM-only leaves are in sync_out; destroy-needed rooms wait for commit. */
+    cap_append(&f, &sc, &sync);
+    CHECK(sc.count == 1);
+    if (sc.count == 1) {
+        CHECK_STR(sc.items[0].label, "bob");
+        CHECK(cap_bytes_contains(&sc, 0, "unavailable"));
+        CHECK(cap_bytes_contains(&sc, 0, shared));
+    }
+    drop_out(&sync);
+    CHECK(mdg_muc_occupant_count(&f.muc, shared) == 1);
+    CHECK(mdg_muc_occupant_count(&f.muc, pempty) == 0);
+    CHECK(mdg_muc_room_exists(&f.muc, pempty) == 1);
+    CHECK(mdg_muc_occupant_count(&f.muc, locked) == 1);
+    CHECK(mdg_muc_occupant_count(&f.muc, empty) == 1);
+    memset(&probe, 0, sizeof probe);
+    probe.kind = MDG_ASYNC_KEY_ACCOUNT;
+    probe.len = (uint16_t)strlen("alice@example.test");
+    memcpy(probe.value, "alice@example.test", probe.len + 1u);
+    CHECK(mdg_async_keys_blocked(e.a, &probe, 1) == 1);
+    probe.kind = MDG_ASYNC_KEY_ROOM;
+    probe.len = (uint16_t)strlen(locked);
+    memcpy(probe.value, locked, probe.len + 1u);
+    CHECK(mdg_async_keys_blocked(e.a, &probe, 1) == 1);
+    probe.kind = MDG_ASYNC_KEY_ROOM;
+    probe.len = (uint16_t)strlen(empty);
+    memcpy(probe.value, empty, probe.len + 1u);
+    CHECK(mdg_async_keys_blocked(e.a, &probe, 1) == 1);
+    probe.kind = MDG_ASYNC_KEY_ACCOUNT;
+    probe.len = (uint16_t)strlen("carol@example.test");
+    memcpy(probe.value, "carol@example.test", probe.len + 1u);
+    CHECK(mdg_async_keys_blocked(e.a, &probe, 1) == 0);
+    /* Timeout-disabled chain entry remains pending across synthetic expiry. */
+    mdg_async_test_expire_pending(e.a);
+    mdg_async_poll(e.a);
+    CHECK(mdg_async_writes_pending(e.a) == 1);
+    CHECK(e.leave_done_count == 0);
+    CHECK(m3_gate_write(gate, "release") == 0);
+    env_pump_done(&e, 5000);
+    CHECK(e.leave_done_count == 0);
+    CHECK(mdg_muc_room_exists(&f.muc, locked) == 0);
+    CHECK(mdg_muc_room_exists(&f.muc, empty) == 0);
+    CHECK(mdg_muc_occupant_count(&f.muc, shared) == 1);
+    CHECK(mdg_muc_room_exists(&f.muc, pempty) == 1);
+    CHECK(store_room_exists(f.store, locked, &found) == 0 && !found);
+    found = true;
+    CHECK(store_room_exists(f.store, empty, &found) == 0 && !found);
+    /* Second call has no occupied rooms: empty queue, pending 0. */
+    CHECK(mdg_muc_async_leave_all(e.a, &f.muc, &f.alice_r1, 0, 0, &sync,
+                                  &pending) == 0);
+    CHECK(pending == 0 && sync.count == 0);
+    drop_out(&sync);
+    /* Bob/carol have no rooms. */
+    CHECK(mdg_muc_async_leave_all(e.a, &f.muc, &f.bob_r1, 0, 0, &sync,
+                                  &pending) == 0);
+    CHECK(pending == 0 && sync.count == 0);
+    drop_out(&sync);
+    m3_gate_clear(gate);
+    cap_reset(&cap);
+    cap_reset(&sc);
+    env_destroy(&e);
+    fixture_destroy(&f);
+}
+
+static void test_async_muc_leave_chain_background(void)
+{
+    fixture f;
+    muc_capture cap;
+    muc_async_env e;
+    char gate[1024];
+    mdg_out sync;
+    size_t pending = 0;
+    bool found = true;
+    const char *shared = "m6bgshared@conference.example.test";
+    const char *locked = "m6bglocked@conference.example.test";
+    const char *empty1 = "m6bgempty1@conference.example.test";
+    const char *empty2 = "m6bgempty2@conference.example.test";
+    mdg_async_key probe;
+
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) != 0)
+        return;
+    m6_join_active_shared(&f, shared, "n1", "n2");
+    join_ok(&f, &f.alice_r1, locked, "n1", &sync);
+    drop_out(&sync);
+    join_ok(&f, &f.alice_r1, empty1, "n1", &sync);
+    drop_out(&sync);
+    m6_activate(&f, &f.alice_r1, empty1, 0);
+    join_ok(&f, &f.alice_r1, empty2, "n1", &sync);
+    drop_out(&sync);
+    m6_activate(&f, &f.alice_r1, empty2, 0);
+    if (env_init(&e, &f, &cap) != 0) {
+        fixture_destroy(&f);
+        return;
+    }
+    m3_gate_init(&f, gate, sizeof gate, "muc_leave_bg");
+    e.cap = &cap;
+    e.current = &f.alice_r1;
+    CHECK(mdg_muc_async_leave_all(e.a, &f.muc, &f.alice_r1, 0, 1, &sync,
+                                  &pending) == 0);
+    CHECK(pending == 1);
+    CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+    /* Held first room: no RAM/DB drop, no output, no deferred release. */
+    CHECK(sync.count == 1);
+    drop_out(&sync);
+    CHECK(cap.count == 0);
+    CHECK(e.leave_done_count == 0);
+    CHECK(mdg_muc_room_exists(&f.muc, locked) == 1);
+    CHECK(mdg_muc_room_exists(&f.muc, empty1) == 1);
+    CHECK(mdg_muc_room_exists(&f.muc, empty2) == 1);
+    mdg_async_test_expire_pending(e.a);
+    mdg_async_poll(e.a);
+    CHECK(mdg_async_writes_pending(e.a) == 1);
+    CHECK(e.leave_done_count == 0);
+    /* Closed/detached closing session: continuation must still apply via the
+     * snapshot and release once, without a live session pointer. */
+    e.conn_current = 0;
+    e.current = NULL;
+    /* 2 room keys + account fit: unrelated account not blocked. */
+    memset(&probe, 0, sizeof probe);
+    probe.kind = MDG_ASYNC_KEY_ACCOUNT;
+    probe.len = (uint16_t)strlen("carol@example.test");
+    memcpy(probe.value, "carol@example.test", probe.len + 1u);
+    CHECK(mdg_async_keys_blocked(e.a, &probe, 1) == 0);
+    /* Release lets each room chain one op at a time to completion. */
+    CHECK(m3_gate_write(gate, "release") == 0);
+    {
+        uint64_t deadline = xp_wall_ms() + 5000;
+
+        for (;;) {
+            mdg_async_poll(e.a);
+            CHECK(mdg_async_pending_count(e.a) <= 1);
+            if (mdg_async_writes_pending(e.a) == 0)
+                break;
+            if (xp_wall_ms() >= deadline)
+                break;
+            mdg_thread_sleep_ms(1);
+        }
+    }
+    CHECK(mdg_async_writes_pending(e.a) == 0);
+    CHECK(e.leave_done_count == 1);
+    CHECK(e.leave_done_conn == (mdg_conn_id)(uintptr_t)f.alice_r1.conn);
+    CHECK(e.leave_done_serial == f.alice_r1.serial);
+    CHECK_STR(e.leave_done_full, "alice@example.test/r1");
+    CHECK(mdg_muc_room_exists(&f.muc, locked) == 0);
+    CHECK(mdg_muc_room_exists(&f.muc, empty1) == 0);
+    CHECK(mdg_muc_room_exists(&f.muc, empty2) == 0);
+    CHECK(mdg_muc_occupant_count(&f.muc, shared) == 1);
+    CHECK(mdg_muc_room_exists(&f.muc, shared) == 1);
+    CHECK(store_room_exists(f.store, locked, &found) == 0 && !found);
+    found = true;
+    CHECK(store_room_exists(f.store, empty1, &found) == 0 && !found);
+    CHECK(store_room_exists(f.store, empty2, &found) == 0 && !found);
+    m3_gate_clear(gate);
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+}
+
+static void test_async_muc_leave_chain_failures_and_global_key(void)
+{
+    fixture f;
+    muc_capture cap;
+    muc_async_env e;
+    char gate[1024];
+    mdg_out sync;
+    size_t pending = 0;
+    bool found = true;
+    char room[64];
+    int i;
+
+    /* Gate failure: rollback DB persists, fail-safe drops RAM, chain
+     * finishes and releases defer_release once; no presence outputs. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        const char *r1 = "m6fail1@conference.example.test";
+        const char *r2 = "m6fail2@conference.example.test";
+
+        join_ok(&f, &f.alice_r1, r1, "n1", &sync);
+        drop_out(&sync);
+        join_ok(&f, &f.alice_r1, r2, "n1", &sync);
+        drop_out(&sync);
+        m6_activate(&f, &f.alice_r1, r2, 0);
+        m3_gate_init(&f, gate, sizeof gate, "muc_leave_bg");
+        CHECK(m3_gate_write(gate, "release") == 0);
+        CHECK(m3_gate_write(gate, "fail") == 0);
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        CHECK(mdg_muc_async_leave_all(e.a, &f.muc, &f.alice_r1, 0, 1, &sync,
+                                      &pending) == 0);
+        CHECK(pending == 1);
+        drop_out(&sync);
+        env_pump_done(&e, 5000);
+        CHECK(cap.count == 0);
+        CHECK(e.leave_done_count == 1);
+        CHECK(mdg_muc_room_exists(&f.muc, r1) == 0);
+        CHECK(mdg_muc_room_exists(&f.muc, r2) == 0);
+        CHECK(store_room_exists(f.store, r1, &found) == 0 && found);
+        found = true;
+        CHECK(store_room_exists(f.store, r2, &found) == 0 && found);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Next-submit failure: first room commits+deletes DB; remaining rooms
+     * are dropped fail-safe with DB rows retained; release callback once. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        const char *r1 = "m6next1@conference.example.test";
+        const char *r2 = "m6next2@conference.example.test";
+        const char *r3 = "m6next3@conference.example.test";
+
+        join_ok(&f, &f.alice_r1, r1, "n1", &sync);
+        drop_out(&sync);
+        join_ok(&f, &f.alice_r1, r2, "n1", &sync);
+        drop_out(&sync);
+        join_ok(&f, &f.alice_r1, r3, "n1", &sync);
+        drop_out(&sync);
+        m6_activate(&f, &f.alice_r1, r2, 0);
+        m6_activate(&f, &f.alice_r1, r3, 0);
+        m3_gate_init(&f, gate, sizeof gate, "muc_leave_bg");
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        CHECK(mdg_muc_async_leave_all(e.a, &f.muc, &f.alice_r1, 0, 1, &sync,
+                                      &pending) == 0);
+        CHECK(pending == 1);
+        CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+        mdg_async_test_fail_next_submit(1);
+        CHECK(m3_gate_write(gate, "release") == 0);
+        env_pump_done(&e, 5000);
+        CHECK(e.leave_done_count == 1);
+        CHECK(mdg_muc_room_exists(&f.muc, r1) == 0);
+        CHECK(mdg_muc_room_exists(&f.muc, r2) == 0);
+        CHECK(mdg_muc_room_exists(&f.muc, r3) == 0);
+        CHECK(store_room_exists(f.store, r1, &found) == 0 && !found);
+        found = true;
+        CHECK(store_room_exists(f.store, r2, &found) == 0 && found);
+        found = true;
+        CHECK(store_room_exists(f.store, r3, &found) == 0 && found);
+        drop_out(&sync);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Initial submit failure: fail-safe all rooms, pending 0, no callback. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        const char *r1 = "m6init1@conference.example.test";
+
+        join_ok(&f, &f.alice_r1, r1, "n1", &sync);
+        drop_out(&sync);
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        mdg_async_test_fail_next_submit(1);
+        CHECK(mdg_muc_async_leave_all(e.a, &f.muc, &f.alice_r1, 0, 1, &sync,
+                                      &pending) == 0);
+        CHECK(pending == 0);
+        CHECK(e.leave_done_count == 0);
+        CHECK(mdg_muc_room_exists(&f.muc, r1) == 0);
+        CHECK(store_room_exists(f.store, r1, &found) == 0 && found);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+
+    /* Four destroy-needed rooms collapse chain keys to a single GLOBAL key. */
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) == 0 && env_init(&e, &f, &cap) == 0) {
+        mdg_async_key probe;
+
+        for (i = 0; i < 4; i++) {
+            snprintf(room, sizeof room, "m6g%d@conference.example.test", i);
+            join_ok(&f, &f.alice_r1, room, "n1", &sync);
+            drop_out(&sync);
+            m6_activate(&f, &f.alice_r1, room, 0);
+        }
+        m3_gate_init(&f, gate, sizeof gate, "muc_leave_bg");
+        e.cap = &cap;
+        e.current = &f.alice_r1;
+        CHECK(mdg_muc_async_leave_all(e.a, &f.muc, &f.alice_r1, 0, 1, &sync,
+                                      &pending) == 0);
+        CHECK(pending == 1);
+        CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+        memset(&probe, 0, sizeof probe);
+        probe.kind = MDG_ASYNC_KEY_ACCOUNT;
+        probe.len = (uint16_t)strlen("carol@example.test");
+        memcpy(probe.value, "carol@example.test", probe.len + 1u);
+        CHECK(mdg_async_keys_blocked(e.a, &probe, 1) == 1);
+        CHECK(m3_gate_write(gate, "release") == 0);
+        env_pump_done(&e, 5000);
+        CHECK(e.leave_done_count == 1);
+        for (i = 0; i < 4; i++) {
+            snprintf(room, sizeof room,
+                     "m6g%d@conference.example.test", i);
+            CHECK(mdg_muc_room_exists(&f.muc, room) == 0);
+            found = true;
+            CHECK(store_room_exists(f.store, room, &found) == 0 && !found);
+        }
+        drop_out(&sync);
+        m3_gate_clear(gate);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+}
+
+static void test_async_muc_leave_all_sync_parity(void)
+{
+    fixture fs;
+    fixture fa;
+    muc_capture cs;
+    muc_capture ca;
+    muc_async_env e;
+    mdg_out outs;
+    mdg_out outa;
+    size_t pending = 0;
+    bool found = true;
+    const char *shared = "m6parshared@conference.example.test";
+    const char *locked = "m6parlocked@conference.example.test";
+    const char *empty = "m6parempty@conference.example.test";
+
+    memset(&fs, 0, sizeof fs);
+    memset(&fa, 0, sizeof fa);
+    memset(&cs, 0, sizeof cs);
+    memset(&ca, 0, sizeof ca);
+    memset(&e, 0, sizeof e);
+    if (fixture_init(&fs) != 0 || fixture_init(&fa) != 0)
+        return;
+    m6_join_active_shared(&fs, shared, "n1", "n2");
+    m6_join_active_shared(&fa, shared, "n1", "n2");
+    join_ok(&fs, &fs.alice_r1, locked, "n1", &outs);
+    drop_out(&outs);
+    join_ok(&fa, &fa.alice_r1, locked, "n1", &outs);
+    drop_out(&outs);
+    join_ok(&fs, &fs.alice_r1, empty, "n1", &outs);
+    drop_out(&outs);
+    m6_activate(&fs, &fs.alice_r1, empty, 0);
+    join_ok(&fa, &fa.alice_r1, empty, "n1", &outs);
+    drop_out(&outs);
+    m6_activate(&fa, &fa.alice_r1, empty, 0);
+    if (env_init(&e, &fa, &ca) != 0) {
+        fixture_destroy(&fs);
+        fixture_destroy(&fa);
+        return;
+    }
+    CHECK(mdg_muc_session_leave_all(&fs.muc, &fs.alice_r1, &outs) == 0);
+    cap_append(&fs, &cs, &outs);
+    drop_out(&outs);
+    e.cap = &ca;
+    e.current = &fa.alice_r1;
+    CHECK(mdg_muc_async_leave_all(e.a, &fa.muc, &fa.alice_r1, 0, 0, &outa,
+                                  &pending) == 0);
+    CHECK(pending == 1);
+    cap_append(&fa, &ca, &outa);
+    drop_out(&outa);
+    env_pump_done(&e, 5000);
+    /* Sync locked leave emits destroy to leaver; async background omits it
+     * (send_self=0); both emit the shared active-room unavailable to bob. */
+    CHECK(cs.count == 2);
+    CHECK(ca.count == 1);
+    if (ca.count == 1) {
+        CHECK_STR(ca.items[0].label, "bob");
+        CHECK(cap_bytes_contains(&ca, 0, "unavailable"));
+        CHECK(cap_bytes_contains(&ca, 0, shared));
+    }
+    if (cs.count == 2) {
+        CHECK_STR(cs.items[0].label, "bob");
+        CHECK(cs.items[0].len == ca.items[0].len);
+        CHECK(memcmp(cs.items[0].bytes, ca.items[0].bytes,
+                     ca.items[0].len) == 0);
+        CHECK_STR(cs.items[1].label, "alice");
+        CHECK(cap_bytes_contains(&cs, 1, "destroy"));
+    }
+    CHECK(mdg_muc_room_exists(&fs.muc, shared) == 1);
+    CHECK(mdg_muc_room_exists(&fa.muc, shared) == 1);
+    CHECK(mdg_muc_room_exists(&fs.muc, locked) == 0);
+    CHECK(mdg_muc_room_exists(&fa.muc, locked) == 0);
+    CHECK(mdg_muc_room_exists(&fs.muc, empty) == 0);
+    CHECK(mdg_muc_room_exists(&fa.muc, empty) == 0);
+    CHECK(store_room_exists(fs.store, locked, &found) == 0 && !found);
+    found = true;
+    CHECK(store_room_exists(fa.store, locked, &found) == 0 && !found);
+    found = true;
+    CHECK(store_room_exists(fs.store, empty, &found) == 0 && !found);
+    found = true;
+    CHECK(store_room_exists(fa.store, empty, &found) == 0 && !found);
+    cap_reset(&cs);
+    cap_reset(&ca);
+    env_destroy(&e);
+    fixture_destroy(&fs);
+    fixture_destroy(&fa);
+}
+
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -11283,6 +11951,11 @@ int main(void)
     test_async_muc_sweep_codec_corrupt();
     test_async_muc_sweep_txn_parity();
     test_async_muc_sweep_continuation_commit_only();
+    test_async_muc_background_leave_codec_corrupt();
+    test_async_muc_leave_all_sync_out();
+    test_async_muc_leave_chain_background();
+    test_async_muc_leave_chain_failures_and_global_key();
+    test_async_muc_leave_all_sync_parity();
     test_room_view_and_visit();
     test_target_classification();
     test_restore_and_sweep();

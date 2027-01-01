@@ -215,7 +215,13 @@ static void stop_server(mdg_test_child *child, const char *label)
             g_failures++;
         } else if (mdg_test_wait_exit(child, 10000, &code) != 1 ||
                    code != 0) {
+            char *log = NULL;
+
             fprintf(stderr, "FAIL %s: exit code %d\n", label, code);
+            if (mdg_test_read_log(g_log, &log) == 0 && log)
+                fprintf(stderr, "--- stop server log ---\n%s\n--- end ---\n",
+                        log);
+            free(log);
             g_failures++;
         }
     }
@@ -5569,6 +5575,60 @@ static void test_muc_join_leave_subject_mailbox(void)
                 CHECK(wait_db_muc_gone(closed, 5000) == 1);
                 CHECK(mdg_test_wait_log(
                           g_log, "write gate replay event kind 3", 3000) == 1);
+
+                /* M6: closed occupant's background leave chain defers
+                 * session release until the locked room destroy commits. */
+                {
+                    const char *m6_lroom =
+                        "m6lockw@conference.example.test";
+
+                    CHECK(mdg_test_wait_log(
+                              g_log,
+                              "deferred session cleanup finished for "
+                              "alice@example.test/r1",
+                              3000) == 1);
+                    gate_remove_files(gate);
+                    CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                              "1") == 0);
+                    drain_fast(b);
+                    muc_join_creator(b, m6_lroom, "n1");
+                    drain_fast(b);
+                    remove(gate_suffix(gate, "release"));
+                    remove(gate_suffix(gate, "reached"));
+                    CHECK(mdg_tc_close(b) == 0);
+                    CHECK(mdg_tc_wait_closed(b, 10000) == 1);
+                    CHECK(mdg_test_wait_log(
+                              g_log,
+                              "session end deferred for "
+                              "bob@example.test/r1",
+                              5000) == 1);
+                    CHECK(db_muc_room_exists(m6_lroom) == 1);
+                    CHECK(!log_contains(
+                        "deferred session cleanup finished for "
+                        "bob@example.test/r1"));
+                    /* Hold past the 200 ms async timeout: no error and no
+                     * premature room/session cleanup. */
+                    mdg_thread_sleep_ms(220);
+                    CHECK(db_muc_room_exists(m6_lroom) == 1);
+                    CHECK(!log_contains(
+                        "deferred session cleanup finished for "
+                        "bob@example.test/r1"));
+                    CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                              "1") == 0);
+                    CHECK(wait_db_muc_gone(m6_lroom, 3000) == 1);
+                    CHECK(mdg_test_wait_log(
+                              g_log,
+                              "deferred session cleanup finished for "
+                              "bob@example.test/r1",
+                              3000) == 1);
+                    CHECK(log_pos("destroyed locked room "
+                                  "m6lockw@conference.example.test") >= 0);
+                    CHECK(log_pos("destroyed locked room "
+                                  "m6lockw@conference.example.test") <
+                          log_pos("deferred session cleanup finished for "
+                                  "bob@example.test/r1"));
+                    gate_remove_files(gate);
+                }
                 CHECK(child.running != 0);
             }
         }

@@ -259,6 +259,18 @@ int mdg_muc_async_handle_message(mdg_async *a, mdg_muc *m,
 int mdg_muc_async_sweep(mdg_async *a, mdg_muc *m, int64_t now_ms,
                         int *submitted);
 
+/* M6 session leave-all chain: RAM-only leaves are applied synchronously into
+ * sync_out; destroy-needed occupied rooms are chained through timeout-disabled
+ * MUC_LEAVE_BG ops with per-room commits and outputs via mdg_async_deliver_out.
+ * *pending_out is 1 when a chain op was submitted (and defer_release requests
+ * mdg_async_session_leave_done after the last room finishes), 0 otherwise.
+ * Never falls back to synchronous DB writes; submit failure applies RAM
+ * fail-safe drops and reports pending 0. Returns 0 or -1 on invalid args. */
+int mdg_muc_async_leave_all(mdg_async *a, mdg_muc *m,
+                            const mdg_session *sender, int send_self,
+                            int defer_release, mdg_out *sync_out,
+                            size_t *pending_out);
+
 /* State-owner preparation / post-commit application helpers implemented in
  * mdg_muc.c. prepare returns 0 fallback sync, 1 request ready, 2 handled with
  * sync_out filled, <0 fatal. apply returns 1 applied, 0 stale generation,
@@ -289,6 +301,13 @@ int mdg_muc_leave_empty_apply_async(
     mdg_muc *m, const mdg_muc_leave_bg_request *req,
     const mdg_muc_leave_bg_response *resp, const mdg_session *live,
     const mdg_session *snapshot, mdg_out *out);
+int mdg_muc_leave_bg_apply_async(
+    mdg_muc *m, const mdg_muc_leave_bg_request *req,
+    const mdg_muc_leave_bg_response *resp, const mdg_session *live,
+    const mdg_session *snapshot, mdg_out *out);
+int mdg_muc_leave_bg_fail_safe(mdg_muc *m,
+                               const mdg_muc_leave_bg_request *req,
+                               const mdg_session *live);
 int mdg_muc_prepare_subject_async(mdg_muc *m, const mdg_session *sender,
                                   const sp_node *root,
                                   mdg_muc_archive_async_request *req);

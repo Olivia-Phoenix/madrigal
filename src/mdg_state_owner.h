@@ -108,6 +108,12 @@ int mdg_state_owner_conn_unregister(mdg_state_owner *owner,
 int mdg_state_owner_conn_lookup(const mdg_state_owner *owner,
                                 mdg_conn_id conn, uint32_t *worker_out,
                                 void **user_out);
+/* Visits each registered connection entry. The callback must not mutate the
+ * table; a nonzero return stops the walk and is returned to the caller. */
+typedef int (*mdg_state_conn_visit_fn)(void *ctx, mdg_conn_id conn,
+                                       uint32_t worker_index, void *user);
+int mdg_state_owner_visit_conns(const mdg_state_owner *owner,
+                                mdg_state_conn_visit_fn fn, void *ctx);
 int mdg_state_owner_route_token(void *ctx, mdg_conn_token token,
                                 mdg_conn_id *conn_out, uint32_t *worker_out);
 /* mdg_state_owner_queue_out using mdg_state_owner_route_token as the route. */

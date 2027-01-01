@@ -75,8 +75,14 @@ and `regionq` are linked PRIVATE.
   workers/users; MUC locked-room sweep is submitted from the state-owner tick
   only when no async write is pending and the write gate has no queued
   actions (otherwise skipped/rescheduled), with outputs through frozen
-  delivery batches and worker-local socket timers staying on workers; direct
-  `workers=1` timer sweep stays synchronous), `mdg_async.[ch]`, `mdg_async_ops.h`, `mdg_async_wire.[ch]`,
+  delivery batches and worker-local socket timers staying on workers; M6
+  worker session-end/global-unavailable leave-all uses a timeout-disabled
+  per-room `MUC_LEAVE_BG` chain and a state-owner-only closing-session table
+  (opaque conn id + serial + full JID, raw session pointer never in async
+  payload/op_ctx) that defers presence session-end/registry release/free/conn
+  unregister until the chain completes, idempotent for duplicate close and
+  supersede/rebind with MUC outputs before final presence; direct `workers=1`
+  timer sweep and synchronous leave-all stay unchanged), `mdg_async.[ch]`, `mdg_async_ops.h`, `mdg_async_wire.[ch]`,
   `mdg_roster_async.[ch]` (Phase 4.2/4.3 Task 1 state-owner async DB service
   glue: borrowed persistence handle + one xmp_async service/consumer in
   worker/mailbox mode only, reader_threads=1, completion wake = xp_io_wake on
@@ -102,7 +108,10 @@ and `regionq` are linked PRIVATE.
   conn_dropped marks detached and drops deferred stanzas; late completion runs
   continue_completion with reply_allowed=0 then frees op_ctx and releases
   keys); `mdg_async_writes_pending` and `mdg_async_keys_blocked` feed the Task
-  2 write gate; optional `muc`, `session_current`, and `session_leave_done`
+  2 write gate; `MDG_TEST_HOOKS`-only `mdg_async_test_fail_next_submit(count)`
+  forces the next submit(s) to fail without creating pending entries; optional
+  `muc`, `session_current`, and `session_leave_done` (M6 deferred session
+  release callback)
   callbacks plus getters/forwarders let MUC continuations resolve live MUC and
   session state on the state owner; unknown/duplicate completion tokens are ignored;
   `mdg_async_wire.[ch]` provides bounded little-endian u32/u64 and
@@ -210,7 +219,11 @@ and `regionq` are linked PRIVATE.
   `mdg_muc_leave_destroy_txn`, `mdg_muc_groupchat_archive_txn`,
   `mdg_muc_subject_archive_txn`, `mdg_muc_sweep_txn`, plus M5
   `mdg_muc_sweep_snapshot`/`mdg_muc_sweep_apply_async` candidate snapshot and
-  generation-guarded RAM-only apply for async completion; M4 adds test-hook
+  generation-guarded RAM-only apply for async completion; M6
+  `mdg_muc_session_leave_plan` (RAM-only leaves to sync_out, destroy-needed
+  occupied rooms snapshotted in order), `mdg_muc_leave_bg_apply_async`
+  (background locked/empty destroy outputs + generation guard) and
+  `mdg_muc_leave_bg_fail_safe` (no-output RAM drop); M4 adds test-hook
   rollback phase control to `mdg_muc_groupchat_archive_txn`) plus shared groupchat
   base/parse/blob builders; reconfigure combines config and final-empty/victim-
   empty destroy in one transaction so failure rolls back with no RAM/output
@@ -219,7 +232,7 @@ and `regionq` are linked PRIVATE.
   `mdg_muc_test_bump_room_gen`/`mdg_muc_test_room_lock_deadline`;
   `mdg_muc_session_room_keys` emits deduped occupied `ROOM` keys for a session
   and returns `SIZE_MAX` on cap overflow for GLOBAL collapse),
-  `mdg_muc_async.[ch]` (Phase 4.3 M2–M5 MUC async writes: `mdg_async_desc_muc_config`
+  `mdg_muc_async.[ch]` (Phase 4.3 M2–M6 MUC async writes: `mdg_async_desc_muc_config`
   with bounded mdg_muc_cfg_request/response codecs for `ACTIVATE`,
   `RECONFIGURE`, `OWNER_DESTROY`, `CANCEL_DESTROY`, `ADMIN_AFF`, `ADMIN_ROLE`,
   `JOIN_CREATE` and `CLIENT_LEAVE` including admin item arrays/config/destroy
@@ -228,8 +241,13 @@ and `regionq` are linked PRIVATE.
   `outcome/room_uid/changed` response) and GROUPCHAT (`room/archive/gen/whois/
   ts/body/base-blob/distinct-bares` request and `outcome/room_uid/leaf-count/
   leaf-bare+uid map` response, bounded caps, `muc_archive` gate selector);
-  timeout-disabled `mdg_async_desc_muc_leave_bg` for active-empty leave and
-  detached join-create compensation; M5 adds timeout-disabled global-key
+  timeout-disabled `mdg_async_desc_muc_leave_bg` for active-empty leave,
+  detached join-create compensation and M6 background leave chain
+  (`mdg_muc_async_leave_all`: RAM-only leaves sync, destroy-needed rooms
+  chained one op at a time with per-chain deduped `ACCOUNT` + queued `ROOM`
+  keys or single `GLOBAL` when >4 keys, fail-safe RAM drop on submit/exec
+  failure, outputs via frozen delivery, optional `defer_release` invokes
+  `mdg_async_session_leave_done` once after the last room); M5 adds timeout-disabled global-key
   `mdg_async_desc_muc_sweep` (`muc_sweep` gate, bounded request/response
   header codecs, exec `mdg_muc_sweep_txn`, commit-only continuation emitting
   destroy presences/dropping only matching live expired candidates, wrapper
@@ -419,8 +437,19 @@ and `regionq` are linked PRIVATE.
   expiry disabled, rollback/retry, stale generation, duplicate/unknown
   completion and op_ctx free-once; mailbox `mdg_async_writes_it` adds sweep
   skipped while another MUC write is pending, held-sweep past timeout with no
-  error, commit destroy and rollback/retry; `mdg_worker_sweep_it` asserts the
-  async sweep path completes; `mdg_async_writes_it` covers roster set commit-before-emit, gate
+  error, commit destroy and rollback/retry; M6 MUC unit tests cover background
+  leave codec roundtrip/corrupt/bounds, sync_out planning/empty queue, multi-
+  room chain keys/global collapse/timeout-disabled/pending-one-at-a-time/
+  deferred callback and closed-session snapshot apply, gate/first/next-submit
+  failure fail-safe + DB rollback persistence, and sync-vs-async RAM/DB/output
+  parity; mailbox `mdg_async_writes_it` covers deferred session release for a
+  closed locked-room owner; `mdg_it_workers_it` covers global-unavailable
+  leave chain (session stays active), close with a held room write (deferred
+  close replay/cleanup, no early presence), same-full rebind, failure rollback
+  release and deferred session-end presence ordering; `mdg_workers_stress_it`
+  closes concurrent MUC occupants through the chain with no error logs;
+  `mdg_worker_sweep_it` asserts the async sweep path completes;
+  `mdg_async_writes_it` covers roster set commit-before-emit, gate
   rollback + budget error/no push, timeout once + late push to second resource,
   closed/superseded suppression, remove ordered behind pending set, presence
   subscription commit-before-emit/rollback-budget/cross-connection dependency/

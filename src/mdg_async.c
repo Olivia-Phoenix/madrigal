@@ -111,6 +111,13 @@ static int desc_valid_basic(const mdg_async_op_desc *desc)
 }
 
 #ifdef MDG_TEST_HOOKS
+static int g_test_fail_next_submit;
+
+void mdg_async_test_fail_next_submit(int count)
+{
+    g_test_fail_next_submit = count > 0 ? count : 0;
+}
+
 int mdg_async_test_gate_op(const char *op_name)
 {
     const char *gate = getenv("MDG_TEST_ASYNC_GATE");
@@ -535,6 +542,12 @@ static mdg_async_submit_rc submit_descriptor(
 
     if (!a || !a->consumer || !desc || !desc_valid_basic(desc) || !desc->exec)
         return MDG_ASYNC_SUBMIT_ERROR;
+#ifdef MDG_TEST_HOOKS
+    if (g_test_fail_next_submit > 0) {
+        g_test_fail_next_submit--;
+        return MDG_ASYNC_SUBMIT_ERROR;
+    }
+#endif
     if (conn == MDG_WM_CONN_NONE || !bare || !full)
         return MDG_ASYNC_SUBMIT_ERROR;
     if (payload_len > 0 && !payload)

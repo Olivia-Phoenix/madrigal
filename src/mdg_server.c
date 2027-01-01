@@ -123,6 +123,21 @@ struct mdg_conn {
     mdg_conn *next;
 };
 
+/* State-owner-only deferred session release table. Entries identify a
+ * closing/unavailable session by opaque conn id + serial + full JID; the raw
+ * session pointer stays server-owned and is never placed in async payloads or
+ * op_ctx. */
+typedef struct mdg_closing_session {
+    mdg_conn_id conn;
+    uint64_t session_serial;
+    char bare[MDG_JID_MAX];
+    char full[MDG_JID_MAX];
+    uint32_t worker_index;
+    mdg_session *session;
+    int seen_close;
+    struct mdg_closing_session *next;
+} mdg_closing_session;
+
 struct mdg_server {
     mdg_config cfg;
     xa_db *db;
@@ -148,6 +163,7 @@ struct mdg_server {
     mdg_session **worker_drain_sessions;
     size_t worker_drain_count;
     size_t worker_drain_cap;
+    mdg_closing_session *closing;
     uint64_t worker_next_muc_sweep_ms;
     xm_tls *tls;
     xm_rng *rng;
@@ -1139,6 +1155,50 @@ static mdg_conn_id mdg_server_worker_conn_id(mdg_conn_token token)
     return (mdg_conn_id)(uintptr_t)token;
 }
 
+static mdg_closing_session *mdg_closing_find(mdg_server *srv,
+                                             mdg_conn_id conn,
+                                             uint64_t session_serial,
+                                             const char *full)
+{
+    mdg_closing_session *e;
+
+    if (!srv || !full)
+        return NULL;
+    for (e = srv->closing; e; e = e->next) {
+        if (e->conn == conn && e->session_serial == session_serial &&
+            strcmp(e->full, full) == 0)
+            return e;
+    }
+    return NULL;
+}
+
+static mdg_closing_session *mdg_closing_find_session(mdg_server *srv,
+                                                     const mdg_session *s)
+{
+    mdg_closing_session *e;
+
+    if (!srv || !s)
+        return NULL;
+    for (e = srv->closing; e; e = e->next) {
+        if (e->session == s)
+            return e;
+    }
+    return NULL;
+}
+
+static void mdg_closing_unlink(mdg_server *srv, mdg_closing_session *entry)
+{
+    mdg_closing_session **pp = &srv->closing;
+
+    if (!srv || !entry)
+        return;
+    while (*pp && *pp != entry)
+        pp = &(*pp)->next;
+    if (*pp == entry)
+        *pp = entry->next;
+    entry->next = NULL;
+}
+
 static void mdg_server_worker_delivery(void *ctx, uint32_t worker_index,
                                        mdg_conn_id conn_id,
                                        const unsigned char *xml, size_t len)
@@ -1156,26 +1216,79 @@ static void mdg_server_worker_drain_remove(mdg_server *srv,
 /* State-owner-side session end for a worker connection: MUC leave / presence
  * session-end outputs are routed back through the frozen delivery batches
  * while this connection's routing entry still exists; then registry release
- * and session free. Runs on the state-owner thread only. */
-static void mdg_server_worker_session_end(mdg_server *srv,
-                                          mdg_session *session)
+ * and session free. In worker async mode destroy-needed occupied rooms are
+ * chained on the writer and the final presence/release/free step is deferred
+ * through the closing-session table. Returns 1 when deferred, 0 when done.
+ * Runs on the state-owner thread only. */
+static int mdg_server_worker_session_end(mdg_server *srv,
+                                         mdg_session *session)
 {
     mdg_out mout, out;
+    size_t pending = 0;
+    mdg_closing_session *entry;
 
     if (!srv || !session)
-        return;
+        return 0;
+    if (mdg_closing_find_session(srv, session)) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "duplicate session end ignored for %s", session->full);
+        return 1;
+    }
     if (srv->async && session->conn != MDG_CONN_TOKEN_NONE)
         mdg_async_conn_dropped(srv->async,
                                mdg_server_worker_conn_id(session->conn));
     mdg_server_worker_drain_remove(srv, session);
     memset(&mout, 0, sizeof mout);
-    if (mdg_muc_session_leave_all(&srv->muc, session, &mout) != 0) {
+    if (srv->worker_mode && srv->async && srv->muc.enabled) {
+        if (mdg_muc_async_leave_all(srv->async, &srv->muc, session, 0, 1,
+                                    &mout, &pending) != 0) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "muc async leave handling failed");
+            pending = 0;
+            mdg_out_free(&mout);
+            memset(&mout, 0, sizeof mout);
+        }
+    } else if (mdg_muc_session_leave_all(&srv->muc, session, &mout) != 0) {
         mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                 "muc leave handling failed");
-    } else if (mout.count > 0) {
-        (void)mdg_state_owner_queue_out_routed(srv->state_owner, &mout);
     }
+    if (mout.count > 0)
+        (void)mdg_state_owner_queue_out_routed(srv->state_owner, &mout);
     mdg_out_free(&mout);
+    if (pending > 0) {
+        mdg_conn_id conn_id = mdg_server_worker_conn_id(session->conn);
+        uint32_t worker_index = 0;
+
+        entry = mdg_closing_find(srv, conn_id, session->serial, session->full);
+        if (!entry) {
+            entry = (mdg_closing_session *)calloc(1, sizeof *entry);
+            if (entry) {
+                memset(entry, 0, sizeof *entry);
+                entry->conn = conn_id;
+                entry->session_serial = session->serial;
+                snprintf(entry->bare, sizeof entry->bare, "%s",
+                         session->bare);
+                snprintf(entry->full, sizeof entry->full, "%s",
+                         session->full);
+                (void)mdg_state_owner_conn_lookup(srv->state_owner, conn_id,
+                                                  &worker_index, NULL);
+                entry->worker_index = worker_index;
+                entry->session = session;
+                entry->next = srv->closing;
+                srv->closing = entry;
+            } else {
+                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                        "cannot allocate closing session for %s; releasing "
+                        "now while leave chain finishes",
+                        session->full);
+            }
+        }
+        if (entry) {
+            mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                    "session end deferred for %s", session->full);
+            return 1;
+        }
+    }
     memset(&out, 0, sizeof out);
     if (mdg_presence_session_end(&srv->presence, session, &out) != 0) {
         mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
@@ -1186,6 +1299,7 @@ static void mdg_server_worker_session_end(mdg_server *srv,
     mdg_out_free(&out);
     mdg_registry_release(srv->registry, session);
     mdg_session_free(session);
+    return 0;
 }
 
 static int mdg_server_worker_drain_contains(const mdg_server *srv,
@@ -1248,8 +1362,10 @@ static int mdg_server_worker_drain_add(mdg_server *srv, mdg_session *session)
 static int mdg_server_worker_session_current(mdg_server *srv,
                                              const mdg_session *session)
 {
-    return srv && session && session->active &&
-           mdg_registry_find_active(srv->registry, session->full) == session;
+    if (!srv || !session || !session->active ||
+        mdg_closing_find_session(srv, session))
+        return 0;
+    return mdg_registry_find_active(srv->registry, session->full) == session;
 }
 
 static int mdg_server_worker_session_available(mdg_server *srv,
@@ -1343,7 +1459,7 @@ static void mdg_server_worker_bind(mdg_server *srv, uint32_t worker_index,
     uint32_t existing_worker = 0;
     void *existing_user = NULL;
     int had_existing = 0;
-    int old_freed = 0;
+    int existing_ended = 0;
 
     if (worker_index >= srv->worker_count || !srv->workers[worker_index])
         return;
@@ -1378,9 +1494,11 @@ static void mdg_server_worker_bind(mdg_server *srv, uint32_t worker_index,
     if (superseded != NULL) {
         if (had_existing && existing_user == superseded) {
             /* Same-connection rebind: end the old session in place without
-             * asking this worker to close its connection. */
-            mdg_server_worker_session_end(srv, superseded);
-            old_freed = 1;
+             * asking this worker to close its connection. A deferred end
+             * keeps the old session in the closing table while the new bind
+             * replaces the conn-table entry below. */
+            (void)mdg_server_worker_session_end(srv, superseded);
+            existing_ended = 1;
             superseded = NULL;
         } else {
             mdg_conn_id old_conn =
@@ -1398,20 +1516,19 @@ static void mdg_server_worker_bind(mdg_server *srv, uint32_t worker_index,
                     MDG_WM_CLOSE_SUPERSEDED);
             } else {
                 /* Old connection is not tracked; clean the session now. */
-                mdg_server_worker_session_end(srv, superseded);
-                old_freed = 1;
+                (void)mdg_server_worker_session_end(srv, superseded);
             }
             superseded = NULL;
         }
     }
-    if (had_existing && !old_freed && existing_user != NULL &&
+    if (had_existing && !existing_ended && existing_user != NULL &&
         existing_user != session) {
         mdg_session *old = (mdg_session *)existing_user;
 
-        mdg_server_worker_session_end(srv, old);
-        old_freed = 1;
+        (void)mdg_server_worker_session_end(srv, old);
+        existing_ended = 1;
     }
-    if (had_existing && old_freed)
+    if (had_existing && existing_user != NULL && existing_user != session)
         (void)mdg_state_owner_conn_unregister(srv->state_owner, conn_id);
     if (mdg_state_owner_conn_register(srv->state_owner, worker_index, conn_id,
                                       session) != 0) {
@@ -1455,9 +1572,24 @@ static void mdg_server_worker_closed(mdg_server *srv, uint32_t worker_index,
 
     if (mdg_state_owner_conn_lookup(srv->state_owner, msg->hdr.conn,
                                     &stored_worker, &user) == 0) {
-        if (user)
-            mdg_server_worker_session_end(srv, (mdg_session *)user);
-        (void)mdg_state_owner_conn_unregister(srv->state_owner, msg->hdr.conn);
+        int deferred = 0;
+
+        if (user) {
+            mdg_session *session = (mdg_session *)user;
+            mdg_closing_session *entry;
+
+            deferred = mdg_server_worker_session_end(srv, session);
+            if (deferred) {
+                entry = mdg_closing_find(
+                    srv, mdg_server_worker_conn_id(session->conn),
+                    session->serial, session->full);
+                if (entry)
+                    entry->seen_close = 1;
+            }
+        }
+        if (!deferred)
+            (void)mdg_state_owner_conn_unregister(srv->state_owner,
+                                                  msg->hdr.conn);
     }
     mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
             "worker %u state close event for connection %llu (reason %u)",
@@ -1792,8 +1924,21 @@ static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
                     mdg_out mout;
 
                     memset(&mout, 0, sizeof mout);
-                    if (mdg_muc_session_leave_all(&srv->muc, session,
-                                                  &mout) != 0) {
+                    if (srv->worker_mode && srv->async &&
+                        be->sender_conn != MDG_WM_CONN_NONE &&
+                        srv->muc.enabled) {
+                        size_t leave_pending = 0;
+
+                        if (mdg_muc_async_leave_all(
+                                srv->async, &srv->muc, session, 0, 0, &mout,
+                                &leave_pending) != 0) {
+                            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                                    "muc async leave handling failed");
+                        } else if (mout.count > 0) {
+                            be->deliver_out(be->ctx, srv, &mout);
+                        }
+                    } else if (mdg_muc_session_leave_all(
+                                   &srv->muc, session, &mout) != 0) {
                         mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                                 "muc leave handling failed");
                     } else {
@@ -2127,14 +2272,62 @@ static mdg_session *mdg_server_async_session_current(void *ctx,
     return session;
 }
 
+static void mdg_server_closing_finish(mdg_server *srv,
+                                      mdg_closing_session *entry)
+{
+    mdg_session *session;
+    mdg_out out;
+    int unregister = 0;
+
+    if (!srv || !entry)
+        return;
+    session = entry->session;
+    mdg_closing_unlink(srv, entry);
+    if (session) {
+        memset(&out, 0, sizeof out);
+        if (mdg_presence_session_end(&srv->presence, session, &out) != 0) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "presence handling failed");
+        } else if (out.count > 0) {
+            (void)mdg_state_owner_queue_out_routed(srv->state_owner, &out);
+        }
+        mdg_out_free(&out);
+        if (entry->conn != MDG_WM_CONN_NONE && srv->state_owner) {
+            uint32_t stored_worker = 0;
+            void *user = NULL;
+
+            if (mdg_state_owner_conn_lookup(srv->state_owner, entry->conn,
+                                            &stored_worker, &user) == 0 &&
+                user == (void *)session)
+                unregister = 1;
+        }
+        if (unregister)
+            (void)mdg_state_owner_conn_unregister(srv->state_owner,
+                                                  entry->conn);
+        mdg_registry_release(srv->registry, session);
+        mdg_server_worker_drain_remove(srv, session);
+        mdg_session_free(session);
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "deferred session cleanup finished for %s", entry->full);
+    }
+    free(entry);
+}
+
 static void mdg_server_async_session_leave_done(void *ctx, mdg_conn_id conn,
                                                 uint64_t session_serial,
                                                 const char *full)
 {
-    (void)ctx;
-    (void)conn;
-    (void)session_serial;
-    (void)full;
+    mdg_server *srv = (mdg_server *)ctx;
+    mdg_closing_session *entry;
+
+    entry = mdg_closing_find(srv, conn, session_serial, full);
+    if (!entry) {
+        mdg_log(MDG_LOG_DEBUG, MDG_SRV_COMPONENT,
+                "session leave done without closing entry for conn %llu",
+                (unsigned long long)conn);
+        return;
+    }
+    mdg_server_closing_finish(srv, entry);
 }
 
 static int mdg_server_async_offline_drain_update(void *ctx, mdg_conn_id conn,
@@ -3345,6 +3538,72 @@ int mdg_server_run(mdg_server *srv)
     return rc;
 }
 
+typedef struct mdg_leftover_sessions {
+    mdg_session **items;
+    size_t count;
+    size_t cap;
+} mdg_leftover_sessions;
+
+static int leftover_session_collect(void *ctx, mdg_conn_id conn,
+                                    uint32_t worker_index, void *user)
+{
+    mdg_leftover_sessions *l = (mdg_leftover_sessions *)ctx;
+    mdg_session *session = (mdg_session *)user;
+    size_t i;
+
+    (void)conn;
+    (void)worker_index;
+    if (!l || !session)
+        return 0;
+    for (i = 0; i < l->count; i++) {
+        if (l->items[i] == session)
+            return 0;
+    }
+    if (l->count == l->cap) {
+        size_t ncap = l->cap ? l->cap * 2 : 8;
+        mdg_session **grown;
+
+        if (ncap > SIZE_MAX / sizeof *grown)
+            return 1;
+        grown = (mdg_session **)realloc(l->items, ncap * sizeof *grown);
+        if (!grown)
+            return 1;
+        l->items = grown;
+        l->cap = ncap;
+    }
+    l->items[l->count++] = session;
+    return 0;
+}
+
+/* Releases sessions still present in the state-owner conn table at final
+ * destroy (e.g. a close event that was deferred in the write gate when the
+ * state-owner loop stopped). Runs after closing-table cleanup. */
+static void mdg_server_release_leftover_sessions(mdg_server *srv)
+{
+    mdg_leftover_sessions l;
+    size_t i;
+
+    if (!srv || !srv->state_owner)
+        return;
+    memset(&l, 0, sizeof l);
+    (void)mdg_state_owner_visit_conns(srv->state_owner,
+                                      leftover_session_collect, &l);
+    for (i = 0; i < l.count; i++) {
+        mdg_session *session = l.items[i];
+        mdg_out out;
+
+        memset(&out, 0, sizeof out);
+        if (mdg_presence_session_end(&srv->presence, session, &out) != 0)
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "presence handling failed during shutdown");
+        mdg_out_free(&out);
+        mdg_registry_release(srv->registry, session);
+        mdg_server_worker_drain_remove(srv, session);
+        mdg_session_free(session);
+    }
+    free(l.items);
+}
+
 void mdg_server_destroy(mdg_server *srv)
 {
     if (!srv) {
@@ -3367,6 +3626,9 @@ void mdg_server_destroy(mdg_server *srv)
             free(srv->workers);
             srv->workers = NULL;
         }
+        while (srv->closing)
+            mdg_server_closing_finish(srv, srv->closing);
+        mdg_server_release_leftover_sessions(srv);
         free(srv->worker_drain_sessions);
         srv->worker_drain_sessions = NULL;
         srv->worker_drain_count = 0;

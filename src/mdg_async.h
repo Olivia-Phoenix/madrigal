@@ -188,6 +188,7 @@ void mdg_async_test_expire_pending(mdg_async *a);
 void mdg_async_test_set_timeout_ms(mdg_async *a, unsigned timeout_ms);
 int mdg_async_test_gate(void);
 int mdg_async_test_gate_op(const char *op_name);
+void mdg_async_test_fail_next_submit(int count);
 int mdg_async_test_submit_write(mdg_async *a, mdg_conn_id conn,
                                 uint64_t session_serial,
                                 const char *sender_bare,

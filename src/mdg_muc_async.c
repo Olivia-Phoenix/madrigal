@@ -14,11 +14,23 @@
 
 #define MDG_MUC_ASYNC_COMPONENT "mdg_muc_async"
 
+typedef struct {
+    mdg_muc_leave_bg_request *queue;
+    size_t count;
+    int defer_release;
+    mdg_async_key keys[MDG_ASYNC_MAX_KEYS];
+    size_t key_count;
+} mdg_muc_leave_bg_ctx;
+
 static void free_op_ctx(void *vp);
 static int build_cfg_keys(const mdg_muc_cfg_request *req,
                           mdg_async_key keys[MDG_ASYNC_MAX_KEYS],
                           size_t *out_count);
 static void free_leave_bg_ctx(void *vp);
+static mdg_async_submit_rc submit_leave_bg_ctx(
+    mdg_async *a, mdg_conn_id conn, uint64_t serial, const char *sender_bare,
+    const char *sender_full, const sp_node *root,
+    mdg_muc_leave_bg_ctx *ctx);
 static void free_archive_ctx(void *vp);
 static void submit_compensation_destroy(mdg_async *a,
                                         const mdg_async_pending_view *p,
@@ -2366,11 +2378,17 @@ const mdg_async_op_desc mdg_async_desc_muc_config = {
 
 static void free_leave_bg_ctx(void *vp)
 {
-    mdg_muc_leave_bg_request *ctx = (mdg_muc_leave_bg_request *)vp;
+    mdg_muc_leave_bg_ctx *ctx = (mdg_muc_leave_bg_ctx *)vp;
 
     if (!ctx)
         return;
-    mdg_muc_leave_bg_request_free(ctx);
+    if (ctx->queue) {
+        size_t i;
+
+        for (i = 0; i < ctx->count; i++)
+            mdg_muc_leave_bg_request_free(&ctx->queue[i]);
+        free(ctx->queue);
+    }
     free(ctx);
 }
 
@@ -2444,22 +2462,73 @@ static mdg_async_submit_rc submit_cfg_write_req(
     return rc;
 }
 
-static mdg_async_submit_rc submit_leave_bg_write_req(
+static int build_leave_bg_keys(const char *leaver_bare,
+                               const mdg_muc_leave_bg_request *queue,
+                               size_t count,
+                               mdg_async_key keys[MDG_ASYNC_MAX_KEYS],
+                               size_t *out_count)
+{
+    size_t n = 0;
+    size_t len;
+    size_t i;
+
+    if (!leaver_bare || !leaver_bare[0] || strlen(leaver_bare) >= MDG_JID_MAX ||
+        !queue || count == 0 || !out_count)
+        return -1;
+    /* Reserve account + one room key per queued room when it fits. */
+    if (1u + count > MDG_ASYNC_MAX_KEYS) {
+        memset(keys, 0, sizeof *keys * MDG_ASYNC_MAX_KEYS);
+        keys[0].kind = MDG_ASYNC_KEY_GLOBAL;
+        keys[0].len = 0;
+        *out_count = 1;
+        return 0;
+    }
+    memset(keys, 0, sizeof *keys * MDG_ASYNC_MAX_KEYS);
+    len = strlen(leaver_bare);
+    keys[n].kind = MDG_ASYNC_KEY_ACCOUNT;
+    keys[n].len = (uint16_t)len;
+    memcpy(keys[n].value, leaver_bare, len + 1u);
+    n++;
+    for (i = 0; i < count; i++) {
+        size_t rlen = strlen(queue[i].room);
+        int dup = 0;
+
+        if (rlen == 0 || rlen >= MDG_JID_MAX)
+            return -1;
+        for (size_t j = 0; j < n; j++) {
+            if (keys[j].kind == MDG_ASYNC_KEY_ROOM &&
+                keys[j].len == rlen &&
+                memcmp(keys[j].value, queue[i].room, rlen + 1u) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+        keys[n].kind = MDG_ASYNC_KEY_ROOM;
+        keys[n].len = (uint16_t)rlen;
+        memcpy(keys[n].value, queue[i].room, rlen + 1u);
+        n++;
+    }
+    *out_count = n;
+    return 0;
+}
+
+static mdg_async_submit_rc submit_leave_bg_ctx(
     mdg_async *a, mdg_conn_id conn, uint64_t serial, const char *sender_bare,
     const char *sender_full, const sp_node *root,
-    const mdg_muc_leave_bg_request *req)
+    mdg_muc_leave_bg_ctx *ctx)
 {
-    mdg_muc_leave_bg_request *ctx;
-    mdg_async_key keys[2];
+    const mdg_muc_leave_bg_request *req;
     unsigned char *payload;
     size_t need;
     size_t plen = 0;
-    size_t len;
     mdg_async_submit_rc rc;
 
     if (!a || conn == MDG_WM_CONN_NONE || !sender_bare || !sender_full ||
-        !req)
+        !ctx || !ctx->queue || ctx->count == 0)
         return MDG_ASYNC_SUBMIT_ERROR;
+    req = &ctx->queue[0];
     need = mdg_muc_leave_bg_request_size(req);
     if (need == 0 || need > MDG_ASYNC_MUC_LEAVE_BG_REQUEST_CAP)
         return MDG_ASYNC_SUBMIT_ERROR;
@@ -2471,32 +2540,43 @@ static mdg_async_submit_rc submit_leave_bg_write_req(
         free(payload);
         return MDG_ASYNC_SUBMIT_ERROR;
     }
-    ctx = (mdg_muc_leave_bg_request *)calloc(1, sizeof *ctx);
-    if (!ctx) {
-        free(payload);
+    rc = mdg_async_submit_write(
+        a, MDG_ASYNC_KIND_MUC_LEAVE_BG, conn, serial, sender_bare,
+        sender_full, root, ctx->keys, ctx->key_count, ctx, free_leave_bg_ctx,
+        payload, plen);
+    free(payload);
+    return rc;
+}
+
+static mdg_async_submit_rc submit_leave_bg_write_req(
+    mdg_async *a, mdg_conn_id conn, uint64_t serial, const char *sender_bare,
+    const char *sender_full, const sp_node *root,
+    const mdg_muc_leave_bg_request *req)
+{
+    mdg_muc_leave_bg_ctx *ctx;
+    mdg_async_submit_rc rc;
+
+    if (!a || conn == MDG_WM_CONN_NONE || !sender_bare || !sender_full ||
+        !req)
         return MDG_ASYNC_SUBMIT_ERROR;
-    }
-    *ctx = *req;
-    memset(keys, 0, sizeof keys);
-    len = strlen(req->room);
-    if (len == 0 || len >= MDG_JID_MAX ||
-        strlen(req->leaver_bare) == 0 ||
-        strlen(req->leaver_bare) >= MDG_JID_MAX) {
-        free(payload);
+    ctx = (mdg_muc_leave_bg_ctx *)calloc(1, sizeof *ctx);
+    if (!ctx)
+        return MDG_ASYNC_SUBMIT_ERROR;
+    ctx->queue = (mdg_muc_leave_bg_request *)calloc(1, sizeof *ctx->queue);
+    if (!ctx->queue) {
         free_leave_bg_ctx(ctx);
         return MDG_ASYNC_SUBMIT_ERROR;
     }
-    keys[0].kind = MDG_ASYNC_KEY_ROOM;
-    keys[0].len = (uint16_t)len;
-    memcpy(keys[0].value, req->room, len + 1u);
-    len = strlen(req->leaver_bare);
-    keys[1].kind = MDG_ASYNC_KEY_ACCOUNT;
-    keys[1].len = (uint16_t)len;
-    memcpy(keys[1].value, req->leaver_bare, len + 1u);
-    rc = mdg_async_submit_write(
-        a, MDG_ASYNC_KIND_MUC_LEAVE_BG, conn, serial, sender_bare,
-        sender_full, root, keys, 2u, ctx, free_leave_bg_ctx, payload, plen);
-    free(payload);
+    ctx->queue[0] = *req;
+    ctx->count = 1;
+    ctx->defer_release = 0;
+    if (build_leave_bg_keys(req->leaver_bare, ctx->queue, 1, ctx->keys,
+                            &ctx->key_count) != 0) {
+        free_leave_bg_ctx(ctx);
+        return MDG_ASYNC_SUBMIT_ERROR;
+    }
+    rc = submit_leave_bg_ctx(a, conn, serial, sender_bare, sender_full, root,
+                             ctx);
     if (rc != MDG_ASYNC_SUBMIT_OK)
         free_leave_bg_ctx(ctx);
     return rc;
@@ -2682,8 +2762,8 @@ static int leave_bg_continue(mdg_async *a,
                              const void *payload, size_t len,
                              int reply_allowed)
 {
-    mdg_muc_leave_bg_request *ctx =
-        (mdg_muc_leave_bg_request *)p->op_ctx;
+    mdg_muc_leave_bg_ctx *ctx = (mdg_muc_leave_bg_ctx *)p->op_ctx;
+    const mdg_muc_leave_bg_request *cur;
     mdg_muc_leave_bg_response resp;
     mdg_muc *m;
     mdg_session *live;
@@ -2691,24 +2771,26 @@ static int leave_bg_continue(mdg_async *a,
     mdg_out out;
     int decoded = 0;
     int apply_rc;
+    int success;
 
     (void)err;
     memset(&resp, 0, sizeof resp);
     if (payload && len > 0 &&
         mdg_muc_leave_bg_response_unpack(payload, len, &resp) == 0)
         decoded = 1;
-    if (!ctx) {
+    if (!ctx || !ctx->queue || ctx->count == 0) {
         mdg_muc_leave_bg_response_free(&resp);
         return 0;
     }
-    if (ctx->mode == MDG_MUC_LEAVE_COMPENSATE) {
+    cur = &ctx->queue[0];
+    if (cur->mode == MDG_MUC_LEAVE_COMPENSATE) {
         if (status != XMP_OK || !decoded ||
             resp.outcome != MDG_MUC_OP_OK) {
             mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
-                    "compensation destroy failed for %s", ctx->room);
+                    "compensation destroy failed for %s", cur->room);
         } else {
             mdg_log(MDG_LOG_DEBUG, MDG_MUC_ASYNC_COMPONENT,
-                    "compensation destroy completed for %s", ctx->room);
+                    "compensation destroy completed for %s", cur->room);
         }
         mdg_muc_leave_bg_response_free(&resp);
         return 0;
@@ -2718,36 +2800,118 @@ static int leave_bg_continue(mdg_async *a,
                                      p->full);
     memset(&snap, 0, sizeof snap);
     snap.conn = (mdg_conn_token)(uintptr_t)p->conn;
-    copy_str(snap.bare, sizeof snap.bare, ctx->leaver_bare);
-    copy_str(snap.full, sizeof snap.full, ctx->leaver_full);
+    copy_str(snap.bare, sizeof snap.bare, cur->leaver_bare);
+    copy_str(snap.full, sizeof snap.full, cur->leaver_full);
     snap.serial = p->session_serial;
     snap.active = 1;
-    if (status != XMP_OK || !decoded || resp.outcome != MDG_MUC_OP_OK) {
-        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
-                "muc empty room destroy failed for %s", ctx->room);
-    }
-    if (!m) {
-        mdg_muc_leave_bg_response_free(&resp);
-        return 0;
-    }
-    memset(&out, 0, sizeof out);
-    apply_rc = mdg_muc_leave_empty_apply_async(m, ctx, &resp, live, &snap,
-                                               &out);
-    mdg_muc_leave_bg_response_free(&resp);
-    if (apply_rc <= 0) {
-        if (apply_rc == 0)
+    success = status == XMP_OK && decoded &&
+              resp.outcome == MDG_MUC_OP_OK;
+    if (cur->mode == MDG_MUC_LEAVE_CLIENT_EMPTY) {
+        if (!success) {
             mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
-                    "stale room generation empty leave dropped for %s",
-                    ctx->room);
+                    "muc empty room destroy failed for %s", cur->room);
+        }
+        if (!m) {
+            mdg_muc_leave_bg_response_free(&resp);
+            return 0;
+        }
+        memset(&out, 0, sizeof out);
+        apply_rc = mdg_muc_leave_empty_apply_async(m, cur, &resp, live,
+                                                   &snap, &out);
+        mdg_muc_leave_bg_response_free(&resp);
+        if (apply_rc <= 0) {
+            if (apply_rc == 0)
+                mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                        "stale room generation empty leave dropped for %s",
+                        cur->room);
+            mdg_out_free(&out);
+            return 0;
+        }
+        if (!reply_allowed) {
+            filter_stale_token(&out, (mdg_conn_token)(uintptr_t)p->conn);
+        }
+        if (out.count > 0)
+            mdg_async_deliver_out(a, &out);
         mdg_out_free(&out);
         return 0;
     }
-    if (!reply_allowed) {
-        filter_stale_token(&out, (mdg_conn_token)(uintptr_t)p->conn);
+
+    /* Background session-end / global-unavailable chain room. */
+    memset(&out, 0, sizeof out);
+    if (!success) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "background muc leave failed for %s", cur->room);
+        if (m)
+            (void)mdg_muc_leave_bg_fail_safe(m, cur, live);
+    } else if (m) {
+        apply_rc = mdg_muc_leave_bg_apply_async(m, cur, &resp, live, &snap,
+                                                &out);
+        if (apply_rc < 0)
+            mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                    "background muc leave apply failed for %s", cur->room);
+        else if (apply_rc == 0)
+            mdg_log(MDG_LOG_DEBUG, MDG_MUC_ASYNC_COMPONENT,
+                    "stale room generation background leave dropped for %s",
+                    cur->room);
     }
+    mdg_muc_leave_bg_response_free(&resp);
     if (out.count > 0)
         mdg_async_deliver_out(a, &out);
     mdg_out_free(&out);
+
+    if (ctx->count > 1) {
+        size_t remaining = ctx->count - 1;
+        mdg_muc_leave_bg_ctx *next =
+            (mdg_muc_leave_bg_ctx *)calloc(1, sizeof *next);
+        mdg_async_submit_rc rc;
+        size_t i;
+
+        if (next)
+            next->queue = (mdg_muc_leave_bg_request *)calloc(
+                remaining, sizeof *next->queue);
+        if (!next || !next->queue) {
+            if (next) {
+                free(next->queue);
+                free(next);
+            }
+            mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                    "background leave chain allocation failed after %s",
+                    cur->room);
+            if (m) {
+                for (i = 1; i < ctx->count; i++)
+                    (void)mdg_muc_leave_bg_fail_safe(m, &ctx->queue[i],
+                                                     live);
+            }
+            if (ctx->defer_release)
+                mdg_async_session_leave_done(a, p->conn, p->session_serial,
+                                             p->full);
+            return 0;
+        }
+        for (i = 0; i < remaining; i++)
+            next->queue[i] = ctx->queue[i + 1];
+        next->count = remaining;
+        next->defer_release = ctx->defer_release;
+        memcpy(next->keys, ctx->keys, sizeof next->keys);
+        next->key_count = ctx->key_count;
+        rc = submit_leave_bg_ctx(a, p->conn, p->session_serial, p->bare,
+                                 p->full, NULL, next);
+        if (rc == MDG_ASYNC_SUBMIT_OK)
+            return 0;
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "background leave chain submit failed for %s (status %d)",
+                next->queue[0].room, (int)rc);
+        if (m) {
+            for (i = 0; i < next->count; i++)
+                (void)mdg_muc_leave_bg_fail_safe(m, &next->queue[i], live);
+        }
+        free_leave_bg_ctx(next);
+        if (ctx->defer_release)
+            mdg_async_session_leave_done(a, p->conn, p->session_serial,
+                                         p->full);
+        return 0;
+    }
+    if (ctx->defer_release)
+        mdg_async_session_leave_done(a, p->conn, p->session_serial, p->full);
     return 0;
 }
 
@@ -2761,6 +2925,104 @@ const mdg_async_op_desc mdg_async_desc_muc_leave_bg = {
     .continue_completion = leave_bg_continue,
     .on_timeout = NULL
 };
+
+int mdg_muc_async_leave_all(mdg_async *a, mdg_muc *m,
+                            const mdg_session *sender, int send_self,
+                            int defer_release, mdg_out *sync_out,
+                            size_t *pending_out)
+{
+    mdg_muc_leave_plan *plans = NULL;
+    mdg_muc_leave_bg_request *queue = NULL;
+    mdg_muc_leave_bg_ctx *ctx = NULL;
+    size_t room_count;
+    size_t n = 0;
+    size_t i;
+    mdg_conn_id conn_id;
+    mdg_async_submit_rc rc;
+
+    if (!sync_out || !pending_out)
+        return -1;
+    memset(sync_out, 0, sizeof *sync_out);
+    *pending_out = 0;
+    if (!a || !m || !sender)
+        return 0;
+    room_count = mdg_muc_room_count(m);
+    if (room_count == 0)
+        return 0;
+    plans = (mdg_muc_leave_plan *)calloc(room_count, sizeof *plans);
+    if (!plans)
+        return -1;
+    if (mdg_muc_session_leave_plan(m, sender, send_self, sync_out, plans,
+                                   room_count, &n) != 0 || n > room_count) {
+        free(plans);
+        return -1;
+    }
+    if (n == 0) {
+        free(plans);
+        return 0;
+    }
+    queue = (mdg_muc_leave_bg_request *)calloc(n, sizeof *queue);
+    ctx = (mdg_muc_leave_bg_ctx *)calloc(1, sizeof *ctx);
+    if (!queue || !ctx) {
+        free(queue);
+        free(ctx);
+        free(plans);
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        queue[i].mode = MDG_MUC_LEAVE_BACKGROUND;
+        queue[i].send_self = send_self ? 1u : 0u;
+        copy_str(queue[i].room, sizeof queue[i].room, plans[i].room);
+        copy_str(queue[i].archive, sizeof queue[i].archive,
+                 plans[i].archive);
+        queue[i].room_gen = plans[i].room_gen;
+        copy_str(queue[i].leaver_bare, sizeof queue[i].leaver_bare,
+                 sender->bare);
+        copy_str(queue[i].leaver_full, sizeof queue[i].leaver_full,
+                 sender->full);
+        copy_str(queue[i].nick, sizeof queue[i].nick, plans[i].nick);
+        queue[i].aff = plans[i].aff;
+        queue[i].role = plans[i].role;
+        queue[i].chain_flags = 0;
+    }
+    free(plans);
+    ctx->queue = queue;
+    ctx->count = n;
+    ctx->defer_release = defer_release ? 1 : 0;
+    if (build_leave_bg_keys(sender->bare, queue, n, ctx->keys,
+                            &ctx->key_count) != 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc session leave chain key build failed for %s",
+                sender->bare);
+        for (i = 0; i < n; i++)
+            (void)mdg_muc_leave_bg_fail_safe(m, &queue[i], sender);
+        free_leave_bg_ctx(ctx);
+        return 0;
+    }
+    conn_id = (mdg_conn_id)(uintptr_t)sender->conn;
+    if (conn_id == MDG_WM_CONN_NONE) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc session leave chain has no connection for %s",
+                sender->bare);
+        for (i = 0; i < n; i++)
+            (void)mdg_muc_leave_bg_fail_safe(m, &queue[i], sender);
+        free_leave_bg_ctx(ctx);
+        return 0;
+    }
+    rc = submit_leave_bg_ctx(a, conn_id, sender->serial, sender->bare,
+                             sender->full, NULL, ctx);
+    if (rc == MDG_ASYNC_SUBMIT_OK) {
+        *pending_out = 1;
+        return 0;
+    }
+    mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+            "muc session leave chain submit failed for %s (status %d)",
+            sender->bare, (int)rc);
+    for (i = 0; i < n; i++)
+        (void)mdg_muc_leave_bg_fail_safe(m, &queue[i], sender);
+    free_leave_bg_ctx(ctx);
+    return 0;
+}
 
 static xmp_status archive_exec(void *exec_ctx,
                                const xmp_async_request_view *req,
