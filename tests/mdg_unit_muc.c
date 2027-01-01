@@ -9322,6 +9322,1393 @@ static void test_async_muc_m3_stale_generations(void)
 }
 
 
+/* ---- M4 groupchat archive codec tests ----------------------------------- */
+
+static char (*m4_make_bares(size_t n))[MDG_JID_MAX]
+{
+    char (*b)[MDG_JID_MAX];
+    size_t i;
+
+    if (n == 0)
+        return NULL;
+    b = (char (*)[MDG_JID_MAX])calloc(n, sizeof *b);
+    CHECK(b != NULL);
+    if (!b)
+        return NULL;
+    for (i = 0; i < n; i++)
+        snprintf(b[i], sizeof b[i], "user%zu@example.test", i);
+    return b;
+}
+
+static char (*m4_make_uids(size_t n))[XMP_UID_BUF]
+{
+    char (*u)[XMP_UID_BUF];
+    size_t i;
+
+    if (n == 0)
+        return NULL;
+    u = (char (*)[XMP_UID_BUF])calloc(n, sizeof *u);
+    CHECK(u != NULL);
+    if (!u)
+        return NULL;
+    for (i = 0; i < n; i++)
+        snprintf(u[i], sizeof u[i], "00000000-0000-0000-0000-%012zu", i);
+    return u;
+}
+
+static const char *m4_base_xml =
+    "<message xmlns='jabber:client' type='groupchat'>"
+    "<body>hello</body></message>";
+
+static void m4_fill_groupchat_req(mdg_muc_archive_async_request *r,
+                                  char (*bares)[MDG_JID_MAX], size_t count,
+                                  char *body, size_t body_len,
+                                  uint8_t *base, size_t base_len)
+{
+    memset(r, 0, sizeof *r);
+    r->subop = MDG_MUC_SUB_GROUPCHAT;
+    r->flags = body ? MDG_MUC_ARCHIVE_REQ_FLAG_HAS_BODY : 0;
+    snprintf(r->room, sizeof r->room, "%s", "gcodec@conference.example.test");
+    snprintf(r->archive, sizeof r->archive, "%s",
+             "gcodec@conference.example.test#3");
+    r->room_gen = 9;
+    snprintf(r->sender_bare, sizeof r->sender_bare, "%s",
+             "alice@example.test");
+    r->whois_anyone = 1;
+    r->ts = 123456789;
+    r->base_blob = base;
+    r->base_len = base_len;
+    r->body = body;
+    r->body_len = body_len;
+    r->distinct_bares = bares;
+    r->distinct_count = (uint32_t)count;
+}
+
+static void test_async_muc_groupchat_codec_roundtrip(void)
+{
+    unsigned char *buf;
+    unsigned char *base;
+    char (*bares)[MDG_JID_MAX];
+    char (*uids)[XMP_UID_BUF];
+    mdg_muc_archive_async_request r;
+    mdg_muc_archive_async_request ur;
+    mdg_muc_archive_async_response resp;
+    mdg_muc_archive_async_response uresp;
+    size_t base_len = strlen(m4_base_xml);
+    size_t need;
+    size_t packed = 0;
+    size_t counts[3] = { 0, 1, MDG_MUC_MAX_OCCUPANTS };
+    size_t ci;
+    size_t i;
+
+    buf = (unsigned char *)malloc(MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP);
+    base = (unsigned char *)malloc(MDG_MUC_ASYNC_BLOB_MAX + 1u);
+    CHECK(buf && base);
+    if (!buf || !base) {
+        free(buf);
+        free(base);
+        return;
+    }
+    memcpy(base, m4_base_xml, base_len);
+
+    for (ci = 0; ci < 3; ci++) {
+        size_t count = counts[ci];
+
+        bares = m4_make_bares(count);
+        CHECK(bares || count == 0);
+        memset(&r, 0, sizeof r);
+        m4_fill_groupchat_req(&r, bares, count, (char *)"hello", 5,
+                              base, base_len);
+        need = mdg_muc_archive_async_request_size(&r);
+        CHECK(need > 0 && need <= MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP);
+        CHECK(mdg_muc_archive_async_request_pack(buf, need, &r, &packed) ==
+                  0 &&
+              packed == need);
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_archive_async_request_unpack(buf, need, &ur) == 0);
+        CHECK(ur.subop == MDG_MUC_SUB_GROUPCHAT);
+        CHECK(ur.flags == r.flags);
+        CHECK(ur.room_gen == r.room_gen);
+        CHECK(ur.whois_anyone == 1 && ur.ts == r.ts);
+        CHECK_STR(ur.room, r.room);
+        CHECK_STR(ur.archive, r.archive);
+        CHECK_STR(ur.sender_bare, r.sender_bare);
+        CHECK(ur.base_len == base_len &&
+              memcmp(ur.base_blob, base, base_len) == 0);
+        CHECK(ur.body != NULL && ur.body_len == 5 &&
+              strcmp(ur.body, "hello") == 0);
+        CHECK(ur.distinct_count == count);
+        if (count == 0)
+            CHECK(ur.distinct_bares == NULL);
+        else {
+            CHECK(ur.distinct_bares != NULL);
+            if (ur.distinct_bares) {
+                for (i = 0; i < count; i++)
+                    CHECK_STR(ur.distinct_bares[i], bares[i]);
+            }
+        }
+        mdg_muc_archive_async_request_free(&ur);
+        free(bares);
+    }
+
+    /* Absent body vs empty body are distinct. */
+    bares = m4_make_bares(1);
+    m4_fill_groupchat_req(&r, bares, 1, NULL, 0, base, base_len);
+    need = mdg_muc_archive_async_request_size(&r);
+    CHECK(need > 0);
+    CHECK(mdg_muc_archive_async_request_pack(buf, need, &r, &packed) == 0);
+    memset(&ur, 0, sizeof ur);
+    CHECK(mdg_muc_archive_async_request_unpack(buf, need, &ur) == 0);
+    CHECK(ur.flags == 0 && ur.body == NULL && ur.body_len == 0);
+    mdg_muc_archive_async_request_free(&ur);
+    m4_fill_groupchat_req(&r, bares, 1, (char *)"", 0, base, base_len);
+    need = mdg_muc_archive_async_request_size(&r);
+    CHECK(need > 0);
+    CHECK(mdg_muc_archive_async_request_pack(buf, need, &r, &packed) == 0);
+    memset(&ur, 0, sizeof ur);
+    CHECK(mdg_muc_archive_async_request_unpack(buf, need, &ur) == 0);
+    CHECK(ur.flags == MDG_MUC_ARCHIVE_REQ_FLAG_HAS_BODY &&
+          ur.body != NULL && ur.body_len == 0 && ur.body[0] == '\0');
+    mdg_muc_archive_async_request_free(&ur);
+    free(bares);
+
+    /* Response map roundtrip. */
+    for (ci = 0; ci < 3; ci++) {
+        size_t count = counts[ci];
+
+        bares = m4_make_bares(count);
+        uids = m4_make_uids(count);
+        memset(&resp, 0, sizeof resp);
+        resp.outcome = MDG_MUC_OP_OK;
+        snprintf(resp.room_uid, sizeof resp.room_uid, "%s",
+                 "11111111-2222-3333-4444-555555555555");
+        resp.subop = MDG_MUC_SUB_GROUPCHAT;
+        resp.leaf_count = (uint32_t)count;
+        resp.leaf_bares = bares;
+        resp.leaf_uids = uids;
+        need = mdg_muc_archive_async_response_size(&resp);
+        CHECK(need > 0 && need <= MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP);
+        CHECK(mdg_muc_archive_async_response_pack(buf, need, &resp,
+                                                  &packed) == 0 &&
+              packed == need);
+        memset(&uresp, 0, sizeof uresp);
+        CHECK(mdg_muc_archive_async_response_unpack(buf, need, &uresp) == 0);
+        CHECK(uresp.outcome == MDG_MUC_OP_OK);
+        CHECK(uresp.subop == MDG_MUC_SUB_GROUPCHAT);
+        CHECK_STR(uresp.room_uid, resp.room_uid);
+        CHECK(uresp.leaf_count == count);
+        if (count == 0)
+            CHECK(uresp.leaf_bares == NULL && uresp.leaf_uids == NULL);
+        else {
+            CHECK(uresp.leaf_bares && uresp.leaf_uids);
+            if (uresp.leaf_bares && uresp.leaf_uids) {
+                for (i = 0; i < count; i++) {
+                    CHECK_STR(uresp.leaf_bares[i], bares[i]);
+                    CHECK_STR(uresp.leaf_uids[i], uids[i]);
+                }
+            }
+        }
+        mdg_muc_archive_async_response_free(&uresp);
+        free(bares);
+        free(uids);
+    }
+
+    /* Size/boundary validation. */
+    bares = m4_make_bares(MDG_MUC_MAX_OCCUPANTS + 1);
+    m4_fill_groupchat_req(&r, bares, MDG_MUC_MAX_OCCUPANTS + 1,
+                          (char *)"hello", 5, base, base_len);
+    CHECK(mdg_muc_archive_async_request_size(&r) == 0);
+
+    m4_fill_groupchat_req(&r, bares, MDG_MUC_MAX_OCCUPANTS,
+                          (char *)"hello", 5, base, base_len);
+    CHECK(mdg_muc_archive_async_request_size(&r) > 0);
+    snprintf(bares[MDG_MUC_MAX_OCCUPANTS - 1], sizeof bares[0], "%s",
+             bares[0]);
+    CHECK(mdg_muc_archive_async_request_size(&r) == 0);
+
+    bares[1][0] = '\0';
+    CHECK(mdg_muc_archive_async_request_size(&r) == 0);
+    snprintf(bares[1], sizeof bares[0], "%s", "user1@example.test/r");
+    CHECK(mdg_muc_archive_async_request_size(&r) == 0);
+    snprintf(bares[1], sizeof bares[0], "%s", "user1@example.test");
+    m4_fill_groupchat_req(&r, bares, 2, (char *)"hello", 5, base, base_len);
+    CHECK(mdg_muc_archive_async_request_size(&r) > 0);
+    r.body = NULL;
+    CHECK(mdg_muc_archive_async_request_size(&r) == 0);
+    r.body = (char *)"hello";
+    r.flags = 0;
+    CHECK(mdg_muc_archive_async_request_size(&r) == 0);
+    r.flags = MDG_MUC_ARCHIVE_REQ_FLAG_HAS_BODY;
+    r.body_len = MDG_MUC_ASYNC_BODY_MAX + 1;
+    CHECK(mdg_muc_archive_async_request_size(&r) == 0);
+    {
+        char *bigbody = (char *)malloc(MDG_MUC_ASYNC_BODY_MAX + 1u);
+
+        CHECK(bigbody != NULL);
+        if (bigbody) {
+            memset(bigbody, 'b', MDG_MUC_ASYNC_BODY_MAX);
+            bigbody[MDG_MUC_ASYNC_BODY_MAX] = '\0';
+            r.body = bigbody;
+            r.body_len = MDG_MUC_ASYNC_BODY_MAX;
+            CHECK(mdg_muc_archive_async_request_size(&r) > 0);
+            r.body_len = MDG_MUC_ASYNC_BODY_MAX + 1u;
+            CHECK(mdg_muc_archive_async_request_size(&r) == 0);
+            free(bigbody);
+        }
+    }
+    m4_fill_groupchat_req(&r, bares, 2, (char *)"hello", 5, base, base_len);
+    r.base_len = MDG_MUC_ASYNC_BLOB_MAX;
+    CHECK(mdg_muc_archive_async_request_size(&r) > 0);
+    r.base_len = MDG_MUC_ASYNC_BLOB_MAX + 1u;
+    CHECK(mdg_muc_archive_async_request_size(&r) == 0);
+    m4_fill_groupchat_req(&r, bares, 2, (char *)"hello", 5, base, base_len);
+    r.distinct_bares = NULL;
+    CHECK(mdg_muc_archive_async_request_size(&r) == 0);
+    m4_fill_groupchat_req(&r, bares, 2, (char *)"hello", 5, base, base_len);
+    r.reserved = 1;
+    CHECK(mdg_muc_archive_async_request_size(&r) == 0);
+    m4_fill_groupchat_req(&r, NULL, 0, (char *)"hello", 5, base, base_len);
+    r.subop = MDG_MUC_SUB_SUBJECT;
+    CHECK(mdg_muc_archive_async_request_size(&r) == 0);
+    free(bares);
+
+    memset(&resp, 0, sizeof resp);
+    resp.outcome = MDG_MUC_OP_OK;
+    resp.subop = MDG_MUC_SUB_GROUPCHAT;
+    snprintf(resp.room_uid, sizeof resp.room_uid, "%s",
+             "11111111-2222-3333-4444-555555555555");
+    resp.leaf_count = 1;
+    CHECK(mdg_muc_archive_async_response_size(&resp) == 0);
+    uids = m4_make_uids(1);
+    bares = m4_make_bares(1);
+    resp.leaf_bares = bares;
+    resp.leaf_uids = uids;
+    CHECK(mdg_muc_archive_async_response_size(&resp) > 0);
+    resp.changed = 1;
+    CHECK(mdg_muc_archive_async_response_size(&resp) == 0);
+    resp.changed = 0;
+    bares[0][0] = '\0';
+    CHECK(mdg_muc_archive_async_response_size(&resp) == 0);
+    snprintf(bares[0], sizeof bares[0], "%s", "user1@example.test/x");
+    CHECK(mdg_muc_archive_async_response_size(&resp) == 0);
+    snprintf(bares[0], sizeof bares[0], "%s", "user0@example.test");
+    uids[0][0] = '\0';
+    CHECK(mdg_muc_archive_async_response_size(&resp) == 0);
+    snprintf(uids[0], sizeof uids[0], "%s",
+             "00000000-0000-0000-0000-000000000000");
+    resp.leaf_count = MDG_MUC_MAX_OCCUPANTS + 1;
+    CHECK(mdg_muc_archive_async_response_size(&resp) == 0);
+    resp.leaf_count = 1;
+    resp.outcome = MDG_MUC_OP_STORE_FAILURE;
+    CHECK(mdg_muc_archive_async_response_size(&resp) == 0);
+    resp.leaf_count = 0;
+    resp.leaf_bares = NULL;
+    resp.leaf_uids = NULL;
+    resp.outcome = MDG_MUC_OP_OK;
+    resp.room_uid[0] = '\0';
+    CHECK(mdg_muc_archive_async_response_size(&resp) == 0);
+    snprintf(resp.room_uid, sizeof resp.room_uid, "%s",
+             "11111111-2222-3333-4444-555555555555");
+    resp.subop = MDG_MUC_SUB_SUBJECT;
+    resp.leaf_count = 1;
+    resp.leaf_bares = bares;
+    resp.leaf_uids = uids;
+    CHECK(mdg_muc_archive_async_response_size(&resp) == 0);
+    free(bares);
+    free(uids);
+    free(buf);
+    free(base);
+}
+
+static void test_async_muc_groupchat_codec_corrupt(void)
+{
+    unsigned char *buf;
+    unsigned char *tmp;
+    unsigned char *base;
+    char (*bares)[MDG_JID_MAX];
+    char (*uids)[XMP_UID_BUF];
+    mdg_muc_archive_async_request r;
+    mdg_muc_archive_async_request ur;
+    mdg_muc_archive_async_response resp;
+    mdg_muc_archive_async_response uresp;
+    size_t base_len = strlen(m4_base_xml);
+    size_t need;
+    size_t packed = 0;
+    size_t i;
+    size_t off;
+    uint32_t v;
+
+    buf = (unsigned char *)malloc(MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP + 1u);
+    tmp = (unsigned char *)malloc(MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP + 2u);
+    base = (unsigned char *)malloc(base_len);
+    CHECK(buf && tmp && base);
+    if (!buf || !tmp || !base) {
+        free(buf);
+        free(tmp);
+        free(base);
+        return;
+    }
+    memcpy(base, m4_base_xml, base_len);
+    bares = m4_make_bares(2);
+    m4_fill_groupchat_req(&r, bares, 2, (char *)"hello", 5, base, base_len);
+    need = mdg_muc_archive_async_request_size(&r);
+    CHECK(need > 0);
+    CHECK(mdg_muc_archive_async_request_pack(buf, need, &r, &packed) == 0 &&
+          packed == need);
+    for (i = 0; i < need; i++) {
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_archive_async_request_unpack(buf, i, &ur) != 0);
+        mdg_muc_archive_async_request_free(&ur);
+    }
+    memcpy(tmp, buf, need);
+    tmp[need] = 0;
+    memset(&ur, 0, sizeof ur);
+    CHECK(mdg_muc_archive_async_request_unpack(tmp, need + 1, &ur) != 0);
+    mdg_muc_archive_async_request_free(&ur);
+    memcpy(tmp, buf, need);
+    v = 2;
+    memcpy(tmp, &v, sizeof v);
+    memset(&ur, 0, sizeof ur);
+    CHECK(mdg_muc_archive_async_request_unpack(tmp, need, &ur) != 0);
+    mdg_muc_archive_async_request_free(&ur);
+    memcpy(tmp, buf, need);
+    v = 99;
+    memcpy(tmp + 4, &v, sizeof v);
+    memset(&ur, 0, sizeof ur);
+    CHECK(mdg_muc_archive_async_request_unpack(tmp, need, &ur) != 0);
+    mdg_muc_archive_async_request_free(&ur);
+    memcpy(tmp, buf, need);
+    v = 2;
+    memcpy(tmp + 8, &v, sizeof v);
+    memset(&ur, 0, sizeof ur);
+    CHECK(mdg_muc_archive_async_request_unpack(tmp, need, &ur) != 0);
+    mdg_muc_archive_async_request_free(&ur);
+    memcpy(tmp, buf, need);
+    v = 0x80;
+    memcpy(tmp + 12, &v, sizeof v);
+    memset(&ur, 0, sizeof ur);
+    CHECK(mdg_muc_archive_async_request_unpack(tmp, need, &ur) != 0);
+    mdg_muc_archive_async_request_free(&ur);
+    memcpy(tmp, buf, need);
+    v = 0;
+    memcpy(tmp + 12, &v, sizeof v);
+    memset(&ur, 0, sizeof ur);
+    CHECK(mdg_muc_archive_async_request_unpack(tmp, need, &ur) != 0);
+    mdg_muc_archive_async_request_free(&ur);
+    off = 16u;
+    off += 4u + strlen(r.room);
+    off += 4u + strlen(r.archive);
+    off += 8u;
+    off += 4u + strlen(r.sender_bare);
+    off += 8u;
+    off += 4u + r.body_len;
+    off += 4u + r.base_len;
+    memcpy(tmp, buf, need);
+    v = MDG_MUC_MAX_OCCUPANTS + 1u;
+    memcpy(tmp + off, &v, sizeof v);
+    memset(&ur, 0, sizeof ur);
+    CHECK(mdg_muc_archive_async_request_unpack(tmp, need, &ur) != 0);
+    mdg_muc_archive_async_request_free(&ur);
+    memset(buf, 0, 16);
+    memset(&ur, 0, sizeof ur);
+    CHECK(mdg_muc_archive_async_request_unpack(
+              buf, MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP + 1u, &ur) != 0);
+    mdg_muc_archive_async_request_free(&ur);
+
+    uids = m4_make_uids(2);
+    memset(&resp, 0, sizeof resp);
+    resp.outcome = MDG_MUC_OP_OK;
+    resp.subop = MDG_MUC_SUB_GROUPCHAT;
+    snprintf(resp.room_uid, sizeof resp.room_uid, "%s",
+             "11111111-2222-3333-4444-555555555555");
+    resp.leaf_count = 2;
+    resp.leaf_bares = bares;
+    resp.leaf_uids = uids;
+    need = mdg_muc_archive_async_response_size(&resp);
+    CHECK(need > 0);
+    CHECK(mdg_muc_archive_async_response_pack(buf, need, &resp, &packed) ==
+              0 &&
+          packed == need);
+    for (i = 0; i < need; i++) {
+        memset(&uresp, 0, sizeof uresp);
+        CHECK(mdg_muc_archive_async_response_unpack(buf, i, &uresp) != 0);
+        mdg_muc_archive_async_response_free(&uresp);
+    }
+    memcpy(tmp, buf, need);
+    tmp[need] = 0;
+    memset(&uresp, 0, sizeof uresp);
+    CHECK(mdg_muc_archive_async_response_unpack(tmp, need + 1, &uresp) !=
+          0);
+    mdg_muc_archive_async_response_free(&uresp);
+    memcpy(tmp, buf, need);
+    v = 2;
+    memcpy(tmp, &v, sizeof v);
+    memset(&uresp, 0, sizeof uresp);
+    CHECK(mdg_muc_archive_async_response_unpack(tmp, need, &uresp) != 0);
+    mdg_muc_archive_async_response_free(&uresp);
+    memcpy(tmp, buf, need);
+    v = 99;
+    memcpy(tmp + 4, &v, sizeof v);
+    memset(&uresp, 0, sizeof uresp);
+    CHECK(mdg_muc_archive_async_response_unpack(tmp, need, &uresp) != 0);
+    mdg_muc_archive_async_response_free(&uresp);
+    memcpy(tmp, buf, need);
+    v = 1;
+    memcpy(tmp + 8, &v, sizeof v);
+    memset(&uresp, 0, sizeof uresp);
+    CHECK(mdg_muc_archive_async_response_unpack(tmp, need, &uresp) != 0);
+    mdg_muc_archive_async_response_free(&uresp);
+    memcpy(tmp, buf, need);
+    v = 0x80;
+    memcpy(tmp + 12, &v, sizeof v);
+    memset(&uresp, 0, sizeof uresp);
+    CHECK(mdg_muc_archive_async_response_unpack(tmp, need, &uresp) != 0);
+    mdg_muc_archive_async_response_free(&uresp);
+    memcpy(tmp, buf, need);
+    v = 0;
+    memcpy(tmp + 12, &v, sizeof v);
+    memset(&uresp, 0, sizeof uresp);
+    CHECK(mdg_muc_archive_async_response_unpack(tmp, need, &uresp) != 0);
+    mdg_muc_archive_async_response_free(&uresp);
+    off = 16u + 4u + strlen(resp.room_uid);
+    memcpy(tmp, buf, need);
+    v = MDG_MUC_MAX_OCCUPANTS + 1u;
+    memcpy(tmp + off, &v, sizeof v);
+    memset(&uresp, 0, sizeof uresp);
+    CHECK(mdg_muc_archive_async_response_unpack(tmp, need, &uresp) != 0);
+    mdg_muc_archive_async_response_free(&uresp);
+    {
+        unsigned char *big =
+            (unsigned char *)malloc(MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP + 1u);
+
+        CHECK(big != NULL);
+        if (big) {
+            memset(big, 0, 16);
+            memset(&uresp, 0, sizeof uresp);
+            CHECK(mdg_muc_archive_async_response_unpack(
+                      big, MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP + 1u,
+                      &uresp) != 0);
+            mdg_muc_archive_async_response_free(&uresp);
+            free(big);
+        }
+    }
+    free(bares);
+    free(uids);
+    free(buf);
+    free(tmp);
+    free(base);
+}
+
+
+/* ---- M4 groupchat archive txn/continuation tests ------------------------ */
+
+typedef struct {
+    char archive[MDG_JID_MAX + 24];
+    char room_uid[XMP_UID_BUF];
+    unsigned char *room_blob;
+    size_t room_blob_len;
+    char leaf_uid[3][XMP_UID_BUF];
+    unsigned char *leaf_blob[3];
+    size_t leaf_blob_len[3];
+} m4_db_snapshot;
+
+static int m4_sql_count(const char *db_path, const char *sql)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int count = -1;
+
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW)
+        count = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return count;
+}
+
+static int m4_mirror_origin(const char *db_path, const char *user,
+                            char *archive, size_t archive_cap, char *uid,
+                            size_t uid_cap)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int found = 0;
+
+    if (archive && archive_cap)
+        archive[0] = '\0';
+    if (uid && uid_cap)
+        uid[0] = '\0';
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT origin_archive, origin_uid FROM messages "
+            "WHERE archive=?1 AND origin_uid IS NOT NULL "
+            "ORDER BY rowid DESC LIMIT 1",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, user, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char *a = sqlite3_column_text(st, 0);
+            const unsigned char *u = sqlite3_column_text(st, 1);
+
+            if (a && archive && archive_cap)
+                snprintf(archive, archive_cap, "%s", (const char *)a);
+            if (u && uid && uid_cap)
+                snprintf(uid, uid_cap, "%s", (const char *)u);
+            found = 1;
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return found;
+}
+
+static void m4_mask_uid(unsigned char *bytes, size_t len, const char *uid,
+                        char fill)
+{
+    size_t ul;
+    size_t i;
+
+    if (!bytes || !uid)
+        return;
+    ul = strlen(uid);
+    if (ul == 0 || ul > len)
+        return;
+    for (i = 0; i + ul <= len; i++) {
+        if (memcmp(bytes + i, uid, ul) == 0) {
+            memset(bytes + i, fill, ul);
+            i += ul - 1u;
+        }
+    }
+}
+
+static int m4_blob_equal_masked(const unsigned char *a, size_t alen,
+                                const char *aroom, const char *aleaf,
+                                const unsigned char *b, size_t blen,
+                                const char *broom, const char *bleaf)
+{
+    unsigned char *ac;
+    unsigned char *bc;
+    int same;
+
+    if (alen != blen || !a || !b)
+        return 0;
+    ac = (unsigned char *)malloc(alen ? alen : 1u);
+    bc = (unsigned char *)malloc(blen ? blen : 1u);
+    if (!ac || !bc) {
+        free(ac);
+        free(bc);
+        return 0;
+    }
+    memcpy(ac, a, alen);
+    memcpy(bc, b, blen);
+    m4_mask_uid(ac, alen, aroom, 'R');
+    m4_mask_uid(bc, blen, broom, 'R');
+    if (aleaf) {
+        m4_mask_uid(ac, alen, aleaf, 'L');
+        m4_mask_uid(bc, blen, bleaf, 'L');
+    }
+    same = memcmp(ac, bc, alen) == 0;
+    free(ac);
+    free(bc);
+    return same;
+}
+
+static int m4_cap_leaf_uid(const muc_capture *cap, size_t idx, char *out,
+                           size_t cap_out)
+{
+    sp_node *sp = NULL;
+    const sp_node *sid;
+    const char *id;
+    int found = 0;
+
+    if (out && cap_out)
+        out[0] = '\0';
+    if (!cap || idx >= cap->count || !out || cap_out == 0)
+        return -1;
+    if (mdg_sp_parse_stanza(cap->items[idx].bytes, cap->items[idx].len,
+                            &sp) != MDG_SG_OK ||
+        !sp)
+        return -1;
+    sid = sp_child_ns(sp, "urn:xmpp:sid:0", "stanza-id", 1);
+    id = sid ? mdg_sp_attr(sid, "id") : NULL;
+    if (id && id[0]) {
+        snprintf(out, cap_out, "%s", id);
+        found = 1;
+    }
+    mdg_sp_free(sp);
+    return found ? 0 : -1;
+}
+
+static void m4_db_snapshot_free(m4_db_snapshot *s)
+{
+    size_t i;
+
+    if (!s)
+        return;
+    free(s->room_blob);
+    for (i = 0; i < 3; i++)
+        free(s->leaf_blob[i]);
+    memset(s, 0, sizeof *s);
+}
+
+static void m4_capture_db(fixture *f, const char *room,
+                          const char *const *users, size_t nusers,
+                          m4_db_snapshot *out)
+{
+    xmp_archive_page page;
+    size_t i;
+
+    memset(out, 0, sizeof *out);
+    get_room_archive(f, room, out->archive, sizeof out->archive);
+    CHECK(out->archive[0] != '\0');
+    fetch_archive(f, out->archive, &page);
+    CHECK(page.count == 1);
+    if (page.count == 1) {
+        snprintf(out->room_uid, sizeof out->room_uid, "%s",
+                 page.items[0].uid);
+        CHECK(strlen(out->room_uid) == 36);
+        CHECK_STR(page.items[0].with_jid, "alice@example.test");
+        CHECK_STR(page.items[0].body, "hello");
+        out->room_blob_len = page.items[0].stanza.len;
+        out->room_blob = (unsigned char *)malloc(out->room_blob_len);
+        CHECK(out->room_blob != NULL);
+        if (out->room_blob)
+            memcpy(out->room_blob, page.items[0].stanza.data,
+                   out->room_blob_len);
+    }
+    xmp_archive_page_free(&page);
+    for (i = 0; i < nusers && i < 3; i++) {
+        char origin_archive[MDG_JID_MAX + 24];
+        char origin_uid[XMP_UID_BUF];
+
+        fetch_archive(f, users[i], &page);
+        CHECK(page.count == 1);
+        if (page.count == 1) {
+            snprintf(out->leaf_uid[i], sizeof out->leaf_uid[i], "%s",
+                     page.items[0].uid);
+            CHECK(strlen(out->leaf_uid[i]) == 36);
+            CHECK(strcmp(out->leaf_uid[i], out->room_uid) != 0);
+            CHECK_STR(page.items[0].with_jid, room);
+            CHECK_STR(page.items[0].body, "hello");
+            out->leaf_blob_len[i] = page.items[0].stanza.len;
+            out->leaf_blob[i] =
+                (unsigned char *)malloc(out->leaf_blob_len[i]);
+            CHECK(out->leaf_blob[i] != NULL);
+            if (out->leaf_blob[i])
+                memcpy(out->leaf_blob[i], page.items[0].stanza.data,
+                       out->leaf_blob_len[i]);
+            CHECK(m4_mirror_origin(f->db_path, users[i], origin_archive,
+                                   sizeof origin_archive, origin_uid,
+                                   sizeof origin_uid) == 1);
+            CHECK_STR(origin_archive, out->archive);
+            CHECK_STR(origin_uid, out->room_uid);
+        }
+        xmp_archive_page_free(&page);
+    }
+}
+
+static void m4_parse_and_check_blob(const unsigned char *bytes, size_t len,
+                                    const char *what, int anon,
+                                    const char *room, const char *sender)
+{
+    sp_node *sp = NULL;
+    const sp_node *sid0;
+    const sp_node *sid1;
+    const sp_node *x;
+    const sp_node *item;
+
+    CHECK(bytes && len > 0);
+    if (!bytes || len == 0)
+        return;
+    CHECK(mdg_sp_parse_stanza(bytes, len, &sp) == MDG_SG_OK && sp);
+    if (!sp)
+        return;
+    CHECK_STR(mdg_sp_attr(sp, "type"), "groupchat");
+    CHECK_STR(mdg_sp_attr(sp, "from"), sender);
+    CHECK(mdg_sp_attr(sp, "to") == NULL);
+    sid0 = sp_child_ns(sp, "urn:xmpp:sid:0", "stanza-id", 0);
+    sid1 = sp_child_ns(sp, "urn:xmpp:sid:0", "stanza-id", 1);
+    CHECK(sid0 != NULL);
+    if (strcmp(what, "room") == 0) {
+        CHECK(sid1 == NULL);
+        CHECK_STR(sid0 ? mdg_sp_attr(sid0, "by") : NULL, room);
+        CHECK(sid0 && mdg_sp_attr(sid0, "id"));
+    } else {
+        CHECK(sid1 != NULL);
+        CHECK_STR(sid0 ? mdg_sp_attr(sid0, "by") : NULL, room);
+        CHECK(sid1 && mdg_sp_attr(sid1, "by") &&
+              strcmp(mdg_sp_attr(sid1, "by"), room) != 0);
+        CHECK(sid1 && mdg_sp_attr(sid1, "id") && sid0 &&
+              mdg_sp_attr(sid0, "id") &&
+              strcmp(mdg_sp_attr(sid1, "id"),
+                     mdg_sp_attr(sid0, "id")) != 0);
+    }
+    x = sp_child_ns(sp, MDG_MUC_USER_NS, "x", 0);
+    if (anon) {
+        CHECK(x != NULL);
+        item = x ? sp_child_ns(x, MDG_MUC_USER_NS, "item", 0) : NULL;
+        CHECK(item != NULL);
+        CHECK_STR(item ? mdg_sp_attr(item, "jid") : NULL,
+                  "alice@example.test/r1");
+        CHECK_STR(item ? mdg_sp_attr(item, "affiliation") : NULL, "none");
+        CHECK_STR(item ? mdg_sp_attr(item, "role") : NULL, "participant");
+    } else {
+        CHECK(x == NULL);
+    }
+    mdg_sp_free(sp);
+}
+
+static void test_async_muc_groupchat_txn_and_fanout_parity(void)
+{
+    fixture fs;
+    fixture fa;
+    muc_capture cs;
+    muc_capture ca;
+    muc_async_env ea;
+    mdg_out out;
+    char xml[2048];
+    char luid[3][XMP_UID_BUF];
+    const char *users[3] = { "alice@example.test", "bob@example.test",
+                             "carol@example.test" };
+    const char *room = "gpar@conference.example.test";
+    static const field_pair anon_fields[] = {
+        { "muc#roomconfig_persistentroom", "1" },
+        { "muc#roomconfig_whois", "anyone" }
+    };
+
+    memset(&fs, 0, sizeof fs);
+    memset(&fa, 0, sizeof fa);
+    memset(&cs, 0, sizeof cs);
+    memset(&ca, 0, sizeof ca);
+    memset(&ea, 0, sizeof ea);
+    if (fixture_init(&fs) == 0 && fixture_init(&fa) == 0) {
+        mdg_session bob2s;
+        mdg_session bob2a;
+        int conn2s = 0;
+        int conn2a = 0;
+        m4_db_snapshot ss;
+        m4_db_snapshot sa;
+        size_t i;
+
+        setup_active_persistent(&fs, room, 1);
+        setup_active_persistent(&fa, room, 1);
+        make_session(&bob2s, "bob", "example.test", "r2", &conn2s);
+        make_session(&bob2a, "bob", "example.test", "r2", &conn2a);
+        join_ok(&fs, &bob2s, room, "n4", &out);
+        drop_out(&out);
+        join_ok(&fa, &bob2a, room, "n4", &out);
+        drop_out(&out);
+        if (env_init(&ea, &fa, &ca) == 0) {
+            snprintf(xml, sizeof xml,
+                     "<message to='%s' type='groupchat' id='m4par'>"
+                     "<body>hello</body>"
+                     "<stanza-id xmlns='urn:xmpp:sid:0' id='client' "
+                     "by='%s'/>"
+                     "<x xmlns='http://jabber.org/protocol/muc#user'>"
+                     "<item/></x></message>",
+                     room, room);
+            run_sync_message_capture(&fs, &fs.alice_r1, xml, &cs);
+            run_async_message_capture(&ea, &fa.alice_r1, xml, &ca);
+            CHECK(cs.count == 4);
+            CHECK(ca.count == 4);
+            CHECK(cap_equal_mask_id(&cs, &ca));
+            if (ca.count == 4) {
+                CHECK_STR(ca.items[0].label, "alice");
+                CHECK_STR(ca.items[1].label, "bob");
+                CHECK_STR(ca.items[2].label, "carol");
+                CHECK_STR(ca.items[3].label, "other");
+                for (i = 0; i < 4; i++)
+                    CHECK(cap_bytes_contains(
+                        &ca, i, "urn:xmpp:sid:0"));
+                CHECK(m4_cap_leaf_uid(&ca, 0, luid[0],
+                                      sizeof luid[0]) == 0);
+                CHECK(m4_cap_leaf_uid(&ca, 1, luid[1],
+                                      sizeof luid[1]) == 0);
+                CHECK(m4_cap_leaf_uid(&ca, 2, luid[2],
+                                      sizeof luid[2]) == 0);
+                {
+                    char lu4[XMP_UID_BUF];
+
+                    CHECK(m4_cap_leaf_uid(&ca, 3, lu4, sizeof lu4) == 0);
+                    CHECK_STR(lu4, luid[1]);
+                }
+            }
+            memset(&ss, 0, sizeof ss);
+            memset(&sa, 0, sizeof sa);
+            m4_capture_db(&fs, room, users, 3, &ss);
+            m4_capture_db(&fa, room, users, 3, &sa);
+            CHECK(m4_blob_equal_masked(
+                ss.room_blob, ss.room_blob_len, ss.room_uid, NULL,
+                sa.room_blob, sa.room_blob_len, sa.room_uid, NULL));
+            m4_parse_and_check_blob(ss.room_blob, ss.room_blob_len, "room",
+                                    0, room, "gpar@conference.example.test/n1");
+            m4_parse_and_check_blob(sa.room_blob, sa.room_blob_len, "room",
+                                    0, room, "gpar@conference.example.test/n1");
+            CHECK(strcmp(ss.leaf_uid[0], ss.leaf_uid[1]) != 0);
+            CHECK(strcmp(ss.leaf_uid[1], ss.leaf_uid[2]) != 0);
+            CHECK(strcmp(ss.leaf_uid[0], ss.leaf_uid[2]) != 0);
+            CHECK(strcmp(sa.leaf_uid[0], sa.leaf_uid[1]) != 0);
+            CHECK(strcmp(sa.leaf_uid[1], sa.leaf_uid[2]) != 0);
+            CHECK(strcmp(sa.leaf_uid[0], sa.leaf_uid[2]) != 0);
+            for (i = 0; i < 3; i++) {
+                CHECK(m4_blob_equal_masked(
+                    ss.leaf_blob[i], ss.leaf_blob_len[i], ss.room_uid,
+                    ss.leaf_uid[i], sa.leaf_blob[i], sa.leaf_blob_len[i],
+                    sa.room_uid, sa.leaf_uid[i]));
+                m4_parse_and_check_blob(
+                    ss.leaf_blob[i], ss.leaf_blob_len[i], "leaf", 0, room,
+                    "gpar@conference.example.test/n1");
+                m4_parse_and_check_blob(
+                    sa.leaf_blob[i], sa.leaf_blob_len[i], "leaf", 0, room,
+                    "gpar@conference.example.test/n1");
+                CHECK_STR(luid[i], sa.leaf_uid[i]);
+            }
+            m4_db_snapshot_free(&ss);
+            m4_db_snapshot_free(&sa);
+            cap_reset(&cs);
+            cap_reset(&ca);
+        }
+        env_destroy(&ea);
+        cap_reset(&cs);
+        cap_reset(&ca);
+    }
+    fixture_destroy(&fs);
+    fixture_destroy(&fa);
+
+    /* Anonymized (whois=anyone) room parity. */
+    memset(&fs, 0, sizeof fs);
+    memset(&fa, 0, sizeof fa);
+    memset(&cs, 0, sizeof cs);
+    memset(&ca, 0, sizeof ca);
+    memset(&ea, 0, sizeof ea);
+    if (fixture_init(&fs) == 0 && fixture_init(&fa) == 0 &&
+        env_init(&ea, &fa, &ca) == 0) {
+        const char *aroom = "ganon@conference.example.test";
+        const char *ausers[2] = { "alice@example.test",
+                                  "bob@example.test" };
+        m4_db_snapshot ss;
+        m4_db_snapshot sa;
+
+        drop_room_setup(&fs, &out, aroom, "owner@example.test",
+                        anon_fields, 2);
+        drop_room_setup(&fa, &out, aroom, "owner@example.test",
+                        anon_fields, 2);
+        snprintf(xml, sizeof xml,
+                 "<message to='%s' type='groupchat' id='m4anon'>"
+                 "<body>hello</body>"
+                 "<x xmlns='http://jabber.org/protocol/muc#user'>"
+                 "<item/></x></message>",
+                 aroom);
+        run_sync_message_capture(&fs, &fs.alice_r1, xml, &cs);
+        run_async_message_capture(&ea, &fa.alice_r1, xml, &ca);
+        CHECK(cs.count == 2 && ca.count == 2);
+        CHECK(cap_equal_mask_id(&cs, &ca));
+        memset(&ss, 0, sizeof ss);
+        memset(&sa, 0, sizeof sa);
+        m4_capture_db(&fs, aroom, ausers, 2, &ss);
+        m4_capture_db(&fa, aroom, ausers, 2, &sa);
+        m4_parse_and_check_blob(ss.room_blob, ss.room_blob_len, "room", 1,
+                                aroom, "ganon@conference.example.test/n1");
+        m4_parse_and_check_blob(sa.room_blob, sa.room_blob_len, "room", 1,
+                                aroom, "ganon@conference.example.test/n1");
+        m4_parse_and_check_blob(ss.leaf_blob[0], ss.leaf_blob_len[0],
+                                "leaf", 1, aroom,
+                                "ganon@conference.example.test/n1");
+        m4_parse_and_check_blob(sa.leaf_blob[0], sa.leaf_blob_len[0],
+                                "leaf", 1, aroom,
+                                "ganon@conference.example.test/n1");
+        CHECK(m4_blob_equal_masked(
+            ss.leaf_blob[0], ss.leaf_blob_len[0], ss.room_uid,
+            ss.leaf_uid[0], sa.leaf_blob[0], sa.leaf_blob_len[0],
+            sa.room_uid, sa.leaf_uid[0]));
+        m4_db_snapshot_free(&ss);
+        m4_db_snapshot_free(&sa);
+        cap_reset(&cs);
+        cap_reset(&ca);
+    }
+    env_destroy(&ea);
+    cap_reset(&cs);
+    cap_reset(&ca);
+    fixture_destroy(&fs);
+    fixture_destroy(&fa);
+}
+
+static void test_async_muc_groupchat_rollback_hook(void)
+{
+    fixture f;
+    muc_capture cap;
+    muc_async_env e;
+    char xml[1024];
+    char archive[MDG_JID_MAX + 24];
+    char uid1[XMP_UID_BUF];
+    char uid2[XMP_UID_BUF];
+    const char *room = "groll@conference.example.test";
+    int phase;
+
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    if (fixture_init(&f) != 0)
+        return;
+    setup_active_persistent(&f, room, 0);
+    if (env_init(&e, &f, &cap) != 0) {
+        fixture_destroy(&f);
+        return;
+    }
+    get_room_archive(&f, room, archive, sizeof archive);
+    CHECK(archive[0] != '\0');
+    snprintf(xml, sizeof xml,
+             "<message to='%s' type='groupchat' id='gok1'>"
+             "<body>hello</body></message>",
+             room);
+    run_async_message_capture(&e, &f.alice_r1, xml, &cap);
+    CHECK(cap.count == 2);
+    cap_reset(&cap);
+    {
+        xmp_archive_page page;
+
+        fetch_archive(&f, archive, &page);
+        CHECK(page.count == 1);
+        if (page.count == 1)
+            snprintf(uid1, sizeof uid1, "%s", page.items[0].uid);
+        else
+            uid1[0] = '\0';
+        xmp_archive_page_free(&page);
+        CHECK(m4_sql_count(f.db_path,
+                           "SELECT COUNT(*) FROM messages") == 3);
+    }
+    CHECK(mdg_muc_test_fail_archive_phase(4) != 0);
+    for (phase = 1; phase <= 3; phase++) {
+        CHECK(mdg_muc_test_fail_archive_phase(phase) == 0);
+        cap_reset(&cap);
+        snprintf(xml, sizeof xml,
+                 "<message to='%s' type='groupchat' id='gok2'>"
+                 "<body>hello</body></message>",
+                 room);
+        run_async_message_capture(&e, &f.alice_r1, xml, &cap);
+        CHECK(cap.count == 1);
+        if (cap.count == 1) {
+            CHECK_STR(cap.items[0].label, "alice");
+            CHECK(cap_bytes_contains(&cap, 0, "internal-server-error"));
+            CHECK(cap_bytes_contains(&cap, 0, "gok2"));
+        }
+        CHECK(m4_sql_count(f.db_path,
+                           "SELECT COUNT(*) FROM messages") == 3);
+    }
+    CHECK(mdg_muc_test_fail_archive_phase(0) == 0);
+    cap_reset(&cap);
+    snprintf(xml, sizeof xml,
+             "<message to='%s' type='groupchat' id='gok2'>"
+             "<body>hello</body></message>",
+             room);
+    run_async_message_capture(&e, &f.alice_r1, xml, &cap);
+    CHECK(cap.count == 2);
+    {
+        xmp_archive_page page;
+
+        fetch_archive(&f, archive, &page);
+        CHECK(page.count == 2);
+        if (page.count == 2) {
+            snprintf(uid2, sizeof uid2, "%s", page.items[1].uid);
+            CHECK(strcmp(uid1, uid2) != 0);
+        }
+        xmp_archive_page_free(&page);
+        CHECK(m4_sql_count(f.db_path,
+                           "SELECT COUNT(*) FROM messages") == 6);
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+}
+
+static int g_m4_ctx_free_count;
+
+static void m4_free_archive_ctx(void *vp)
+{
+    mdg_muc_archive_async_request *r =
+        (mdg_muc_archive_async_request *)vp;
+
+    if (!r)
+        return;
+    g_m4_ctx_free_count++;
+    mdg_muc_archive_async_request_free(r);
+    free(r);
+}
+
+static mdg_muc_archive_async_request *m4_clone_archive_req(
+    const mdg_muc_archive_async_request *src)
+{
+    mdg_muc_archive_async_request *r;
+    size_t i;
+
+    r = (mdg_muc_archive_async_request *)calloc(1, sizeof *r);
+    CHECK(r != NULL);
+    if (!r)
+        return NULL;
+    *r = *src;
+    r->base_blob = NULL;
+    r->body = NULL;
+    r->distinct_bares = NULL;
+    r->base_blob = (uint8_t *)malloc(src->base_len);
+    if (!r->base_blob) {
+        free(r);
+        return NULL;
+    }
+    memcpy(r->base_blob, src->base_blob, src->base_len);
+    if (src->body) {
+        r->body = (char *)malloc(src->body_len + 1u);
+        if (!r->body) {
+            m4_free_archive_ctx(r);
+            return NULL;
+        }
+        memcpy(r->body, src->body, src->body_len + 1u);
+    }
+    if (src->distinct_count > 0) {
+        r->distinct_bares = (char (*)[MDG_JID_MAX])calloc(
+            src->distinct_count, sizeof *r->distinct_bares);
+        if (!r->distinct_bares) {
+            m4_free_archive_ctx(r);
+            return NULL;
+        }
+        for (i = 0; i < src->distinct_count; i++) {
+            snprintf(r->distinct_bares[i], sizeof r->distinct_bares[i],
+                     "%s", src->distinct_bares[i]);
+        }
+    }
+    return r;
+}
+
+static void m4_build_groupchat_req(fixture *f, const char *room,
+                                   const char **users, size_t nusers,
+                                   const char *msg_id,
+                                   mdg_muc_archive_async_request *req)
+{
+    char xml[1024];
+    char archive[MDG_JID_MAX + 24];
+    char from[MDG_JID_MAX + 4];
+    char (*bares)[MDG_JID_MAX] = NULL;
+    uint8_t *base = NULL;
+    size_t base_len = 0;
+    sp_node *root = NULL;
+    size_t i;
+
+    memset(req, 0, sizeof *req);
+    get_room_archive(f, room, archive, sizeof archive);
+    CHECK(archive[0] != '\0');
+    snprintf(xml, sizeof xml,
+             "<message to='%s' type='groupchat' id='%s'>"
+             "<body>hello</body></message>",
+             room, msg_id);
+    snprintf(from, sizeof from, "%s/n1", room);
+    CHECK(mdg_sp_parse_stanza(xml, strlen(xml), &root) == MDG_SG_OK &&
+          root != NULL);
+    if (root) {
+        CHECK(mdg_muc_build_groupchat_base(
+                  root, from, 0, XMP_AFF_NONE, XMP_ROLE_PARTICIPANT,
+                  "alice@example.test/r1", &base, &base_len) == 0);
+        mdg_sp_free(root);
+    }
+    if (nusers > 0) {
+        bares = (char (*)[MDG_JID_MAX])calloc(nusers, sizeof *bares);
+        CHECK(bares != NULL);
+        if (bares) {
+            for (i = 0; i < nusers; i++)
+                snprintf(bares[i], sizeof bares[i], "%s", users[i]);
+        }
+    }
+    req->subop = MDG_MUC_SUB_GROUPCHAT;
+    req->flags = MDG_MUC_ARCHIVE_REQ_FLAG_HAS_BODY;
+    snprintf(req->room, sizeof req->room, "%s", room);
+    snprintf(req->archive, sizeof req->archive, "%s", archive);
+    req->room_gen = mdg_muc_test_room_gen(&f->muc, room);
+    snprintf(req->sender_bare, sizeof req->sender_bare, "%s",
+             "alice@example.test");
+    req->whois_anyone = 0;
+    req->ts = 1234567;
+    req->base_blob = base;
+    req->base_len = base_len;
+    req->body = (char *)malloc(6u);
+    CHECK(req->body != NULL);
+    if (req->body) {
+        memcpy(req->body, "hello", 6u);
+        req->body_len = 5;
+    }
+    req->distinct_bares = bares;
+    req->distinct_count = (uint32_t)nusers;
+}
+
+static void test_async_muc_groupchat_continuation_edges(void)
+{
+    fixture f;
+    muc_capture cap;
+    muc_async_env e;
+    mdg_out out;
+    mdg_muc_archive_async_request req;
+    mdg_muc_archive_async_response resp;
+    unsigned char *payload = NULL;
+    size_t plen = 0;
+    size_t packed = 0;
+    char room_uid[XMP_UID_BUF];
+    char leaf_uids[2][XMP_UID_BUF];
+    char (*leaf_bares)[MDG_JID_MAX] = NULL;
+    const char *users[2] = { "alice@example.test", "bob@example.test" };
+    const char *room = "gedge@conference.example.test";
+    uint64_t token;
+    int submitted = 0;
+    char xml[1024];
+
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    if (fixture_init(&f) != 0)
+        return;
+    setup_active_persistent(&f, room, 0);
+    if (env_init(&e, &f, &cap) != 0) {
+        fixture_destroy(&f);
+        return;
+    }
+    m4_build_groupchat_req(&f, room, users, 2, "gedge1", &req);
+    snprintf(room_uid, sizeof room_uid, "%s",
+             "11111111-2222-3333-4444-555555555555");
+    snprintf(leaf_uids[0], sizeof leaf_uids[0], "%s",
+             "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    snprintf(leaf_uids[1], sizeof leaf_uids[1], "%s",
+             "ffffffff-1111-2222-3333-444444444444");
+    leaf_bares = (char (*)[MDG_JID_MAX])calloc(2, sizeof *leaf_bares);
+    CHECK(leaf_bares != NULL);
+    if (!leaf_bares) {
+        mdg_muc_archive_async_request_free(&req);
+        env_destroy(&e);
+        fixture_destroy(&f);
+        return;
+    }
+    snprintf(leaf_bares[0], sizeof leaf_bares[0], "%s", users[0]);
+    snprintf(leaf_bares[1], sizeof leaf_bares[1], "%s", users[1]);
+    memset(&resp, 0, sizeof resp);
+    resp.outcome = MDG_MUC_OP_OK;
+    resp.subop = MDG_MUC_SUB_GROUPCHAT;
+    snprintf(resp.room_uid, sizeof resp.room_uid, "%s", room_uid);
+    resp.leaf_count = 2;
+    resp.leaf_bares = leaf_bares;
+    resp.leaf_uids = leaf_uids;
+    plen = mdg_muc_archive_async_response_size(&resp);
+    CHECK(plen > 0);
+    payload = (unsigned char *)malloc(plen);
+    CHECK(payload != NULL);
+    if (payload)
+        CHECK(mdg_muc_archive_async_response_pack(payload, plen, &resp,
+                                                  &packed) == 0 &&
+              packed == plen);
+
+    /* Missing-map recipient skipped; stale generation yields no output. */
+    {
+        mdg_muc_archive_async_response partial = resp;
+        char (*pb)[MDG_JID_MAX] = leaf_bares;
+        char (*pu)[XMP_UID_BUF] = leaf_uids;
+
+        partial.leaf_count = 1;
+        partial.leaf_bares = (char (*)[MDG_JID_MAX])calloc(
+            1, sizeof partial.leaf_bares[0]);
+        partial.leaf_uids = (char (*)[XMP_UID_BUF])calloc(
+            1, sizeof partial.leaf_uids[0]);
+        if (partial.leaf_bares && partial.leaf_uids) {
+            snprintf(partial.leaf_bares[0], sizeof partial.leaf_bares[0],
+                     "%s", users[1]);
+            snprintf(partial.leaf_uids[0], sizeof partial.leaf_uids[0],
+                     "%s", leaf_uids[1]);
+            memset(&out, 0, sizeof out);
+            CHECK(mdg_muc_archive_apply_groupchat_async(
+                      &f.muc, &req, &partial, &out) == 1);
+            CHECK(out.count == 1);
+            if (out.count == 1)
+                CHECK(out.items[0].conn == &f.conn_bob_r1);
+            drop_out(&out);
+        }
+        free(partial.leaf_bares);
+        free(partial.leaf_uids);
+        (void)pb;
+        (void)pu;
+        CHECK(mdg_muc_test_bump_room_gen(&f.muc, room) == 0);
+        memset(&out, 0, sizeof out);
+        CHECK(mdg_muc_archive_apply_groupchat_async(
+                  &f.muc, &req, &resp, &out) == 0);
+        CHECK(out.count == 0);
+        drop_out(&out);
+        req.room_gen = mdg_muc_test_room_gen(&f.muc, room);
+    }
+
+    /* Duplicate completion ignored; op_ctx freed once. */
+    snprintf(xml, sizeof xml,
+             "<message to='%s' type='groupchat' id='gedge1'>"
+             "<body>hello</body></message>",
+             room);
+    if (payload) {
+        mdg_muc_archive_async_request *ctx = m4_clone_archive_req(&req);
+
+        CHECK(ctx != NULL);
+        if (ctx) {
+            g_m4_ctx_free_count = 0;
+            cap_reset(&cap);
+            e.cap = &cap;
+            e.conn_current = 1;
+            e.current = &f.alice_r1;
+            token = mdg_async_test_add_pending(
+                e.a, &mdg_async_desc_muc_archive,
+                (mdg_conn_id)(uintptr_t)f.alice_r1.conn,
+                f.alice_r1.serial, f.alice_r1.bare, f.alice_r1.full, NULL,
+                NULL, 0, ctx, m4_free_archive_ctx);
+            CHECK(token != 0);
+            mdg_async_test_complete(e.a, token, XMP_OK, NULL, payload,
+                                    plen);
+            CHECK(cap.count == 2);
+            CHECK(g_m4_ctx_free_count == 1);
+            mdg_async_test_complete(e.a, token, XMP_OK, NULL, payload,
+                                    plen);
+            CHECK(cap.count == 2);
+            CHECK(g_m4_ctx_free_count == 1);
+        }
+    }
+
+    /* Timeout once, then late completion fans out to other occupants. */
+    if (payload) {
+        mdg_muc_archive_async_request *ctx = m4_clone_archive_req(&req);
+
+        CHECK(ctx != NULL);
+        if (ctx) {
+            g_m4_ctx_free_count = 0;
+            cap_reset(&cap);
+            e.cap = &cap;
+            e.conn_current = 1;
+            e.current = &f.alice_r1;
+            token = mdg_async_test_add_pending(
+                e.a, &mdg_async_desc_muc_archive,
+                (mdg_conn_id)(uintptr_t)f.alice_r1.conn,
+                f.alice_r1.serial, f.alice_r1.bare, f.alice_r1.full, NULL,
+                NULL, 0, ctx, m4_free_archive_ctx);
+            CHECK(token != 0);
+            mdg_async_test_expire_pending(e.a);
+            mdg_async_poll(e.a);
+            CHECK(cap.count == 1);
+            if (cap.count == 1) {
+                CHECK_STR(cap.items[0].label, "alice");
+                CHECK(cap_bytes_contains(&cap, 0,
+                                         "internal-server-error"));
+            }
+            mdg_async_test_complete(e.a, token, XMP_OK, NULL, payload,
+                                    plen);
+            CHECK(cap.count == 2);
+            if (cap.count == 2) {
+                CHECK_STR(cap.items[1].label, "bob");
+                CHECK(cap_bytes_contains(&cap, 1, "hello"));
+            }
+            CHECK(g_m4_ctx_free_count == 1);
+        }
+    }
+
+    /* Detached/superseded sender: other occupant gets copy, no error. */
+    if (payload) {
+        mdg_muc_archive_async_request *ctx = m4_clone_archive_req(&req);
+        mdg_session replacement;
+        int rconn = 0;
+
+        CHECK(ctx != NULL);
+        if (ctx) {
+            make_session(&replacement, "alice", "example.test", "r1",
+                         &rconn);
+            replacement.serial = 99;
+            g_m4_ctx_free_count = 0;
+            cap_reset(&cap);
+            e.cap = &cap;
+            e.conn_current = 0;
+            e.current = &replacement;
+            token = mdg_async_test_add_pending(
+                e.a, &mdg_async_desc_muc_archive,
+                (mdg_conn_id)(uintptr_t)f.alice_r1.conn,
+                f.alice_r1.serial, f.alice_r1.bare, f.alice_r1.full, NULL,
+                NULL, 0, ctx, m4_free_archive_ctx);
+            CHECK(token != 0);
+            mdg_async_test_complete(e.a, token, XMP_OK, NULL, payload,
+                                    plen);
+            CHECK(cap.count == 1);
+            if (cap.count == 1) {
+                CHECK_STR(cap.items[0].label, "bob");
+                CHECK(cap_bytes_contains(&cap, 0, "hello"));
+                CHECK(!cap_bytes_contains(&cap, 0, "internal-server-error"));
+            }
+            CHECK(g_m4_ctx_free_count == 1);
+        }
+    }
+
+    /* Wrapper submit path also handles valid body (ready). */
+    cap_reset(&cap);
+    e.cap = &cap;
+    e.conn_current = 1;
+    e.current = &f.alice_r1;
+    {
+        char msg[1024];
+        mdg_out sync;
+
+        snprintf(msg, sizeof msg,
+                 "<message to='%s' type='groupchat' id='gedge2'>"
+                 "<body>hello</body></message>",
+                 room);
+        CHECK(submit_async_message_xml(&e, &f.alice_r1, msg, &sync,
+                                       &submitted) > 0);
+        CHECK(submitted == 1);
+        mdg_out_free(&sync);
+        env_pump_done(&e, 5000);
+        CHECK(cap.count == 2);
+        cap_reset(&cap);
+    }
+
+    /* Submit failure maps a sync wait/internal error and writes no rows. */
+    {
+        char msg[1024];
+        char archive[MDG_JID_MAX + 24];
+        mdg_out sync;
+        uint64_t fake;
+        xmp_archive_page page;
+
+        fake = mdg_async_test_add_pending(
+            e.a, &mdg_async_desc_muc_leave_bg,
+            (mdg_conn_id)(uintptr_t)f.alice_r1.conn, f.alice_r1.serial,
+            f.alice_r1.bare, f.alice_r1.full, NULL, NULL, 0, NULL, NULL);
+        CHECK(fake != 0);
+        snprintf(msg, sizeof msg,
+                 "<message to='%s' type='groupchat' id='gedge3'>"
+                 "<body>hello</body></message>",
+                 room);
+        CHECK(submit_async_message_xml(&e, &f.alice_r1, msg, &sync,
+                                       &submitted) > 0);
+        CHECK(submitted == 0);
+        CHECK(sync.count == 1);
+        mdg_out_free(&sync);
+        get_room_archive(&f, room, archive, sizeof archive);
+        fetch_archive(&f, archive, &page);
+        CHECK(page.count == 1);
+        xmp_archive_page_free(&page);
+    }
+    free(payload);
+    free(leaf_bares);
+    mdg_muc_archive_async_request_free(&req);
+    env_destroy(&e);
+    fixture_destroy(&f);
+}
+
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -9345,6 +10732,11 @@ int main(void)
     test_async_muc_m3_detached_current_and_superseded();
     test_async_muc_m3_join_variants();
     test_async_muc_m3_stale_generations();
+    test_async_muc_groupchat_codec_roundtrip();
+    test_async_muc_groupchat_codec_corrupt();
+    test_async_muc_groupchat_txn_and_fanout_parity();
+    test_async_muc_groupchat_rollback_hook();
+    test_async_muc_groupchat_continuation_edges();
     test_room_view_and_visit();
     test_target_classification();
     test_restore_and_sweep();

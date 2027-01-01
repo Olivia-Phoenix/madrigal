@@ -1055,7 +1055,79 @@ int mdg_muc_leave_bg_response_unpack(const void *payload, size_t len,
     return 0;
 }
 
-/* ---- MUC_ARCHIVE (SUBJECT) codec --------------------------------------- */
+/* ---- MUC_ARCHIVE (SUBJECT + GROUPCHAT) codec ---------------------------- */
+
+static int archive_read_alloc(mdg_aw_reader *r, size_t max, int allow_zero,
+                              int nonnull_zero, unsigned char **out,
+                              size_t *out_len)
+{
+    size_t pos;
+    size_t avail;
+    uint32_t n = 0;
+    unsigned char *buf;
+
+    if (out)
+        *out = NULL;
+    if (out_len)
+        *out_len = 0;
+    if (!r || !out || !out_len || r->error || r->pos > r->len ||
+        r->len - r->pos < 4u)
+        return -1;
+    pos = r->pos;
+    n = (uint32_t)r->buf[pos] |
+        ((uint32_t)r->buf[pos + 1] << 8) |
+        ((uint32_t)r->buf[pos + 2] << 16) |
+        ((uint32_t)r->buf[pos + 3] << 24);
+    pos += 4u;
+    avail = r->len - pos;
+    if ((size_t)n > max || (n == 0 && !allow_zero) || (size_t)n > avail)
+        return -1;
+    if (n == 0) {
+        r->pos = pos;
+        if (nonnull_zero) {
+            buf = (unsigned char *)malloc(1u);
+            if (!buf)
+                return -1;
+            buf[0] = '\0';
+            *out = buf;
+        }
+        return 0;
+    }
+    buf = (unsigned char *)malloc((size_t)n + (nonnull_zero ? 1u : 0u));
+    if (!buf)
+        return -1;
+    memcpy(buf, r->buf + pos, n);
+    if (nonnull_zero)
+        buf[n] = '\0';
+    r->pos = pos + (size_t)n;
+    *out = buf;
+    *out_len = (size_t)n;
+    return 0;
+}
+
+static int archive_distinct_valid(const mdg_muc_archive_async_request *r)
+{
+    size_t i;
+    size_t j;
+
+    if (r->distinct_count > MDG_MUC_MAX_OCCUPANTS)
+        return 0;
+    if (r->distinct_count > 0 && !r->distinct_bares)
+        return 0;
+    for (i = 0; i < r->distinct_count; i++) {
+        size_t n = 0;
+
+        if (!bounded_len(r->distinct_bares[i],
+                         sizeof r->distinct_bares[i], &n) ||
+            !canonical_bare(r->distinct_bares[i]))
+            return 0;
+        for (j = 0; j < i; j++) {
+            if (strcmp(r->distinct_bares[i], r->distinct_bares[j]) == 0)
+                return 0;
+        }
+    }
+    return 1;
+}
 
 static int archive_req_valid(const mdg_muc_archive_async_request *r)
 {
@@ -1063,7 +1135,10 @@ static int archive_req_valid(const mdg_muc_archive_async_request *r)
 
     if (!r)
         return 0;
-    if (r->subop != MDG_MUC_SUB_SUBJECT || r->flags != 0 ||
+    if (r->subop != MDG_MUC_SUB_SUBJECT &&
+        r->subop != MDG_MUC_SUB_GROUPCHAT)
+        return 0;
+    if ((r->flags & ~MDG_MUC_ARCHIVE_REQ_FLAG_ALL) != 0 ||
         r->reserved != 0)
         return 0;
     if (!bool_field_ok(r->whois_anyone) || r->ts < 0)
@@ -1078,17 +1153,36 @@ static int archive_req_valid(const mdg_muc_archive_async_request *r)
     if (!r->base_blob || r->base_len == 0 ||
         r->base_len > MDG_MUC_ASYNC_BLOB_MAX)
         return 0;
-    if (!bounded_len(r->subject, sizeof r->subject, &n) ||
-        n > MDG_MUC_TEXT_MAX)
+    if (r->subop == MDG_MUC_SUB_SUBJECT) {
+        if (r->flags != 0 || r->body != NULL || r->body_len != 0 ||
+            r->distinct_count != 0 || r->distinct_bares != NULL)
+            return 0;
+        if (!bounded_len(r->subject, sizeof r->subject, &n) ||
+            n > MDG_MUC_TEXT_MAX)
+            return 0;
+        return 1;
+    }
+    if (!bounded_len(r->subject, sizeof r->subject, &n) || n != 0)
         return 0;
-    return 1;
+    if ((r->flags & MDG_MUC_ARCHIVE_REQ_FLAG_HAS_BODY) != 0) {
+        if (!r->body || r->body_len > MDG_MUC_ASYNC_BODY_MAX ||
+            memchr(r->body, '\0', r->body_len) != NULL ||
+            r->body[r->body_len] != '\0')
+            return 0;
+    } else if (r->body != NULL || r->body_len != 0) {
+        return 0;
+    }
+    return archive_distinct_valid(r);
 }
 
-void mdg_muc_archive_async_request_free(mdg_muc_archive_async_request *r)
+void mdg_muc_archive_async_request_free(
+    mdg_muc_archive_async_request *r)
 {
     if (!r)
         return;
     free(r->base_blob);
+    free(r->body);
+    free(r->distinct_bares);
     memset(r, 0, sizeof *r);
 }
 
@@ -1096,6 +1190,7 @@ size_t mdg_muc_archive_async_request_size(
     const mdg_muc_archive_async_request *r)
 {
     size_t total = 16u;
+    size_t i;
 
     if (!archive_req_valid(r))
         return 0;
@@ -1105,12 +1200,30 @@ size_t mdg_muc_archive_async_request_size(
         add_size(&total, 8u, MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0 ||
         size_str(r->sender_bare, &total,
                  MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0 ||
-        add_size(&total, 8u, MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0 ||
+        add_size(&total, 8u, MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0)
+        return 0;
+    if (r->subop == MDG_MUC_SUB_SUBJECT) {
+        if (add_size(&total, 4u + r->base_len,
+                     MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0 ||
+            size_str(r->subject, &total,
+                     MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0)
+            return 0;
+        return total;
+    }
+    if (add_size(&total, 4u +
+                     ((r->flags & MDG_MUC_ARCHIVE_REQ_FLAG_HAS_BODY)
+                          ? r->body_len
+                          : 0u),
+                 MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0 ||
         add_size(&total, 4u + r->base_len,
                  MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0 ||
-        size_str(r->subject, &total,
-                 MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0)
+        add_size(&total, 4u, MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0)
         return 0;
+    for (i = 0; i < r->distinct_count; i++) {
+        if (size_str(r->distinct_bares[i], &total,
+                     MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) != 0)
+            return 0;
+    }
     return total;
 }
 
@@ -1120,6 +1233,7 @@ int mdg_muc_archive_async_request_pack(
 {
     mdg_aw_writer w;
     size_t need;
+    size_t i;
 
     if (out_len)
         *out_len = 0;
@@ -1131,16 +1245,34 @@ int mdg_muc_archive_async_request_pack(
     mdg_aw_writer_init(&w, buf, cap);
     if (mdg_aw_put_u32(&w, MDG_MUC_ASYNC_REQ_VERSION) != 0 ||
         mdg_aw_put_u32(&w, r->subop) != 0 ||
-        mdg_aw_put_u32(&w, r->whois_anyone) != 0 ||
-        mdg_aw_put_u32(&w, 0u) != 0 ||
+        mdg_aw_put_u32(&w, (uint32_t)r->whois_anyone) != 0 ||
+        mdg_aw_put_u32(&w, r->flags) != 0 ||
         mdg_aw_put_str(&w, r->room) != 0 ||
         mdg_aw_put_str(&w, r->archive) != 0 ||
         mdg_aw_put_u64(&w, r->room_gen) != 0 ||
         mdg_aw_put_str(&w, r->sender_bare) != 0 ||
-        mdg_aw_put_u64(&w, (uint64_t)r->ts) != 0 ||
-        mdg_aw_put_bytes(&w, r->base_blob, r->base_len) != 0 ||
-        mdg_aw_put_str(&w, r->subject) != 0 ||
-        mdg_aw_writer_overflow(&w) || mdg_aw_writer_len(&w) != need)
+        mdg_aw_put_u64(&w, (uint64_t)r->ts) != 0)
+        return -1;
+    if (r->subop == MDG_MUC_SUB_SUBJECT) {
+        if (mdg_aw_put_bytes(&w, r->base_blob, r->base_len) != 0 ||
+            mdg_aw_put_str(&w, r->subject) != 0)
+            return -1;
+    } else {
+        if ((r->flags & MDG_MUC_ARCHIVE_REQ_FLAG_HAS_BODY) != 0) {
+            if (mdg_aw_put_bytes(&w, r->body, r->body_len) != 0)
+                return -1;
+        } else if (mdg_aw_put_bytes(&w, NULL, 0) != 0) {
+            return -1;
+        }
+        if (mdg_aw_put_bytes(&w, r->base_blob, r->base_len) != 0 ||
+            mdg_aw_put_u32(&w, r->distinct_count) != 0)
+            return -1;
+        for (i = 0; i < r->distinct_count; i++) {
+            if (mdg_aw_put_str(&w, r->distinct_bares[i]) != 0)
+                return -1;
+        }
+    }
+    if (mdg_aw_writer_overflow(&w) || mdg_aw_writer_len(&w) != need)
         return -1;
     if (out_len)
         *out_len = need;
@@ -1154,8 +1286,10 @@ int mdg_muc_archive_async_request_unpack(
     uint32_t version = 0;
     uint32_t subop = 0;
     uint32_t whois = 0;
-    uint32_t reserved = 0;
+    uint32_t flags = 0;
     uint64_t ts = 0;
+    uint32_t count = 0;
+    size_t i;
 
     if (!out)
         return -1;
@@ -1166,12 +1300,14 @@ int mdg_muc_archive_async_request_unpack(
     if (mdg_aw_get_u32(&r, &version) != 0 ||
         mdg_aw_get_u32(&r, &subop) != 0 ||
         mdg_aw_get_u32(&r, &whois) != 0 ||
-        mdg_aw_get_u32(&r, &reserved) != 0)
+        mdg_aw_get_u32(&r, &flags) != 0)
         return -1;
     if (version != MDG_MUC_ASYNC_REQ_VERSION ||
-        subop != MDG_MUC_SUB_SUBJECT || whois > 1u || reserved != 0)
+        (subop != MDG_MUC_SUB_SUBJECT && subop != MDG_MUC_SUB_GROUPCHAT) ||
+        whois > 1u || (flags & ~MDG_MUC_ARCHIVE_REQ_FLAG_ALL) != 0)
         return -1;
     out->subop = (uint8_t)subop;
+    out->flags = (uint8_t)flags;
     out->whois_anyone = (int)whois;
     if (mdg_aw_get_str(&r, out->room, sizeof out->room) != 0 ||
         mdg_aw_get_str(&r, out->archive, sizeof out->archive) != 0 ||
@@ -1179,31 +1315,61 @@ int mdg_muc_archive_async_request_unpack(
         mdg_aw_get_str(&r, out->sender_bare, sizeof out->sender_bare) != 0 ||
         mdg_aw_get_u64(&r, &ts) != 0 || ts > (uint64_t)INT64_MAX)
         goto fail;
-    if (r.pos > r.len || r.len - r.pos < 4u)
-        goto fail;
-    if (len < 4u || r.pos > len - 4u)
-        goto fail;
-    {
-        size_t avail = r.len - r.pos;
+    if (subop == MDG_MUC_SUB_SUBJECT) {
         unsigned char *blob = NULL;
-        size_t got = 0;
+        size_t blob_len = 0;
 
-        blob = (unsigned char *)malloc(avail);
-        if (!blob)
+        if (flags != 0)
             goto fail;
-        if (mdg_aw_get_bytes(&r, blob, avail, &got) != 0) {
-            free(blob);
+        if (archive_read_alloc(&r, MDG_MUC_ASYNC_BLOB_MAX, 0, 0, &blob,
+                               &blob_len) != 0)
             goto fail;
-        }
-        if (got == 0 || got > MDG_MUC_ASYNC_BLOB_MAX) {
-            free(blob);
-            goto fail;
-        }
         out->base_blob = blob;
-        out->base_len = got;
+        out->base_len = blob_len;
+        if (mdg_aw_get_str(&r, out->subject, sizeof out->subject) != 0)
+            goto fail;
+    } else {
+        unsigned char *raw = NULL;
+        size_t raw_len = 0;
+
+        if ((flags & MDG_MUC_ARCHIVE_REQ_FLAG_HAS_BODY) != 0) {
+            if (archive_read_alloc(&r, MDG_MUC_ASYNC_BODY_MAX, 1, 1,
+                                   &raw, &raw_len) != 0)
+                goto fail;
+            out->body = (char *)raw;
+            out->body_len = raw_len;
+        } else {
+            if (archive_read_alloc(&r, MDG_MUC_ASYNC_BODY_MAX, 1, 0,
+                                   &raw, &raw_len) != 0)
+                goto fail;
+            if (raw != NULL || raw_len != 0) {
+                free(raw);
+                goto fail;
+            }
+        }
+        raw = NULL;
+        if (archive_read_alloc(&r, MDG_MUC_ASYNC_BLOB_MAX, 0, 0, &raw,
+                               &raw_len) != 0)
+            goto fail;
+        out->base_blob = raw;
+        out->base_len = raw_len;
+        if (mdg_aw_get_u32(&r, &count) != 0 ||
+            count > MDG_MUC_MAX_OCCUPANTS)
+            goto fail;
+        if (count > 0) {
+            out->distinct_bares =
+                (char (*)[MDG_JID_MAX])calloc(count,
+                                              sizeof *out->distinct_bares);
+            if (!out->distinct_bares)
+                goto fail;
+            out->distinct_count = count;
+        }
+        for (i = 0; i < count; i++) {
+            if (mdg_aw_get_str(&r, out->distinct_bares[i],
+                               sizeof out->distinct_bares[i]) != 0)
+                goto fail;
+        }
     }
-    if (mdg_aw_get_str(&r, out->subject, sizeof out->subject) != 0)
-        goto fail;
     out->ts = (int64_t)ts;
     if (!mdg_aw_reader_done(&r) || !archive_req_valid(out))
         goto fail;
@@ -1214,26 +1380,90 @@ fail:
     return -1;
 }
 
-void mdg_muc_archive_async_response_free(mdg_muc_archive_async_response *r)
+void mdg_muc_archive_async_response_free(
+    mdg_muc_archive_async_response *r)
 {
-    if (r)
-        memset(r, 0, sizeof *r);
+    if (!r)
+        return;
+    free(r->leaf_bares);
+    free(r->leaf_uids);
+    memset(r, 0, sizeof *r);
+}
+
+static int archive_resp_subop(const mdg_muc_archive_async_response *r)
+{
+    return r->subop == MDG_MUC_SUB_GROUPCHAT ? MDG_MUC_SUB_GROUPCHAT
+                                             : MDG_MUC_SUB_SUBJECT;
 }
 
 static int archive_resp_valid(const mdg_muc_archive_async_response *r)
 {
     size_t n = 0;
+    size_t i;
+    size_t j;
+    int subop;
 
     if (!r || (unsigned)r->outcome > (unsigned)MDG_MUC_OP_NICK_RESERVED ||
-        !bool_field_ok(r->changed))
+        r->reserved != 0)
         return 0;
+    if (r->subop != 0 && r->subop != MDG_MUC_SUB_SUBJECT &&
+        r->subop != MDG_MUC_SUB_GROUPCHAT)
+        return 0;
+    subop = archive_resp_subop(r);
     if (!bounded_len(r->room_uid, sizeof r->room_uid, &n) ||
         n >= XMP_UID_BUF)
         return 0;
-    if (r->outcome == MDG_MUC_OP_OK && n == 0)
+    if (subop == MDG_MUC_SUB_SUBJECT) {
+        if (!bool_field_ok(r->changed))
+            return 0;
+        if (r->leaf_count != 0 || r->leaf_bares != NULL ||
+            r->leaf_uids != NULL)
+            return 0;
+        if (r->outcome == MDG_MUC_OP_OK && n == 0)
+            return 0;
+        if (r->outcome != MDG_MUC_OP_OK && n != 0)
+            return 0;
+        return 1;
+    }
+    if (r->changed != 0)
         return 0;
-    if (r->outcome != MDG_MUC_OP_OK && n != 0)
+    if (r->outcome == MDG_MUC_OP_OK) {
+        if (n == 0)
+            return 0;
+    } else if (n != 0) {
         return 0;
+    }
+    if (r->leaf_count > MDG_MUC_MAX_OCCUPANTS)
+        return 0;
+    if (r->outcome != MDG_MUC_OP_OK) {
+        if (r->leaf_count != 0 || r->leaf_bares != NULL ||
+            r->leaf_uids != NULL)
+            return 0;
+        return 1;
+    }
+    if (r->leaf_count == 0) {
+        if (r->leaf_bares != NULL || r->leaf_uids != NULL)
+            return 0;
+        return 1;
+    }
+    if (!r->leaf_bares || !r->leaf_uids)
+        return 0;
+    for (i = 0; i < r->leaf_count; i++) {
+        size_t un = 0;
+        size_t jn = 0;
+
+        if (!bounded_len(r->leaf_bares[i], sizeof r->leaf_bares[i], &jn) ||
+            !canonical_bare(r->leaf_bares[i]))
+            return 0;
+        if (!bounded_len(r->leaf_uids[i], sizeof r->leaf_uids[i], &un) ||
+            un == 0 || un >= XMP_UID_BUF)
+            return 0;
+        for (j = 0; j < i; j++) {
+            if (strcmp(r->leaf_bares[i], r->leaf_bares[j]) == 0 ||
+                strcmp(r->leaf_uids[i], r->leaf_uids[j]) == 0)
+                return 0;
+        }
+    }
     return 1;
 }
 
@@ -1241,12 +1471,27 @@ size_t mdg_muc_archive_async_response_size(
     const mdg_muc_archive_async_response *r)
 {
     size_t total = 16u;
+    size_t i;
+    int subop;
 
     if (!archive_resp_valid(r))
         return 0;
+    subop = archive_resp_subop(r);
     if (size_str(r->room_uid, &total,
                  MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP) != 0)
         return 0;
+    if (subop == MDG_MUC_SUB_GROUPCHAT) {
+        if (add_size(&total, 4u,
+                     MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP) != 0)
+            return 0;
+        for (i = 0; i < r->leaf_count; i++) {
+            if (size_str(r->leaf_bares[i], &total,
+                         MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP) != 0 ||
+                size_str(r->leaf_uids[i], &total,
+                         MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP) != 0)
+                return 0;
+        }
+    }
     return total;
 }
 
@@ -1256,6 +1501,8 @@ int mdg_muc_archive_async_response_pack(
 {
     mdg_aw_writer w;
     size_t need;
+    size_t i;
+    int subop;
 
     if (out_len)
         *out_len = 0;
@@ -1264,13 +1511,26 @@ int mdg_muc_archive_async_response_pack(
     need = mdg_muc_archive_async_response_size(r);
     if (need == 0 || cap < need)
         return -1;
+    subop = archive_resp_subop(r);
     mdg_aw_writer_init(&w, buf, cap);
     if (mdg_aw_put_u32(&w, MDG_MUC_ASYNC_RESP_VERSION) != 0 ||
         mdg_aw_put_u32(&w, (uint32_t)r->outcome) != 0 ||
         mdg_aw_put_u32(&w, (uint32_t)r->changed) != 0 ||
-        mdg_aw_put_u32(&w, 0u) != 0 ||
-        mdg_aw_put_str(&w, r->room_uid) != 0 ||
-        mdg_aw_writer_overflow(&w) || mdg_aw_writer_len(&w) != need)
+        mdg_aw_put_u32(&w, subop == MDG_MUC_SUB_GROUPCHAT
+                               ? MDG_MUC_ARCHIVE_RESP_FLAG_GROUPCHAT
+                               : 0u) != 0 ||
+        mdg_aw_put_str(&w, r->room_uid) != 0)
+        return -1;
+    if (subop == MDG_MUC_SUB_GROUPCHAT) {
+        if (mdg_aw_put_u32(&w, r->leaf_count) != 0)
+            return -1;
+        for (i = 0; i < r->leaf_count; i++) {
+            if (mdg_aw_put_str(&w, r->leaf_bares[i]) != 0 ||
+                mdg_aw_put_str(&w, r->leaf_uids[i]) != 0)
+                return -1;
+        }
+    }
+    if (mdg_aw_writer_overflow(&w) || mdg_aw_writer_len(&w) != need)
         return -1;
     if (out_len)
         *out_len = need;
@@ -1284,7 +1544,9 @@ int mdg_muc_archive_async_response_unpack(
     uint32_t version = 0;
     uint32_t outcome = 0;
     uint32_t changed = 0;
-    uint32_t reserved = 0;
+    uint32_t flags = 0;
+    uint32_t count = 0;
+    size_t i;
 
     if (!out)
         return -1;
@@ -1295,15 +1557,42 @@ int mdg_muc_archive_async_response_unpack(
     if (mdg_aw_get_u32(&r, &version) != 0 ||
         mdg_aw_get_u32(&r, &outcome) != 0 ||
         mdg_aw_get_u32(&r, &changed) != 0 ||
-        mdg_aw_get_u32(&r, &reserved) != 0)
+        mdg_aw_get_u32(&r, &flags) != 0)
         return -1;
-    if (version != MDG_MUC_ASYNC_RESP_VERSION || reserved != 0 ||
-        outcome > (uint32_t)MDG_MUC_OP_NICK_RESERVED || changed > 1u)
+    if (version != MDG_MUC_ASYNC_RESP_VERSION ||
+        outcome > (uint32_t)MDG_MUC_OP_NICK_RESERVED ||
+        (flags & ~MDG_MUC_ARCHIVE_RESP_FLAG_ALL) != 0)
         return -1;
     out->outcome = (mdg_muc_outcome)outcome;
     out->changed = (int)changed;
+    out->subop = (flags & MDG_MUC_ARCHIVE_RESP_FLAG_GROUPCHAT) != 0
+                     ? MDG_MUC_SUB_GROUPCHAT
+                     : MDG_MUC_SUB_SUBJECT;
     if (mdg_aw_get_str(&r, out->room_uid, sizeof out->room_uid) != 0)
         goto fail;
+    if (out->subop == MDG_MUC_SUB_GROUPCHAT) {
+        if (mdg_aw_get_u32(&r, &count) != 0 ||
+            count > MDG_MUC_MAX_OCCUPANTS)
+            goto fail;
+        if (count > 0) {
+            out->leaf_bares =
+                (char (*)[MDG_JID_MAX])calloc(count,
+                                              sizeof *out->leaf_bares);
+            out->leaf_uids =
+                (char (*)[XMP_UID_BUF])calloc(count,
+                                              sizeof *out->leaf_uids);
+            if (!out->leaf_bares || !out->leaf_uids)
+                goto fail;
+            out->leaf_count = count;
+        }
+        for (i = 0; i < count; i++) {
+            if (mdg_aw_get_str(&r, out->leaf_bares[i],
+                               sizeof out->leaf_bares[i]) != 0 ||
+                mdg_aw_get_str(&r, out->leaf_uids[i],
+                               sizeof out->leaf_uids[i]) != 0)
+                goto fail;
+        }
+    }
     if (!mdg_aw_reader_done(&r) || !archive_resp_valid(out))
         goto fail;
     return 0;
@@ -1312,6 +1601,7 @@ fail:
     mdg_muc_archive_async_response_free(out);
     return -1;
 }
+
 
 /* ---- exec / continuation / timeout ------------------------------------- */
 
@@ -2108,6 +2398,10 @@ static mdg_async_submit_rc submit_archive_write_req(
     *ctx = *req;
     req->base_blob = NULL;
     req->base_len = 0;
+    req->body = NULL;
+    req->body_len = 0;
+    req->distinct_bares = NULL;
+    req->distinct_count = 0;
     memset(keys, 0, sizeof keys);
     len = strlen(ctx->room);
     if (len == 0 || len >= MDG_JID_MAX ||
@@ -2340,18 +2634,25 @@ static xmp_status archive_exec(void *exec_ctx,
     mdg_muc_archive_async_response out;
     mdg_muc_subject_req sreq;
     mdg_muc_subject_resp sresp;
+    mdg_muc_archive_req greq;
+    mdg_muc_archive_resp gresp;
     xmp_persistence *store;
+    const char *gate_op;
     xmp_status ret;
+    xmp_status fail_status = XMP_UNAVAILABLE;
     int gate_ok = 1;
     int txn_ok = 0;
     size_t need;
     size_t plen = 0;
     void *dst;
+    size_t i;
 
     memset(&rq, 0, sizeof rq);
     memset(&out, 0, sizeof out);
     memset(&sreq, 0, sizeof sreq);
     memset(&sresp, 0, sizeof sresp);
+    memset(&greq, 0, sizeof greq);
+    memset(&gresp, 0, sizeof gresp);
     if (!req || !tx || !resp || req->op != XMP_ASYNC_OP_WRITE ||
         !req->payload || req->payload_len == 0 ||
         req->payload_len > MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP) {
@@ -2369,56 +2670,131 @@ static xmp_status archive_exec(void *exec_ctx,
         mdg_muc_archive_async_request_free(&rq);
         return XMP_UNAVAILABLE;
     }
+    gate_op = rq.subop == MDG_MUC_SUB_GROUPCHAT ? "muc_archive"
+                                                 : "muc_subject";
 #ifdef MDG_TEST_HOOKS
-    if (mdg_async_test_gate_op("muc_subject") != 0) {
+    if (mdg_async_test_gate_op(gate_op) != 0) {
         gate_ok = 0;
         set_err(err, XMP_UNAVAILABLE);
     }
+#else
+    (void)gate_op;
 #endif
     out.outcome = MDG_MUC_OP_STORE_FAILURE;
+    out.subop = rq.subop;
     if (gate_ok) {
-        copy_str(sreq.room, sizeof sreq.room, rq.room);
-        copy_str(sreq.archive, sizeof sreq.archive, rq.archive);
-        copy_str(sreq.sender_bare, sizeof sreq.sender_bare, rq.sender_bare);
-        sreq.whois_anyone = rq.whois_anyone;
-        sreq.ts = rq.ts;
-        sreq.base_blob = rq.base_blob;
-        sreq.base_len = rq.base_len;
-        copy_str(sreq.subject, sizeof sreq.subject, rq.subject);
-        if (mdg_muc_subject_archive_txn(tx, store, &sreq, &sresp, err) ==
-            0) {
-            out.outcome = MDG_MUC_OP_OK;
-            copy_str(out.room_uid, sizeof out.room_uid, sresp.room_uid);
-            out.changed = sresp.changed ? 1 : 0;
-            txn_ok = 1;
+        if (rq.subop == MDG_MUC_SUB_SUBJECT) {
+            copy_str(sreq.room, sizeof sreq.room, rq.room);
+            copy_str(sreq.archive, sizeof sreq.archive, rq.archive);
+            copy_str(sreq.sender_bare, sizeof sreq.sender_bare,
+                     rq.sender_bare);
+            sreq.whois_anyone = rq.whois_anyone;
+            sreq.ts = rq.ts;
+            sreq.base_blob = rq.base_blob;
+            sreq.base_len = rq.base_len;
+            copy_str(sreq.subject, sizeof sreq.subject, rq.subject);
+            if (mdg_muc_subject_archive_txn(tx, store, &sreq, &sresp,
+                                            err) == 0) {
+                out.outcome = MDG_MUC_OP_OK;
+                out.subop = MDG_MUC_SUB_SUBJECT;
+                out.changed = sresp.changed ? 1 : 0;
+                copy_str(out.room_uid, sizeof out.room_uid,
+                         sresp.room_uid);
+                txn_ok = 1;
+            }
+        } else {
+            copy_str(greq.room, sizeof greq.room, rq.room);
+            copy_str(greq.archive, sizeof greq.archive, rq.archive);
+            copy_str(greq.sender_bare, sizeof greq.sender_bare,
+                     rq.sender_bare);
+            greq.whois_anyone = rq.whois_anyone;
+            greq.ts = rq.ts;
+            greq.base_blob = rq.base_blob;
+            greq.base_len = rq.base_len;
+            greq.body = (rq.flags & MDG_MUC_ARCHIVE_REQ_FLAG_HAS_BODY) != 0
+                            ? rq.body
+                            : NULL;
+            greq.distinct_bares = rq.distinct_bares;
+            greq.distinct_count = rq.distinct_count;
+            if (mdg_muc_groupchat_archive_txn(tx, store, &greq, &gresp,
+                                              err) == 0) {
+                out.outcome = MDG_MUC_OP_OK;
+                out.subop = MDG_MUC_SUB_GROUPCHAT;
+                out.changed = 0;
+                copy_str(out.room_uid, sizeof out.room_uid,
+                         gresp.room_uid);
+                out.leaf_count = (uint32_t)gresp.count;
+                if (out.leaf_count > 0) {
+                    out.leaf_bares = (char (*)[MDG_JID_MAX])calloc(
+                        out.leaf_count, sizeof *out.leaf_bares);
+                    out.leaf_uids = (char (*)[XMP_UID_BUF])calloc(
+                        out.leaf_count, sizeof *out.leaf_uids);
+                    if (!out.leaf_bares || !out.leaf_uids) {
+                        fail_status = XMP_NO_MEMORY;
+                    } else {
+                        for (i = 0; i < out.leaf_count; i++) {
+                            copy_str(out.leaf_bares[i],
+                                     sizeof out.leaf_bares[i],
+                                     rq.distinct_bares[i]);
+                            copy_str(out.leaf_uids[i],
+                                     sizeof out.leaf_uids[i],
+                                     gresp.leaf_uids[i]);
+                        }
+                        txn_ok = 1;
+                    }
+                } else {
+                    txn_ok = 1;
+                }
+                if (!txn_ok) {
+                    out.outcome = MDG_MUC_OP_STORE_FAILURE;
+                    out.room_uid[0] = '\0';
+                    out.changed = 0;
+                    out.leaf_count = 0;
+                    free(out.leaf_bares);
+                    free(out.leaf_uids);
+                    out.leaf_bares = NULL;
+                    out.leaf_uids = NULL;
+                }
+            } else {
+                out.outcome = gresp.outcome != MDG_MUC_OP_OK
+                                  ? gresp.outcome
+                                  : MDG_MUC_OP_STORE_FAILURE;
+                out.room_uid[0] = '\0';
+                out.changed = 0;
+                out.leaf_count = 0;
+            }
+            mdg_muc_archive_resp_free(&gresp);
         }
     }
     mdg_muc_archive_async_request_free(&rq);
     if (txn_ok) {
         ret = XMP_OK;
     } else {
-        out.outcome = MDG_MUC_OP_STORE_FAILURE;
-        out.room_uid[0] = '\0';
-        out.changed = 0;
-        set_err(err, XMP_UNAVAILABLE);
-        ret = XMP_UNAVAILABLE;
+        if (out.outcome == MDG_MUC_OP_OK)
+            out.outcome = MDG_MUC_OP_STORE_FAILURE;
+        set_err(err, fail_status);
+        ret = fail_status;
     }
     need = mdg_muc_archive_async_response_size(&out);
     if (need == 0 || need > req->response_cap ||
         need > MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP) {
+        mdg_muc_archive_async_response_free(&out);
         set_err(err, XMP_UNAVAILABLE);
         return XMP_UNAVAILABLE;
     }
     dst = xmp_async_response_alloc_payload(resp, need);
     if (!dst) {
+        mdg_muc_archive_async_response_free(&out);
         set_err(err, XMP_NO_MEMORY);
         return XMP_NO_MEMORY;
     }
     if (mdg_muc_archive_async_response_pack(dst, need, &out, &plen) != 0 ||
         plen != need) {
+        mdg_muc_archive_async_response_free(&out);
         set_err(err, XMP_UNAVAILABLE);
         return XMP_UNAVAILABLE;
     }
+    mdg_muc_archive_async_response_free(&out);
     return ret;
 }
 
@@ -2437,16 +2813,26 @@ static int archive_continue(mdg_async *a,
     int decoded = 0;
     int initiator_ok;
     int apply_rc;
+    int is_groupchat;
 
     (void)err;
     memset(&resp, 0, sizeof resp);
     if (payload && len > 0 &&
-        mdg_muc_archive_async_response_unpack(payload, len, &resp) == 0)
+        mdg_muc_archive_async_response_unpack(payload, len, &resp) == 0) {
         decoded = 1;
+        if (ctx && resp.subop !=
+                       (ctx->subop == MDG_MUC_SUB_GROUPCHAT
+                            ? MDG_MUC_SUB_GROUPCHAT
+                            : MDG_MUC_SUB_SUBJECT)) {
+            mdg_muc_archive_async_response_free(&resp);
+            decoded = 0;
+        }
+    }
     if (!ctx) {
         mdg_muc_archive_async_response_free(&resp);
         return 0;
     }
+    is_groupchat = ctx->subop == MDG_MUC_SUB_GROUPCHAT;
     m = mdg_async_muc(a);
     live = mdg_async_session_current(a, p->conn, p->session_serial,
                                      p->full);
@@ -2471,7 +2857,13 @@ static int archive_continue(mdg_async *a,
         return 0;
     }
     memset(&out, 0, sizeof out);
-    apply_rc = mdg_muc_archive_apply_subject_async(m, ctx, &resp, &out);
+    if (is_groupchat) {
+        apply_rc = mdg_muc_archive_apply_groupchat_async(m, ctx, &resp,
+                                                         &out);
+    } else {
+        apply_rc = mdg_muc_archive_apply_subject_async(m, ctx, &resp,
+                                                       &out);
+    }
     mdg_muc_archive_async_response_free(&resp);
     if (apply_rc == 0) {
         mdg_out_free(&out);
@@ -2480,7 +2872,8 @@ static int archive_continue(mdg_async *a,
                                      "not-acceptable", "no such room");
         }
         mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
-                "stale room generation subject dropped for %s", ctx->room);
+                "stale room generation %s dropped for %s",
+                is_groupchat ? "groupchat" : "subject", ctx->room);
         return 0;
     }
     if (apply_rc < 0) {
@@ -2488,7 +2881,9 @@ static int archive_continue(mdg_async *a,
         if (initiator_ok) {
             emit_async_message_error(a, p, ctx->room, "wait",
                                      "internal-server-error",
-                                     "muc subject apply failed");
+                                     is_groupchat
+                                         ? "muc archive apply failed"
+                                         : "muc subject apply failed");
         }
         return 0;
     }
@@ -2506,21 +2901,24 @@ static void archive_timeout(mdg_async *a,
 {
     mdg_muc_archive_async_request *ctx =
         (mdg_muc_archive_async_request *)p->op_ctx;
+    const char *what;
 
     if (!ctx)
         return;
+    what = ctx->subop == MDG_MUC_SUB_GROUPCHAT ? "muc archive"
+                                                : "muc subject";
     if (p->detached) {
         mdg_log(MDG_LOG_DEBUG, MDG_MUC_ASYNC_COMPONENT,
-                "muc subject timeout suppressed for detached %s", p->full);
+                "%s timeout suppressed for detached %s", what, p->full);
         return;
     }
     if (!mdg_async_session_current(a, p->conn, p->session_serial, p->full)) {
         mdg_log(MDG_LOG_DEBUG, MDG_MUC_ASYNC_COMPONENT,
-                "muc subject timeout suppressed for stale %s", p->full);
+                "%s timeout suppressed for stale %s", what, p->full);
         return;
     }
     mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
-            "async muc subject timed out for %s", p->full);
+            "async %s timed out for %s", what, p->full);
     emit_async_message_error(a, p, ctx->room, "wait",
                              "internal-server-error",
                              "muc request timed out");
@@ -2816,24 +3214,58 @@ int mdg_muc_async_handle_message(mdg_async *a, mdg_muc *m,
         mdg_muc_archive_async_request_free(&req);
         return -1;
     }
-    if (pr == 0)
-        return 0;
+    if (pr == 0) {
+        memset(&req, 0, sizeof req);
+        pr = mdg_muc_prepare_groupchat_async(m, sender, root, &req);
+        if (pr < 0) {
+            char room[MDG_JID_MAX];
+
+            copy_str(room, sizeof room, req.room);
+            mdg_muc_archive_async_request_free(&req);
+            if (room[0]) {
+                if (emit_sync_message_error(
+                        sync_out, sender, root, room, "wait",
+                        "internal-server-error",
+                        "muc archive write failed") != 0)
+                    return -1;
+                return 1;
+            }
+            return -1;
+        }
+        if (pr == 2) {
+            char room[MDG_JID_MAX];
+
+            copy_str(room, sizeof room, req.room);
+            mdg_muc_archive_async_request_free(&req);
+            if (emit_sync_message_error(
+                    sync_out, sender, root, room, "cancel",
+                    "resource-constraint", "stanza too large") != 0)
+                return -1;
+            return 1;
+        }
+        if (pr == 0)
+            return 0;
+    }
     rc = submit_archive_write_req(a, conn, sender, root, &req);
     if (rc == MDG_ASYNC_SUBMIT_OK) {
         *submitted = 1;
         return 1;
     }
-    mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
-            "muc subject async submit failed for %s (status %d)",
-            sender->bare, (int)rc);
     {
         char room[MDG_JID_MAX];
+        int groupchat = req.subop == MDG_MUC_SUB_GROUPCHAT;
 
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "%s async submit failed for %s (status %d)",
+                groupchat ? "muc archive" : "muc subject", sender->bare,
+                (int)rc);
         copy_str(room, sizeof room, req.room);
         mdg_muc_archive_async_request_free(&req);
-        if (emit_sync_message_error(sync_out, sender, root, room, "wait",
-                                    "internal-server-error",
-                                    "muc subject write failed") != 0)
+        if (emit_sync_message_error(
+                sync_out, sender, root, room, "wait",
+                "internal-server-error",
+                groupchat ? "muc archive write failed"
+                          : "muc subject write failed") != 0)
             return -1;
     }
     return 1;

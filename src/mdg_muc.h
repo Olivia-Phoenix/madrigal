@@ -270,5 +270,6 @@ int mdg_muc_test_bump_room_gen(mdg_muc *m, const char *bare);
 int mdg_muc_test_room_lock_deadline(const mdg_muc *m, const char *bare,
                                     int *has_deadline,
                                     int64_t *deadline_ms);
+int mdg_muc_test_fail_archive_phase(int phase);
 
 #endif

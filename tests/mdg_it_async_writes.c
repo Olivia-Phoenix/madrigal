@@ -543,6 +543,9 @@ static void expect_muc_leave_presence(mdg_tc *tc, const char *label,
                                       int want_110, int want_destroy);
 static void send_presence_msg(mdg_tc *tc, const char *id, const char *type,
                               const char *to, const char *status);
+static void send_message_body(mdg_tc *tc, const char *id, const char *to,
+                              const char *type, const char *body);
+static int sp_tree_has_text(const sp_node *n, const char *want);
 
 static void test_direct_mode_not_gated(void)
 {
@@ -595,6 +598,19 @@ static void test_direct_mode_not_gated(void)
                     expect_muc_subject_broadcast(
                         a, "direct muc subject", "Direct",
                         "directmuc@conference.example.test");
+                    send_message_body(a, "d5b", room, "groupchat",
+                                      "Direct body");
+                    {
+                        sp_node *gs = collect_stanza(
+                            a, "direct muc groupchat", 4000);
+
+                        if (gs) {
+                            CHECK(gs->local &&
+                                  strcmp(gs->local, "message") == 0);
+                            CHECK(sp_tree_has_text(gs, "Direct body"));
+                            mdg_tc_stanza_free(gs);
+                        }
+                    }
                     send_presence_msg(a, "d6", "unavailable",
                                       "directmuc@conference.example.test/n1",
                                       NULL);
@@ -5572,6 +5588,510 @@ static void test_muc_join_leave_subject_mailbox(void)
     mdg_test_remove_dir(g_dir);
 }
 
+/* ---- M4 groupchat archive mailbox scenarios ----------------------------- */
+
+static int db_muc_archive_count(const char *archive)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int count = -1;
+
+    if (sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    if (sqlite3_prepare_v2(db,
+                           "SELECT COUNT(*) FROM messages WHERE archive=?1",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, archive, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW)
+            count = sqlite3_column_int(st, 0);
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return count;
+}
+
+static int db_room_archive_string(const char *room, char *out, size_t cap)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int found = 0;
+
+    if (out && cap)
+        out[0] = '\0';
+    if (!out || cap == 0)
+        return -1;
+    if (sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT jid || '#' || generation FROM rooms WHERE jid=?1",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, room, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char *txt = sqlite3_column_text(st, 0);
+
+            if (txt) {
+                snprintf(out, cap, "%s", (const char *)txt);
+                found = 1;
+            }
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return found ? 0 : -1;
+}
+
+static int db_latest_uid(const char *archive, char *out, size_t cap)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int found = 0;
+
+    if (out && cap)
+        out[0] = '\0';
+    if (!out || cap == 0)
+        return -1;
+    if (sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT uid FROM messages WHERE archive=?1 "
+            "ORDER BY rowid DESC LIMIT 1",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, archive, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char *txt = sqlite3_column_text(st, 0);
+
+            if (txt) {
+                snprintf(out, cap, "%s", (const char *)txt);
+                found = 1;
+            }
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return found ? 0 : -1;
+}
+
+static int db_latest_origin(const char *archive, char *arch_out,
+                            size_t arch_cap, char *uid_out, size_t uid_cap)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int found = 0;
+
+    if (arch_out && arch_cap)
+        arch_out[0] = '\0';
+    if (uid_out && uid_cap)
+        uid_out[0] = '\0';
+    if (sqlite3_open_v2(g_madrigal_db, &db, SQLITE_OPEN_READONLY, NULL) !=
+        SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT origin_archive, origin_uid FROM messages "
+            "WHERE archive=?1 ORDER BY rowid DESC LIMIT 1",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, archive, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char *a = sqlite3_column_text(st, 0);
+            const unsigned char *u = sqlite3_column_text(st, 1);
+
+            if (a && arch_out && arch_cap)
+                snprintf(arch_out, arch_cap, "%s", (const char *)a);
+            if (u && uid_out && uid_cap)
+                snprintf(uid_out, uid_cap, "%s", (const char *)u);
+            found = 1;
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return found ? 0 : -1;
+}
+
+static void expect_muc_groupchat_copy(mdg_tc *tc, const char *label,
+                                      const char *room, const char *body,
+                                      const char *to_full,
+                                      const char *by_bare,
+                                      char *room_uid_out,
+                                      size_t room_uid_cap,
+                                      char *leaf_uid_out,
+                                      size_t leaf_uid_cap)
+{
+    sp_node *s = collect_stanza(tc, label, 4000);
+    const sp_node *sid_room = NULL;
+    const sp_node *sid_leaf = NULL;
+    size_t i;
+    char from_prefix[MDG_JID_MAX + 4];
+
+    if (room_uid_out && room_uid_cap)
+        room_uid_out[0] = '\0';
+    if (leaf_uid_out && leaf_uid_cap)
+        leaf_uid_out[0] = '\0';
+    if (!s)
+        return;
+    snprintf(from_prefix, sizeof from_prefix, "%s/", room);
+    CHECK(s->local && strcmp(s->local, "message") == 0);
+    CHECK_STR(mdg_sp_attr(s, "type"), "groupchat");
+    CHECK_STR(mdg_sp_attr(s, "to"), to_full);
+    CHECK(sp_attr_starts_with(s, "from", from_prefix));
+    CHECK(sp_tree_has_text(s, body));
+    for (i = 0; i < s->child_count; i++) {
+        const sp_node *c = &s->children[i];
+
+        if (c->ns && strcmp(c->ns, "urn:xmpp:sid:0") == 0 &&
+            c->local && strcmp(c->local, "stanza-id") == 0) {
+            const char *by = mdg_sp_attr(c, "by");
+
+            if (by && strcmp(by, room) == 0)
+                sid_room = c;
+            else if (by && strcmp(by, by_bare) == 0)
+                sid_leaf = c;
+        }
+    }
+    CHECK(sid_room != NULL);
+    CHECK(sid_leaf != NULL);
+    if (sid_room && room_uid_out && room_uid_cap) {
+        const char *id = mdg_sp_attr(sid_room, "id");
+
+        CHECK(id && id[0]);
+        if (id)
+            snprintf(room_uid_out, room_uid_cap, "%s", id);
+    }
+    if (sid_leaf && leaf_uid_out && leaf_uid_cap) {
+        const char *id = mdg_sp_attr(sid_leaf, "id");
+
+        CHECK(id && id[0]);
+        if (id)
+            snprintf(leaf_uid_out, leaf_uid_cap, "%s", id);
+    }
+    if (sid_room && sid_leaf) {
+        const char *rid = mdg_sp_attr(sid_room, "id");
+        const char *lid = mdg_sp_attr(sid_leaf, "id");
+
+        CHECK(rid && lid && strcmp(rid, lid) != 0);
+    }
+    mdg_tc_stanza_free(s);
+}
+
+static void send_mam_groupchat_query(mdg_tc *tc, const char *id,
+                                     const char *to_bare)
+{
+    char xml[2048];
+
+    snprintf(xml, sizeof xml,
+             "<iq type='set' id='%s' to='%s'>"
+             "<query xmlns='urn:xmpp:mam:2'>"
+             "<x xmlns='jabber:x:data' type='submit'>"
+             "<field var='FORM_TYPE' type='hidden'>"
+             "<value>urn:xmpp:mam:2</value></field>"
+             "<field var='include-groupchat'><value>true</value></field>"
+             "</x></query></iq>",
+             id, to_bare);
+    send_muc_xml(tc, xml);
+}
+
+static void expect_mam_groupchat(mdg_tc *tc, const char *label,
+                                 const char *iq_id, const char *body)
+{
+    uint64_t deadline = xp_wall_ms() + 4000u;
+    int saw_result = 0;
+    int saw_fin = 0;
+
+    (void)label;
+    while (xp_wall_ms() < deadline) {
+        sp_node *s = NULL;
+        int rem = (int)(deadline - xp_wall_ms());
+        int r;
+
+        if (rem <= 0)
+            break;
+        if (rem > 1000)
+            rem = 1000;
+        r = mdg_tc_collect_stanza(tc, rem, &s);
+        if (r != 1 || !s) {
+            mdg_tc_stanza_free(s);
+            if (r <= 0)
+                break;
+            continue;
+        }
+        if (s->local && strcmp(s->local, "iq") == 0 &&
+            mdg_sp_attr(s, "id") &&
+            strcmp(mdg_sp_attr(s, "id"), iq_id) == 0) {
+            CHECK_STR(mdg_sp_attr(s, "type"), "result");
+            saw_fin = 1;
+            mdg_tc_stanza_free(s);
+            break;
+        }
+        if (s->local && strcmp(s->local, "message") == 0 &&
+            sp_tree_has_local_name(s, "result") &&
+            sp_tree_has_text(s, body) &&
+            sp_tree_has_local_name(s, "stanza-id"))
+            saw_result = 1;
+        mdg_tc_stanza_free(s);
+    }
+    CHECK(saw_result);
+    CHECK(saw_fin);
+}
+
+static void test_muc_archive_commit_before_emit_mirrors_and_mam(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    mdg_tc *c = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "muc_archive", NULL, "500") ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            a = new_client(loop);
+            b = new_client(loop);
+            c = new_client(loop);
+            if (a && b && c &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0 &&
+                connect_account(c, port, "carol", "secret", "r1") == 0) {
+                const char *room = "archw@conference.example.test";
+                char room_archive[MDG_JID_MAX + 24];
+                char alice_leaf[XMP_UID_BUF];
+                char bob_leaf[XMP_UID_BUF];
+                char carol_leaf[XMP_UID_BUF];
+                char room_uid[XMP_UID_BUF];
+                char got_uid[XMP_UID_BUF];
+                char got_arch[MDG_JID_MAX + 24];
+                char origin_uid[XMP_UID_BUF];
+
+                muc_join_creator(a, room, "n1");
+                muc_owner_send(a, "aact", room,
+                               MUC_ROOMCONF_FORM
+                               "<field var='muc#roomconfig_persistentroom'>"
+                               "<value>1</value></field>");
+                expect_result_id(a, "archive setup activate", "aact", NULL);
+                muc_join_active(b, room, "n2");
+                muc_join_active(c, room, "n3");
+                drain_fast(a);
+                drain_fast(b);
+                drain_fast(c);
+                CHECK(db_room_archive_string(room, room_archive,
+                                             sizeof room_archive) == 0);
+
+                /* Hold groupchat archive: no rows or fanout; MAM queued. */
+                gate_remove_files(gate);
+                send_message_body(a, "ga1", room, "groupchat", "hello");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_no_stanza(a, "archive held alice", 30);
+                expect_no_stanza(b, "archive held bob", 30);
+                expect_no_stanza(c, "archive held carol", 30);
+                CHECK(db_muc_message_count(room) == 0);
+                CHECK(db_muc_archive_count("alice@example.test") == 0);
+                CHECK(db_muc_archive_count("bob@example.test") == 0);
+                CHECK(db_muc_archive_count("carol@example.test") == 0);
+                send_mam_groupchat_query(b, "mam1", "bob@example.test");
+                expect_no_stanza(b, "mam queued behind archive", 50);
+                CHECK(db_muc_message_count(room) == 0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_muc_groupchat_copy(a, "archive copy alice", room,
+                                          "hello", "alice@example.test/r1",
+                                          "alice@example.test", room_uid,
+                                          sizeof room_uid, alice_leaf,
+                                          sizeof alice_leaf);
+                expect_muc_groupchat_copy(b, "archive copy bob", room,
+                                          "hello", "bob@example.test/r1",
+                                          "bob@example.test", NULL, 0,
+                                          bob_leaf, sizeof bob_leaf);
+                expect_muc_groupchat_copy(c, "archive copy carol", room,
+                                          "hello", "carol@example.test/r1",
+                                          "carol@example.test", NULL, 0,
+                                          carol_leaf, sizeof carol_leaf);
+                CHECK(strcmp(alice_leaf, bob_leaf) != 0);
+                CHECK(strcmp(bob_leaf, carol_leaf) != 0);
+                CHECK(db_muc_message_count(room) == 1);
+                CHECK(db_muc_archive_count("alice@example.test") == 1);
+                CHECK(db_muc_archive_count("bob@example.test") == 1);
+                CHECK(db_muc_archive_count("carol@example.test") == 1);
+                CHECK(db_latest_uid(room_archive, got_uid,
+                                    sizeof got_uid) == 0);
+                CHECK_STR(got_uid, room_uid);
+                CHECK(db_latest_uid("alice@example.test", got_uid,
+                                    sizeof got_uid) == 0);
+                CHECK_STR(got_uid, alice_leaf);
+                CHECK(db_latest_uid("bob@example.test", got_uid,
+                                    sizeof got_uid) == 0);
+                CHECK_STR(got_uid, bob_leaf);
+                CHECK(db_latest_uid("carol@example.test", got_uid,
+                                    sizeof got_uid) == 0);
+                CHECK_STR(got_uid, carol_leaf);
+                CHECK(db_latest_origin("bob@example.test", got_arch,
+                                       sizeof got_arch, origin_uid,
+                                       sizeof origin_uid) == 0);
+                CHECK_STR(got_arch, room_archive);
+                CHECK_STR(origin_uid, room_uid);
+                expect_mam_groupchat(b, "bob mam result", "mam1", "hello");
+
+                /* Rollback: exact error, no rows, no fanout, retry later. */
+                remove(gate_suffix(gate, "reached"));
+                CHECK(mdg_test_write_file(gate_suffix(gate, "fail"), "1") ==
+                      0);
+                send_message_body(a, "ga2", room, "groupchat", "nope");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_muc_stanza_error(a, "archive rollback error",
+                                        "message", "ga2", "wait",
+                                        "internal-server-error",
+                                        "archw@conference.example.test");
+                expect_no_stanza(a, "archive rollback extra", 30);
+                expect_no_stanza(b, "archive rollback no bob", 30);
+                expect_no_stanza(c, "archive rollback no carol", 30);
+                CHECK(db_muc_message_count(room) == 1);
+                CHECK(db_muc_archive_count("alice@example.test") == 1);
+                remove(gate_suffix(gate, "fail"));
+
+                /* Two-connection ordering in same room. */
+                remove(gate_suffix(gate, "release"));
+                remove(gate_suffix(gate, "reached"));
+                send_message_body(a, "ord1", room, "groupchat", "first");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                send_message_body(b, "ord2", room, "groupchat", "second");
+                expect_no_stanza(a, "order held alice", 30);
+                expect_no_stanza(b, "order held bob", 30);
+                expect_no_stanza(c, "order held carol", 30);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_muc_groupchat_copy(a, "order alice first", room,
+                                          "first", "alice@example.test/r1",
+                                          "alice@example.test", NULL, 0,
+                                          NULL, 0);
+                expect_muc_groupchat_copy(a, "order alice second", room,
+                                          "second", "alice@example.test/r1",
+                                          "bob@example.test", NULL, 0, NULL,
+                                          0);
+                expect_muc_groupchat_copy(b, "order bob first", room,
+                                          "first", "bob@example.test/r1",
+                                          "alice@example.test", NULL, 0, NULL,
+                                          0);
+                expect_muc_groupchat_copy(b, "order bob second", room,
+                                          "second", "bob@example.test/r1",
+                                          "bob@example.test", NULL, 0, NULL,
+                                          0);
+                expect_muc_groupchat_copy(c, "order carol first", room,
+                                          "first", "carol@example.test/r1",
+                                          "alice@example.test", NULL, 0, NULL,
+                                          0);
+                expect_muc_groupchat_copy(c, "order carol second", room,
+                                          "second", "carol@example.test/r1",
+                                          "bob@example.test", NULL, 0, NULL,
+                                          0);
+                CHECK(db_muc_message_count(room) == 3);
+                CHECK(db_muc_archive_count("bob@example.test") == 3);
+
+                /* Timeout once; late commit fans out to other occupants. */
+                gate_remove_files(gate);
+                send_message_body(a, "gto", room, "groupchat", "timeout");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                expect_muc_stanza_error(a, "archive timeout error",
+                                        "message", "gto", "wait",
+                                        "internal-server-error",
+                                        "archw@conference.example.test");
+                expect_no_stanza(a, "archive timeout single", 30);
+                expect_no_stanza(b, "archive timeout no early bob", 30);
+                expect_no_stanza(c, "archive timeout no early carol", 30);
+                CHECK(db_muc_message_count(room) == 3);
+                CHECK(log_count("async muc archive timed out") == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(wait_db_muc_text("subject", room, NULL, "", 1) == 0);
+                expect_muc_groupchat_copy(b, "timeout late bob", room,
+                                          "timeout", "bob@example.test/r1",
+                                          "bob@example.test", NULL, 0, NULL,
+                                          0);
+                expect_muc_groupchat_copy(c, "timeout late carol", room,
+                                          "timeout", "carol@example.test/r1",
+                                          "carol@example.test", NULL, 0, NULL,
+                                          0);
+                expect_no_stanza(a, "timeout late no sender copy", 50);
+                CHECK(db_muc_message_count(room) == 4);
+                CHECK(log_count("async muc archive timed out") == 1);
+
+                /* Closed sender: other occupants get copy, old conn none. */
+                gate_remove_files(gate);
+                send_message_body(a, "gcl", room, "groupchat", "closed");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                CHECK(mdg_tc_close(a) == 0);
+                (void)mdg_tc_pump(a, 100);
+                CHECK(mdg_test_wait_log(
+                          g_log, "write gate deferred event kind 3",
+                          3000) == 1);
+                CHECK(db_muc_message_count(room) == 4);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_muc_groupchat_copy(b, "closed sender bob", room,
+                                          "closed", "bob@example.test/r1",
+                                          "bob@example.test", NULL, 0, NULL,
+                                          0);
+                expect_muc_groupchat_copy(c, "closed sender carol", room,
+                                          "closed", "carol@example.test/r1",
+                                          "carol@example.test", NULL, 0, NULL,
+                                          0);
+                CHECK(db_muc_message_count(room) == 5);
+                CHECK(mdg_test_wait_log(
+                          g_log, "write gate replay event kind 3", 3000) == 1);
+                CHECK(child.running != 0);
+                drain_fast(b);
+                drain_fast(c);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    mdg_tc_destroy(c);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "muc archive commit mirrors and mam");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -5610,6 +6130,7 @@ int main(void)
     test_muc_admin_commit_before_emit_rollback();
     test_muc_config_timeout_late_and_closed();
     test_muc_join_leave_subject_mailbox();
+    test_muc_archive_commit_before_emit_mirrors_and_mam();
     test_direct_mode_not_gated();
     xp_io_global_cleanup();
     if (g_failures) {

@@ -23,6 +23,10 @@
 #define MDG_MUC_DELAY_NS "urn:xmpp:delay"
 #define MDG_MUC_STANZAS_NS "urn:ietf:params:xml:ns:xmpp-stanzas"
 
+#ifdef MDG_TEST_HOOKS
+static int g_muc_test_fail_archive_phase;
+#endif
+
 static unsigned muc_lock_timeout_ms(void)
 {
 #ifdef MDG_TEST_HOOKS
@@ -3926,6 +3930,12 @@ int mdg_muc_groupchat_archive_txn(xmp_txn *tx, xmp_persistence *store,
             fail_outcome = MDG_MUC_OP_STORE_FAILURE;
         goto fail;
     }
+#ifdef MDG_TEST_HOOKS
+    if (g_muc_test_fail_archive_phase == 1) {
+        fail_outcome = MDG_MUC_OP_STORE_FAILURE;
+        goto fail;
+    }
+#endif
     for (i = 0; i < req->distinct_count; i++) {
         xmp_mirror_ref mirror;
 
@@ -3953,7 +3963,19 @@ int mdg_muc_groupchat_archive_txn(xmp_txn *tx, xmp_persistence *store,
                 fail_outcome = MDG_MUC_OP_STORE_FAILURE;
             goto fail;
         }
+#ifdef MDG_TEST_HOOKS
+        if (i == 0 && g_muc_test_fail_archive_phase == 2) {
+            fail_outcome = MDG_MUC_OP_STORE_FAILURE;
+            goto fail;
+        }
+#endif
     }
+#ifdef MDG_TEST_HOOKS
+    if (g_muc_test_fail_archive_phase == 3) {
+        fail_outcome = MDG_MUC_OP_STORE_FAILURE;
+        goto fail;
+    }
+#endif
     free(room_bytes);
     free(leaf_bytes);
     mdg_sg_free(room_node);
@@ -6668,6 +6690,257 @@ fail:
     return -1;
 }
 
+int mdg_muc_prepare_groupchat_async(mdg_muc *m, const mdg_session *sender,
+                                    const sp_node *root,
+                                    mdg_muc_archive_async_request *req)
+{
+    mdg_jid to;
+    const char *to_attr;
+    const char *type;
+    const char *err_type = NULL;
+    const char *cond = NULL;
+    sg_node *clone = NULL;
+    int fits;
+    mdg_muc_room *r;
+    mdg_muc_occupant *occ;
+    int has_body = 0;
+    int has_subject = 0;
+    const char *body_text = NULL;
+    size_t i;
+    char from[MDG_JID_MAX + 4];
+    uint8_t *base = NULL;
+    size_t base_len = 0;
+    char (*distinct)[MDG_JID_MAX] = NULL;
+    size_t dcount = 0;
+    char *body = NULL;
+    size_t body_len = 0;
+
+    if (!m || !sender || !root || !req)
+        return -1;
+    memset(req, 0, sizeof *req);
+    if (!m->enabled || !root->local ||
+        strcmp(root->local, "message") != 0)
+        return 0;
+    to_attr = mdg_sp_attr(root, "to");
+    if (!to_attr || mdg_jid_parse(to_attr, &to) != MDG_JID_OK ||
+        !mdg_domain_equal(to.domain, m->muc_domain))
+        return 0;
+    if (!check_sender_from(root, sender, &err_type, &cond))
+        return 0;
+    if (!to.has_localpart || to.has_resource)
+        return 0;
+    if (mdg_sg_from_sp(root, NULL, &clone) != MDG_SG_OK || !clone) {
+        mdg_sg_free(clone);
+        return 0;
+    }
+    fits = mdg_sg_measure(clone, MDG_MUC_MESSAGE_XML_MAX);
+    mdg_sg_free(clone);
+    if (fits != 1)
+        return 0;
+    type = mdg_sp_attr(root, "type");
+    if (!type || strcmp(type, "groupchat") != 0)
+        return 0;
+    r = room_find(m, to.bare);
+    if (!r)
+        return 0;
+    occ = occ_find_session(r, sender);
+    if (!occ || occ->role == XMP_ROLE_VISITOR)
+        return 0;
+    for (i = 0; i < root->child_count; i++) {
+        const sp_node *c = &root->children[i];
+        const char *cns = c->ns ? c->ns : "";
+
+        if ((cns[0] == '\0' || strcmp(cns, MDG_MUC_CLIENT_NS) == 0) &&
+            c->local) {
+            if (strcmp(c->local, "body") == 0) {
+                if (!has_body)
+                    body_text = c->text;
+                has_body = 1;
+            } else if (strcmp(c->local, "subject") == 0) {
+                has_subject = 1;
+            }
+        }
+    }
+    (void)has_subject;
+    if (!has_body)
+        return 0;
+    if (body_text && strlen(body_text) > MDG_MUC_ASYNC_BODY_MAX)
+        return 0;
+    if (build_from_jid(from, sizeof from, r->bare, occ->nick) != 0)
+        return -1;
+    req->subop = MDG_MUC_SUB_GROUPCHAT;
+    req->flags = body_text ? MDG_MUC_ARCHIVE_REQ_FLAG_HAS_BODY : 0;
+    copy_str(req->room, sizeof req->room, r->bare);
+    copy_str(req->archive, sizeof req->archive,
+             r->archive ? r->archive : "");
+    req->room_gen = r->gen;
+    copy_str(req->sender_bare, sizeof req->sender_bare, sender->bare);
+    req->whois_anyone = r->cfg.whois_anyone ? 1 : 0;
+    req->ts = (int64_t)xp_wall_ms();
+    if (body_text) {
+        body_len = strlen(body_text);
+        body = (char *)malloc(body_len + 1u);
+        if (!body)
+            return -1;
+        memcpy(body, body_text, body_len + 1u);
+    }
+    if (mdg_muc_build_groupchat_base(root, from, r->cfg.whois_anyone,
+                                     occ->affiliation, occ->role,
+                                     sender->full, &base, &base_len) != 0) {
+        free(body);
+        return -1;
+    }
+    if (base_len == 0) {
+        free(body);
+        free(base);
+        return -1;
+    }
+    if (base_len > MDG_MUC_ASYNC_BLOB_MAX) {
+        free(body);
+        free(base);
+        return 2;
+    }
+    if (r->occ_count > MDG_MUC_MAX_OCCUPANTS) {
+        free(body);
+        free(base);
+        return -1;
+    }
+    if (r->occ_count > 0) {
+        distinct = (char (*)[MDG_JID_MAX])calloc(
+            r->occ_count, sizeof *distinct);
+        if (!distinct) {
+            free(body);
+            free(base);
+            return -1;
+        }
+    }
+    for (i = 0; i < r->occ_count; i++) {
+        const char *bare = r->occ[i].session->bare;
+        mdg_jid bj;
+        size_t j;
+        int found = 0;
+
+        if (!bare || !bare[0] || strlen(bare) >= MDG_JID_MAX ||
+            mdg_jid_parse(bare, &bj) != MDG_JID_OK ||
+            !bj.has_localpart || bj.has_resource ||
+            strcmp(bj.bare, bare) != 0) {
+            free(body);
+            free(base);
+            free(distinct);
+            return -1;
+        }
+        for (j = 0; j < dcount; j++) {
+            if (strcmp(distinct[j], bare) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            if (dcount >= MDG_MUC_MAX_OCCUPANTS) {
+                free(body);
+                free(base);
+                free(distinct);
+                return -1;
+            }
+            copy_str(distinct[dcount], MDG_JID_MAX, bare);
+            dcount++;
+        }
+    }
+    req->base_blob = base;
+    req->base_len = base_len;
+    req->body = body;
+    req->body_len = body_len;
+    req->distinct_bares = distinct;
+    req->distinct_count = (uint32_t)dcount;
+    return 1;
+}
+
+int mdg_muc_archive_apply_groupchat_async(
+    mdg_muc *m, const mdg_muc_archive_async_request *req,
+    const mdg_muc_archive_async_response *resp, mdg_out *out)
+{
+    mdg_muc_room *r;
+    sp_node *base_sp = NULL;
+    sg_node *base_sg = NULL;
+    sg_node **leaf_nodes = NULL;
+    size_t i;
+
+    if (!m || !req || !resp || !out)
+        return -1;
+    if (req->subop != MDG_MUC_SUB_GROUPCHAT || resp->outcome != MDG_MUC_OP_OK)
+        return -1;
+    r = room_find(m, req->room);
+    if (!r || r->gen != req->room_gen)
+        return 0;
+    if (mdg_muc_parse_sg_bytes(req->base_blob, req->base_len, &base_sp,
+                               &base_sg) != 0)
+        return -1;
+    mdg_sp_free(base_sp);
+    base_sp = NULL;
+    if (resp->leaf_count > 0) {
+        if (!resp->leaf_bares || !resp->leaf_uids)
+            goto fail;
+        leaf_nodes = (sg_node **)calloc(resp->leaf_count,
+                                        sizeof *leaf_nodes);
+        if (!leaf_nodes)
+            goto fail;
+        for (i = 0; i < resp->leaf_count; i++) {
+            if (build_groupchat_node_pair(base_sg, r->bare, resp->room_uid,
+                                          resp->leaf_bares[i],
+                                          resp->leaf_uids[i], NULL,
+                                          &leaf_nodes[i]) != 0)
+                goto fail;
+        }
+    }
+    for (i = 0; i < r->occ_count; i++) {
+        mdg_muc_occupant *occ = &r->occ[i];
+        const char *bare = occ->session->bare;
+        sg_node *wire;
+        size_t k;
+        int found = 0;
+
+        for (k = 0; k < resp->leaf_count; k++) {
+            if (strcmp(resp->leaf_bares[k], bare) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                    "groupchat archive missing leaf map for %s in %s",
+                    bare, r->bare);
+            continue;
+        }
+        wire = sg_clone(leaf_nodes[k]);
+        if (!wire || node_add_attr(wire, "to", occ->session->full) != 0) {
+            mdg_sg_free(wire);
+            goto fail;
+        }
+        if (mdg_out_add(out, occ->session->conn, wire) != 0) {
+            mdg_sg_free(wire);
+            goto fail;
+        }
+    }
+    if (leaf_nodes) {
+        for (i = 0; i < resp->leaf_count; i++)
+            mdg_sg_free(leaf_nodes[i]);
+    }
+    free(leaf_nodes);
+    mdg_sg_free(base_sg);
+    mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT,
+            "groupchat archive delivered in %s", r->bare);
+    return 1;
+
+fail:
+    if (leaf_nodes) {
+        for (i = 0; i < resp->leaf_count; i++)
+            mdg_sg_free(leaf_nodes[i]);
+    }
+    free(leaf_nodes);
+    mdg_sg_free(base_sg);
+    return -1;
+}
+
 /* ---- lifecycle ---------------------------------------------------------- */
 
 void mdg_muc_init(mdg_muc *m, xmp_persistence *store, mdg_mam *mam,
@@ -7071,6 +7344,14 @@ int mdg_muc_test_room_lock_deadline(const mdg_muc *m, const char *bare,
     }
     *has_deadline = m->rooms[idx]->has_lock_deadline;
     *deadline_ms = m->rooms[idx]->lock_deadline_ms;
+    return 0;
+}
+
+int mdg_muc_test_fail_archive_phase(int phase)
+{
+    if (phase < 0 || phase > 3)
+        return -1;
+    g_muc_test_fail_archive_phase = phase;
     return 0;
 }
 #endif

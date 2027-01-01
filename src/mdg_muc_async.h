@@ -16,6 +16,11 @@
 #define MDG_ASYNC_MUC_CONFIG_RESPONSE_CAP (64u * 1024u)
 #define MDG_MUC_ASYNC_BLOB_MAX                                                \
     (MDG_MUC_MESSAGE_XML_MAX + 2u * MDG_JID_MAX + MDG_RESOURCE_MAX + 2048u)
+#define MDG_MUC_ASYNC_BODY_MAX MDG_MUC_MESSAGE_XML_MAX
+#define MDG_MUC_ARCHIVE_REQ_FLAG_HAS_BODY 0x01u
+#define MDG_MUC_ARCHIVE_REQ_FLAG_ALL 0x01u
+#define MDG_MUC_ARCHIVE_RESP_FLAG_GROUPCHAT 0x01u
+#define MDG_MUC_ARCHIVE_RESP_FLAG_ALL 0x01u
 #define MDG_ASYNC_MUC_ARCHIVE_REQUEST_CAP                                     \
     (128u * 1024u + MDG_MUC_MAX_OCCUPANTS * (MDG_JID_MAX + 1u))
 #define MDG_ASYNC_MUC_ARCHIVE_RESPONSE_CAP                                    \
@@ -133,12 +138,21 @@ typedef struct {
     uint8_t *base_blob;
     size_t base_len;
     char subject[MDG_MUC_TEXT_MAX + 1];
+    char *body;
+    size_t body_len;
+    uint32_t distinct_count;
+    char (*distinct_bares)[MDG_JID_MAX];
 } mdg_muc_archive_async_request;
 
 typedef struct {
     mdg_muc_outcome outcome;
     char room_uid[XMP_UID_BUF];
     int changed;
+    uint8_t subop;
+    uint16_t reserved;
+    uint32_t leaf_count;
+    char (*leaf_bares)[MDG_JID_MAX];
+    char (*leaf_uids)[XMP_UID_BUF];
 } mdg_muc_archive_async_response;
 
 void mdg_muc_cfg_request_free(mdg_muc_cfg_request *r);
@@ -246,6 +260,15 @@ int mdg_muc_prepare_subject_async(mdg_muc *m, const mdg_session *sender,
                                   const sp_node *root,
                                   mdg_muc_archive_async_request *req);
 int mdg_muc_archive_apply_subject_async(
+    mdg_muc *m, const mdg_muc_archive_async_request *req,
+    const mdg_muc_archive_async_response *resp, mdg_out *out);
+/* M4 groupchat archive preparation/fanout (implemented in mdg_muc.c).
+ * prepare returns 1 ready, 0 fallback sync, 2 sync cancel/resource-constraint
+ * output in caller, <0 failure with req->room populated when possible. */
+int mdg_muc_prepare_groupchat_async(mdg_muc *m, const mdg_session *sender,
+                                    const sp_node *root,
+                                    mdg_muc_archive_async_request *req);
+int mdg_muc_archive_apply_groupchat_async(
     mdg_muc *m, const mdg_muc_archive_async_request *req,
     const mdg_muc_archive_async_response *resp, mdg_out *out);
 
