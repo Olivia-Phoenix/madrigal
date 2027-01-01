@@ -7164,6 +7164,112 @@ int mdg_muc_sweep(mdg_muc *m, int64_t now_ms, mdg_out *out)
     return 0;
 }
 
+static int sweep_candidate_cmp(const void *a, const void *b)
+{
+    const mdg_muc_sweep_candidate *ca =
+        (const mdg_muc_sweep_candidate *)a;
+    const mdg_muc_sweep_candidate *cb =
+        (const mdg_muc_sweep_candidate *)b;
+
+    return strcmp(ca->bare, cb->bare);
+}
+
+int mdg_muc_sweep_snapshot(mdg_muc *m, int64_t now_ms,
+                           mdg_muc_sweep_candidate **out,
+                           uint32_t *out_count)
+{
+    mdg_muc_sweep_candidate *items = NULL;
+    size_t n = 0;
+    size_t i;
+
+    if (!out || !out_count)
+        return -1;
+    *out = NULL;
+    *out_count = 0;
+    if (!m)
+        return -1;
+    if (!m->enabled || m->room_count == 0)
+        return 0;
+    items = (mdg_muc_sweep_candidate *)calloc(m->room_count,
+                                               sizeof *items);
+    if (!items)
+        return -1;
+    for (i = 0; i < m->room_count; i++) {
+        mdg_muc_room *r = m->rooms[i];
+
+        if (!r || r->state != XMP_ROOM_LOCKED || !r->has_lock_deadline ||
+            r->lock_deadline_ms > now_ms)
+            continue;
+        if (n >= (size_t)UINT32_MAX) {
+            free(items);
+            return -1;
+        }
+        copy_str(items[n].bare, sizeof items[n].bare, r->bare);
+        items[n].gen = r->gen;
+        n++;
+    }
+    if (n == 0) {
+        free(items);
+        return 0;
+    }
+    qsort(items, n, sizeof *items, sweep_candidate_cmp);
+    *out = items;
+    *out_count = (uint32_t)n;
+    return 0;
+}
+
+int mdg_muc_sweep_apply_async(mdg_muc *m, int64_t now_ms,
+                              const mdg_muc_sweep_candidate *candidates,
+                              uint32_t count, mdg_out *out)
+{
+    uint32_t i;
+
+    if (!m || !out || (count > 0 && !candidates))
+        return -1;
+    for (i = 0; i < count; i++) {
+        const mdg_muc_sweep_candidate *cand = &candidates[i];
+        size_t idx = room_find_index(m, cand->bare);
+        mdg_muc_room *r;
+        size_t j;
+
+        if (idx == SIZE_MAX)
+            continue;
+        r = m->rooms[idx];
+        if (r->gen != cand->gen) {
+            mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT,
+                    "muc sweep candidate %s stale generation skipped",
+                    cand->bare);
+            continue;
+        }
+        if (r->state != XMP_ROOM_LOCKED || !r->has_lock_deadline ||
+            r->lock_deadline_ms > now_ms)
+            continue;
+        for (j = 0; j < r->occ_count; j++) {
+            mdg_muc_occupant *o = &r->occ[j];
+            char from[MDG_JID_MAX + 4];
+            muc_presence_spec sp;
+
+            if (build_from_jid(from, sizeof from, r->bare, o->nick) != 0)
+                continue;
+            memset(&sp, 0, sizeof sp);
+            sp.from = from;
+            sp.to = o->session->full;
+            sp.unavailable = 1;
+            sp.aff = XMP_AFF_NONE;
+            sp.role = XMP_ROLE_NONE;
+            sp.destroy = 1;
+            if (out_add_presence(out, o->session->conn, &sp) != 0) {
+                mdg_log(MDG_LOG_ERROR, MDG_MUC_COMPONENT,
+                        "muc sweep output failed");
+            }
+        }
+        room_drop_index(m, idx);
+        mdg_log(MDG_LOG_DEBUG, MDG_MUC_COMPONENT,
+                "swept expired locked room %s", cand->bare);
+    }
+    return 0;
+}
+
 size_t mdg_muc_room_count(const mdg_muc *m)
 {
     return m ? m->room_count : 0;

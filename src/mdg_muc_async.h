@@ -155,6 +155,21 @@ typedef struct {
     char (*leaf_uids)[XMP_UID_BUF];
 } mdg_muc_archive_async_response;
 
+typedef struct {
+    int64_t now_ms;
+} mdg_muc_sweep_request;
+
+typedef struct {
+    mdg_muc_outcome outcome;
+    uint32_t removed_count;
+} mdg_muc_sweep_response;
+
+typedef struct {
+    int64_t now_ms;
+    uint32_t candidate_count;
+    mdg_muc_sweep_candidate *candidates;
+} mdg_muc_sweep_ctx;
+
 void mdg_muc_cfg_request_free(mdg_muc_cfg_request *r);
 size_t mdg_muc_cfg_request_size(const mdg_muc_cfg_request *r);
 int mdg_muc_cfg_request_pack(void *buf, size_t cap,
@@ -206,9 +221,23 @@ int mdg_muc_archive_async_response_pack(
 int mdg_muc_archive_async_response_unpack(
     const void *payload, size_t len, mdg_muc_archive_async_response *out);
 
+size_t mdg_muc_sweep_request_size(const mdg_muc_sweep_request *r);
+int mdg_muc_sweep_request_pack(void *buf, size_t cap,
+                               const mdg_muc_sweep_request *r,
+                               size_t *out_len);
+int mdg_muc_sweep_request_unpack(const void *payload, size_t len,
+                                 mdg_muc_sweep_request *out);
+size_t mdg_muc_sweep_response_size(const mdg_muc_sweep_response *r);
+int mdg_muc_sweep_response_pack(void *buf, size_t cap,
+                                const mdg_muc_sweep_response *r,
+                                size_t *out_len);
+int mdg_muc_sweep_response_unpack(const void *payload, size_t len,
+                                  mdg_muc_sweep_response *out);
+
 extern const mdg_async_op_desc mdg_async_desc_muc_config;
 extern const mdg_async_op_desc mdg_async_desc_muc_leave_bg;
 extern const mdg_async_op_desc mdg_async_desc_muc_archive;
+extern const mdg_async_op_desc mdg_async_desc_muc_sweep;
 
 /* Worker-mode MUC IQ/presence/message wrappers. Return 1 handled (submitted
  * or synchronous output in sync_out), 0 fallback to sync, <0 fatal. */
@@ -225,6 +254,10 @@ int mdg_muc_async_handle_message(mdg_async *a, mdg_muc *m,
                                  const mdg_session *sender,
                                  const sp_node *root, mdg_out *sync_out,
                                  int *submitted);
+/* Worker-mode async sweep submission. Returns 1 when submitted, 0 when no
+ * async service/room/skip or submit failure (logs); never falls back sync. */
+int mdg_muc_async_sweep(mdg_async *a, mdg_muc *m, int64_t now_ms,
+                        int *submitted);
 
 /* State-owner preparation / post-commit application helpers implemented in
  * mdg_muc.c. prepare returns 0 fallback sync, 1 request ready, 2 handled with

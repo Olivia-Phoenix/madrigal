@@ -290,6 +290,8 @@ const mdg_async_op_desc *mdg_async_op_desc_for(mdg_async_kind kind)
         return &mdg_async_desc_muc_archive;
     case MDG_ASYNC_KIND_MUC_LEAVE_BG:
         return &mdg_async_desc_muc_leave_bg;
+    case MDG_ASYNC_KIND_MUC_SWEEP:
+        return &mdg_async_desc_muc_sweep;
 #ifdef MDG_TEST_HOOKS
     case MDG_ASYNC_KIND_TEST_WRITE:
         return &g_test_write_desc;

@@ -296,6 +296,7 @@ int main(void)
         CHECK(strstr(log_text, "stopped") != NULL);
         CHECK(strstr(log_text, "worker loop failed") == NULL);
         CHECK(strstr(log_text, "muc sweep failed") == NULL);
+        CHECK(strstr(log_text, "async muc sweep applied") != NULL);
     }
 
 cleanup:

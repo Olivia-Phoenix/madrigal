@@ -208,6 +208,18 @@ int mdg_muc_restore(mdg_muc *m);
  * notifies an attached owner (Tasks 2+). Returns 0 or -1. */
 int mdg_muc_sweep(mdg_muc *m, int64_t now_ms, mdg_out *out);
 
+typedef struct {
+    char bare[MDG_JID_MAX];
+    uint64_t gen;
+} mdg_muc_sweep_candidate;
+
+int mdg_muc_sweep_snapshot(mdg_muc *m, int64_t now_ms,
+                           mdg_muc_sweep_candidate **out,
+                           uint32_t *out_count);
+int mdg_muc_sweep_apply_async(mdg_muc *m, int64_t now_ms,
+                              const mdg_muc_sweep_candidate *candidates,
+                              uint32_t count, mdg_out *out);
+
 size_t mdg_muc_room_count(const mdg_muc *m);
 int mdg_muc_room_exists(const mdg_muc *m, const char *room_bare);
 size_t mdg_muc_occupant_count(const mdg_muc *m, const char *room_bare);

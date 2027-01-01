@@ -6092,6 +6092,169 @@ static void test_muc_archive_commit_before_emit_mirrors_and_mam(void)
 }
 
 
+/* ---- M5 async MUC sweep mailbox scenarios ----------------------------- */
+
+static void test_muc_sweep_vs_pending_write(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    /* Phase 1: due sweep skipped while another MUC write is pending. */
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    set_env("MDG_TEST_MUC_SWEEP_MS", "50");
+    set_env("MDG_TEST_MUC_LOCK_MS", "100");
+    if (start_server_ex(&child, &port, gate, "muc_config", NULL, "500") ==
+        0) {
+        set_env("MDG_TEST_MUC_SWEEP_MS", NULL);
+        set_env("MDG_TEST_MUC_LOCK_MS", NULL);
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            const char *room = "swp@conference.example.test";
+            const char *other = "swpother@conference.example.test";
+
+            a = new_client(loop);
+            if (a &&
+                connect_account(a, port, "alice", "secret", "r1") == 0) {
+                muc_join_creator(a, room, "n1");
+                muc_join_creator(a, other, "n1");
+                drain_fast(a);
+                remove(gate_suffix(gate, "reached"));
+                muc_owner_send(a, "hold1", other,
+                               MUC_ROOMCONF_FORM
+                               "<field var='muc#roomconfig_persistentroom'>"
+                               "<value>1</value></field>");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                /* Lock expires and several sweep intervals pass while the
+                 * config write is pending; no sweep may run. */
+                expect_no_stanza(a, "sweep skipped while write pending", 220);
+                CHECK(db_muc_room_exists(room) == 1);
+                CHECK(db_muc_room_exists(other) == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"), "1") ==
+                      0);
+                expect_result_id(a, "held config result", "hold1", NULL);
+                expect_muc_leave_presence(a, "sweep after pending write", 0,
+                                          1);
+                CHECK(wait_db_muc_gone(room, 3000) == 1);
+                CHECK(db_muc_room_exists(other) == 1);
+                CHECK(mdg_test_wait_log(
+                          g_log, "async muc sweep applied", 2000) == 1);
+                CHECK(child.running != 0);
+            } else {
+                CHECK(0);
+            }
+            mdg_tc_destroy(a);
+            a = NULL;
+        }
+        if (loop) {
+            xp_io_destroy(loop);
+            loop = NULL;
+        }
+        stop_server(&child, "muc sweep pending write");
+    } else {
+        set_env("MDG_TEST_MUC_SWEEP_MS", NULL);
+        set_env("MDG_TEST_MUC_LOCK_MS", NULL);
+        CHECK(0);
+    }
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- phase1 server log ---\n%s\n--- end ---\n",
+                    log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+
+    /* Phase 2: sweep commit-only, timeout-disabled, rollback/retry. */
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    CHECK(mdg_test_write_file(gate_suffix(gate, "release"), "1") == 0);
+    set_env("MDG_TEST_MUC_SWEEP_MS", "100");
+    set_env("MDG_TEST_MUC_LOCK_MS", "80");
+    if (start_server_ex(&child, &port, gate, "muc_sweep", NULL, "50") == 0) {
+        set_env("MDG_TEST_MUC_SWEEP_MS", NULL);
+        set_env("MDG_TEST_MUC_LOCK_MS", NULL);
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            const char *room = "swh@conference.example.test";
+            const char *failroom = "swf@conference.example.test";
+
+            a = new_client(loop);
+            if (a &&
+                connect_account(a, port, "alice", "secret", "r1") == 0) {
+                /* Release lets early sweeps pass while the client binds. */
+                muc_join_creator(a, room, "n1");
+                remove(gate_suffix(gate, "reached"));
+                remove(gate_suffix(gate, "release"));
+                drain_fast(a);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                /* Timeout-disabled: holding past the async timeout must not
+                 * emit an error or drop the pending sweep. */
+                expect_no_stanza(a, "sweep held past timeout", 200);
+                CHECK(db_muc_room_exists(room) == 1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"), "1") ==
+                      0);
+                expect_muc_leave_presence(a, "sweep commit destroy", 0, 1);
+                CHECK(wait_db_muc_gone(room, 3000) == 1);
+
+                /* Rollback keeps RAM/DB and emits no presence; retry works. */
+                muc_join_creator(a, failroom, "n1");
+                remove(gate_suffix(gate, "reached"));
+                remove(gate_suffix(gate, "release"));
+                drain_fast(a);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"), 3000) ==
+                      1);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "fail"), "1") ==
+                      0);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"), "1") ==
+                      0);
+                CHECK(mdg_test_wait_log(
+                          g_log, "async muc sweep failed", 2000) == 1);
+                expect_no_stanza(a, "sweep rollback no presence", 40);
+                CHECK(db_muc_room_exists(failroom) == 1);
+                remove(gate_suffix(gate, "fail"));
+                expect_muc_leave_presence(a, "sweep retry destroy", 0, 1);
+                CHECK(wait_db_muc_gone(failroom, 3000) == 1);
+                CHECK(log_count("async muc sweep timed out") == 0);
+                CHECK(child.running != 0);
+            } else {
+                CHECK(0);
+            }
+            mdg_tc_destroy(a);
+            a = NULL;
+        }
+        if (loop)
+            xp_io_destroy(loop);
+        stop_server(&child, "muc sweep commit rollback");
+    } else {
+        set_env("MDG_TEST_MUC_SWEEP_MS", NULL);
+        set_env("MDG_TEST_MUC_LOCK_MS", NULL);
+        CHECK(0);
+    }
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -6131,6 +6294,7 @@ int main(void)
     test_muc_config_timeout_late_and_closed();
     test_muc_join_leave_subject_mailbox();
     test_muc_archive_commit_before_emit_mirrors_and_mam();
+    test_muc_sweep_vs_pending_write();
     test_direct_mode_not_gated();
     xp_io_global_cleanup();
     if (g_failures) {

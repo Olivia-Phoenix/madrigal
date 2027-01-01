@@ -1603,6 +1603,143 @@ fail:
 }
 
 
+/* ---- MUC_SWEEP codec ---------------------------------------------------- */
+
+static int sweep_req_valid(const mdg_muc_sweep_request *r)
+{
+    return r && r->now_ms >= 0;
+}
+
+size_t mdg_muc_sweep_request_size(const mdg_muc_sweep_request *r)
+{
+    if (!sweep_req_valid(r))
+        return 0;
+    return 16u;
+}
+
+int mdg_muc_sweep_request_pack(void *buf, size_t cap,
+                               const mdg_muc_sweep_request *r,
+                               size_t *out_len)
+{
+    mdg_aw_writer w;
+    size_t need;
+
+    if (out_len)
+        *out_len = 0;
+    if (!buf || !sweep_req_valid(r))
+        return -1;
+    need = mdg_muc_sweep_request_size(r);
+    if (need == 0 || cap < need)
+        return -1;
+    mdg_aw_writer_init(&w, buf, cap);
+    if (mdg_aw_put_u32(&w, MDG_MUC_ASYNC_REQ_VERSION) != 0 ||
+        mdg_aw_put_u32(&w, 0u) != 0 ||
+        mdg_aw_put_u64(&w, (uint64_t)r->now_ms) != 0 ||
+        mdg_aw_writer_overflow(&w) || mdg_aw_writer_len(&w) != need)
+        return -1;
+    if (out_len)
+        *out_len = need;
+    return 0;
+}
+
+int mdg_muc_sweep_request_unpack(const void *payload, size_t len,
+                                 mdg_muc_sweep_request *out)
+{
+    mdg_aw_reader r;
+    uint32_t version = 0;
+    uint32_t reserved = 0;
+    uint64_t now_ms = 0;
+
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof *out);
+    if (!payload || len != 16u ||
+        len > MDG_ASYNC_MUC_SWEEP_REQUEST_CAP)
+        return -1;
+    mdg_aw_reader_init(&r, payload, len);
+    if (mdg_aw_get_u32(&r, &version) != 0 ||
+        mdg_aw_get_u32(&r, &reserved) != 0 ||
+        mdg_aw_get_u64(&r, &now_ms) != 0)
+        return -1;
+    if (version != MDG_MUC_ASYNC_REQ_VERSION || reserved != 0 ||
+        now_ms > (uint64_t)INT64_MAX || !mdg_aw_reader_done(&r))
+        return -1;
+    out->now_ms = (int64_t)now_ms;
+    return 0;
+}
+
+static int sweep_resp_valid(const mdg_muc_sweep_response *r)
+{
+    if (!r || (unsigned)r->outcome > (unsigned)MDG_MUC_OP_NICK_RESERVED)
+        return 0;
+    if (r->outcome != MDG_MUC_OP_OK && r->removed_count != 0)
+        return 0;
+    return 1;
+}
+
+size_t mdg_muc_sweep_response_size(const mdg_muc_sweep_response *r)
+{
+    if (!sweep_resp_valid(r))
+        return 0;
+    return 16u;
+}
+
+int mdg_muc_sweep_response_pack(void *buf, size_t cap,
+                                const mdg_muc_sweep_response *r,
+                                size_t *out_len)
+{
+    mdg_aw_writer w;
+    size_t need;
+
+    if (out_len)
+        *out_len = 0;
+    if (!buf || !sweep_resp_valid(r))
+        return -1;
+    need = mdg_muc_sweep_response_size(r);
+    if (need == 0 || cap < need)
+        return -1;
+    mdg_aw_writer_init(&w, buf, cap);
+    if (mdg_aw_put_u32(&w, MDG_MUC_ASYNC_RESP_VERSION) != 0 ||
+        mdg_aw_put_u32(&w, (uint32_t)r->outcome) != 0 ||
+        mdg_aw_put_u32(&w, r->removed_count) != 0 ||
+        mdg_aw_put_u32(&w, 0u) != 0 ||
+        mdg_aw_writer_overflow(&w) || mdg_aw_writer_len(&w) != need)
+        return -1;
+    if (out_len)
+        *out_len = need;
+    return 0;
+}
+
+int mdg_muc_sweep_response_unpack(const void *payload, size_t len,
+                                  mdg_muc_sweep_response *out)
+{
+    mdg_aw_reader r;
+    uint32_t version = 0;
+    uint32_t outcome = 0;
+    uint32_t count = 0;
+    uint32_t reserved = 0;
+
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof *out);
+    if (!payload || len != 16u ||
+        len > MDG_ASYNC_MUC_SWEEP_RESPONSE_CAP)
+        return -1;
+    mdg_aw_reader_init(&r, payload, len);
+    if (mdg_aw_get_u32(&r, &version) != 0 ||
+        mdg_aw_get_u32(&r, &outcome) != 0 ||
+        mdg_aw_get_u32(&r, &count) != 0 ||
+        mdg_aw_get_u32(&r, &reserved) != 0 ||
+        version != MDG_MUC_ASYNC_RESP_VERSION || reserved != 0 ||
+        outcome > (uint32_t)MDG_MUC_OP_NICK_RESERVED ||
+        !mdg_aw_reader_done(&r))
+        return -1;
+    out->outcome = (mdg_muc_outcome)outcome;
+    out->removed_count = count;
+    return sweep_resp_valid(out) ? 0 : -1;
+}
+
+
 /* ---- exec / continuation / timeout ------------------------------------- */
 
 static xmp_status write_response_payload(xmp_async_response *resp,
@@ -2934,6 +3071,240 @@ const mdg_async_op_desc mdg_async_desc_muc_archive = {
     .continue_completion = archive_continue,
     .on_timeout = archive_timeout
 };
+
+/* ---- MUC_SWEEP descriptor / wrapper ------------------------------------ */
+
+#define MDG_MUC_SWEEP_CONN ((mdg_conn_id)(~(uint64_t)0))
+
+static void free_sweep_ctx(void *vp)
+{
+    mdg_muc_sweep_ctx *ctx = (mdg_muc_sweep_ctx *)vp;
+
+    if (!ctx)
+        return;
+    free(ctx->candidates);
+    free(ctx);
+}
+
+static xmp_status sweep_exec(void *exec_ctx,
+                             const xmp_async_request_view *req,
+                             xmp_txn *tx, xmp_async_response *resp,
+                             xmp_error *err)
+{
+    mdg_muc_sweep_request rq;
+    mdg_muc_sweep_response out;
+    xmp_persistence *store;
+    xmp_string_list removed;
+    int gate_ok = 1;
+    int txn_ok = 0;
+    xmp_status ret;
+    size_t need;
+    size_t plen = 0;
+    void *dst;
+
+    memset(&rq, 0, sizeof rq);
+    memset(&out, 0, sizeof out);
+    memset(&removed, 0, sizeof removed);
+    if (!req || !tx || !resp || req->op != XMP_ASYNC_OP_WRITE ||
+        !req->payload || req->payload_len == 0 ||
+        req->payload_len > MDG_ASYNC_MUC_SWEEP_REQUEST_CAP) {
+        set_err(err, XMP_INVALID_ARGUMENT);
+        return XMP_INVALID_ARGUMENT;
+    }
+    if (mdg_muc_sweep_request_unpack(req->payload, req->payload_len,
+                                     &rq) != 0) {
+        set_err(err, XMP_INVALID_ARGUMENT);
+        return XMP_INVALID_ARGUMENT;
+    }
+    store = mdg_async_store((mdg_async *)exec_ctx);
+    if (!store) {
+        set_err(err, XMP_UNAVAILABLE);
+        return XMP_UNAVAILABLE;
+    }
+#ifdef MDG_TEST_HOOKS
+    if (mdg_async_test_gate_op("muc_sweep") != 0) {
+        gate_ok = 0;
+        set_err(err, XMP_UNAVAILABLE);
+    }
+#endif
+    out.outcome = MDG_MUC_OP_STORE_FAILURE;
+    if (gate_ok &&
+        mdg_muc_sweep_txn(tx, rq.now_ms, &removed, err) == 0) {
+        out.outcome = MDG_MUC_OP_OK;
+        out.removed_count = removed.count > (size_t)UINT32_MAX
+                                ? UINT32_MAX
+                                : (uint32_t)removed.count;
+        txn_ok = 1;
+    }
+    xmp_string_list_free(&removed);
+    if (txn_ok) {
+        ret = XMP_OK;
+    } else {
+        out.outcome = MDG_MUC_OP_STORE_FAILURE;
+        out.removed_count = 0;
+        set_err(err, XMP_UNAVAILABLE);
+        ret = XMP_UNAVAILABLE;
+    }
+    need = mdg_muc_sweep_response_size(&out);
+    if (need == 0 || need > req->response_cap ||
+        need > MDG_ASYNC_MUC_SWEEP_RESPONSE_CAP) {
+        set_err(err, XMP_UNAVAILABLE);
+        return XMP_UNAVAILABLE;
+    }
+    dst = xmp_async_response_alloc_payload(resp, need);
+    if (!dst) {
+        set_err(err, XMP_NO_MEMORY);
+        return XMP_NO_MEMORY;
+    }
+    if (mdg_muc_sweep_response_pack(dst, need, &out, &plen) != 0 ||
+        plen != need) {
+        set_err(err, XMP_UNAVAILABLE);
+        return XMP_UNAVAILABLE;
+    }
+    return ret;
+}
+
+static int sweep_continue(mdg_async *a, const mdg_async_pending_view *p,
+                          xmp_status status, const xmp_error *err,
+                          const void *payload, size_t len,
+                          int reply_allowed)
+{
+    mdg_muc_sweep_ctx *ctx = (mdg_muc_sweep_ctx *)p->op_ctx;
+    mdg_muc_sweep_response resp;
+    mdg_muc *m;
+    mdg_out out;
+    int decoded = 0;
+
+    (void)err;
+    (void)reply_allowed;
+    memset(&resp, 0, sizeof resp);
+    if (payload && len > 0 &&
+        mdg_muc_sweep_response_unpack(payload, len, &resp) == 0)
+        decoded = 1;
+    if (!ctx)
+        return 0;
+    if (status != XMP_OK || !decoded ||
+        resp.outcome != MDG_MUC_OP_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "async muc sweep failed (status %d outcome %d)",
+                (int)status, decoded ? (int)resp.outcome : -1);
+        return 0;
+    }
+    m = mdg_async_muc(a);
+    if (!m) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "async muc sweep failed: muc state unavailable");
+        return 0;
+    }
+    memset(&out, 0, sizeof out);
+    if (mdg_muc_sweep_apply_async(m, ctx->now_ms, ctx->candidates,
+                                  ctx->candidate_count, &out) != 0)
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc sweep apply failed");
+    if (out.count > 0)
+        mdg_async_deliver_out(a, &out);
+    mdg_out_free(&out);
+    mdg_log(MDG_LOG_DEBUG, MDG_MUC_ASYNC_COMPONENT,
+            "async muc sweep applied %u candidate(s), %u removed",
+            (unsigned)ctx->candidate_count,
+            (unsigned)resp.removed_count);
+    return 0;
+}
+
+const mdg_async_op_desc mdg_async_desc_muc_sweep = {
+    .kind = MDG_ASYNC_KIND_MUC_SWEEP,
+    .service_op = XMP_ASYNC_OP_WRITE,
+    .timeout_enabled = 0,
+    .request_cap = MDG_ASYNC_MUC_SWEEP_REQUEST_CAP,
+    .response_cap = MDG_ASYNC_MUC_SWEEP_RESPONSE_CAP,
+    .exec = sweep_exec,
+    .continue_completion = sweep_continue,
+    .on_timeout = NULL
+};
+
+int mdg_muc_async_sweep(mdg_async *a, mdg_muc *m, int64_t now_ms,
+                        int *submitted)
+{
+    mdg_muc_sweep_request req;
+    mdg_muc_sweep_ctx *ctx = NULL;
+    mdg_muc_sweep_candidate *candidates = NULL;
+    uint32_t candidate_count = 0;
+    mdg_async_key key;
+    unsigned char *payload = NULL;
+    size_t need;
+    size_t plen = 0;
+    mdg_async_submit_rc rc;
+
+    if (submitted)
+        *submitted = 0;
+    if (!a || !m || !submitted)
+        return 0;
+    if (!m->enabled)
+        return 0;
+    if (now_ms < 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc sweep failed: negative sweep time");
+        return 0;
+    }
+    if (mdg_muc_sweep_snapshot(m, now_ms, &candidates,
+                               &candidate_count) != 0) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc sweep failed: candidate snapshot");
+        return 0;
+    }
+    memset(&req, 0, sizeof req);
+    req.now_ms = now_ms;
+    need = mdg_muc_sweep_request_size(&req);
+    if (need == 0 || need > MDG_ASYNC_MUC_SWEEP_REQUEST_CAP) {
+        free(candidates);
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc sweep failed: request size");
+        return 0;
+    }
+    payload = (unsigned char *)malloc(need);
+    if (!payload) {
+        free(candidates);
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc sweep failed: request allocation");
+        return 0;
+    }
+    if (mdg_muc_sweep_request_pack(payload, need, &req, &plen) != 0 ||
+        plen != need) {
+        free(payload);
+        free(candidates);
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc sweep failed: request pack");
+        return 0;
+    }
+    ctx = (mdg_muc_sweep_ctx *)calloc(1, sizeof *ctx);
+    if (!ctx) {
+        free(payload);
+        free(candidates);
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc sweep failed: context allocation");
+        return 0;
+    }
+    ctx->now_ms = now_ms;
+    ctx->candidates = candidates;
+    ctx->candidate_count = candidate_count;
+    memset(&key, 0, sizeof key);
+    key.kind = MDG_ASYNC_KEY_GLOBAL;
+    key.len = 0;
+    rc = mdg_async_submit_write(
+        a, MDG_ASYNC_KIND_MUC_SWEEP, MDG_MUC_SWEEP_CONN, 0,
+        "muc-sweep@localhost", "muc-sweep@localhost/sweep", NULL, &key, 1u,
+        ctx, free_sweep_ctx, payload, need);
+    free(payload);
+    if (rc != MDG_ASYNC_SUBMIT_OK) {
+        mdg_log(MDG_LOG_ERROR, MDG_MUC_ASYNC_COMPONENT,
+                "muc sweep async submit failed (status %d)", (int)rc);
+        free_sweep_ctx(ctx);
+        return 0;
+    }
+    *submitted = 1;
+    return 1;
+}
+
 
 /* ---- worker-mode IQ wrapper -------------------------------------------- */
 

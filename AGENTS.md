@@ -72,16 +72,18 @@ and `regionq` are linked PRIVATE.
   `mdg_state_owner_queue_out` with per-worker FIFO pending queues that retry
   on every loop iteration/bounded timeout and never drop slices on a full
   worker ring, connection-ownership table routing opaque conn-id tokens to
-  workers/users; MUC locked-room sweep runs on the state-owner tick with
-  outputs through frozen delivery batches and worker-local socket timers stay
-  on workers), `mdg_async.[ch]`, `mdg_async_ops.h`, `mdg_async_wire.[ch]`,
+  workers/users; MUC locked-room sweep is submitted from the state-owner tick
+  only when no async write is pending and the write gate has no queued
+  actions (otherwise skipped/rescheduled), with outputs through frozen
+  delivery batches and worker-local socket timers staying on workers; direct
+  `workers=1` timer sweep stays synchronous), `mdg_async.[ch]`, `mdg_async_ops.h`, `mdg_async_wire.[ch]`,
   `mdg_roster_async.[ch]` (Phase 4.2/4.3 Task 1 state-owner async DB service
   glue: borrowed persistence handle + one xmp_async service/consumer in
   worker/mailbox mode only, reader_threads=1, completion wake = xp_io_wake on
   the state-owner loop; generic op-descriptor framework `mdg_async_ops.h`
   defines `mdg_async_kind` (including `MUC_CONFIG`/`MUC_ARCHIVE`/`MUC_LEAVE_BG`/
   `MUC_SWEEP` kinds; `MUC_CONFIG` registered in M2, `MUC_ARCHIVE` and
-  `MUC_LEAVE_BG` in M3; `MUC_SWEEP` later), ordering keys
+  `MUC_LEAVE_BG` in M3, `MUC_SWEEP` in M5), ordering keys
   `mdg_async_key` (`GLOBAL`/`ACCOUNT`/`ROOM`/`ARCHIVE`, max 4; account/room
   exact value match, zero-length `ARCHIVE` matches only `ARCHIVE`, global or
   zero-key write blocks all), `mdg_async_pending_view` (token, kind, conn,
@@ -206,7 +208,9 @@ and `regionq` are linked PRIVATE.
   `mdg_muc_activate_txn`, `mdg_muc_reconfigure_txn` single-tx configure +
   conditional destroy, `mdg_muc_destroy_txn`, `mdg_muc_admin_aff_txn`,
   `mdg_muc_leave_destroy_txn`, `mdg_muc_groupchat_archive_txn`,
-  `mdg_muc_subject_archive_txn`, `mdg_muc_sweep_txn`; M4 adds test-hook
+  `mdg_muc_subject_archive_txn`, `mdg_muc_sweep_txn`, plus M5
+  `mdg_muc_sweep_snapshot`/`mdg_muc_sweep_apply_async` candidate snapshot and
+  generation-guarded RAM-only apply for async completion; M4 adds test-hook
   rollback phase control to `mdg_muc_groupchat_archive_txn`) plus shared groupchat
   base/parse/blob builders; reconfigure combines config and final-empty/victim-
   empty destroy in one transaction so failure rolls back with no RAM/output
@@ -215,7 +219,7 @@ and `regionq` are linked PRIVATE.
   `mdg_muc_test_bump_room_gen`/`mdg_muc_test_room_lock_deadline`;
   `mdg_muc_session_room_keys` emits deduped occupied `ROOM` keys for a session
   and returns `SIZE_MAX` on cap overflow for GLOBAL collapse),
-  `mdg_muc_async.[ch]` (Phase 4.3 M2–M4 MUC async writes: `mdg_async_desc_muc_config`
+  `mdg_muc_async.[ch]` (Phase 4.3 M2–M5 MUC async writes: `mdg_async_desc_muc_config`
   with bounded mdg_muc_cfg_request/response codecs for `ACTIVATE`,
   `RECONFIGURE`, `OWNER_DESTROY`, `CANCEL_DESTROY`, `ADMIN_AFF`, `ADMIN_ROLE`,
   `JOIN_CREATE` and `CLIENT_LEAVE` including admin item arrays/config/destroy
@@ -225,10 +229,14 @@ and `regionq` are linked PRIVATE.
   ts/body/base-blob/distinct-bares` request and `outcome/room_uid/leaf-count/
   leaf-bare+uid map` response, bounded caps, `muc_archive` gate selector);
   timeout-disabled `mdg_async_desc_muc_leave_bg` for active-empty leave and
-  detached join-create compensation; exec runs shared MUC txn helpers on the
+  detached join-create compensation; M5 adds timeout-disabled global-key
+  `mdg_async_desc_muc_sweep` (`muc_sweep` gate, bounded request/response
+  header codecs, exec `mdg_muc_sweep_txn`, commit-only continuation emitting
+  destroy presences/dropping only matching live expired candidates, wrapper
+  `mdg_muc_async_sweep` with candidate `op_ctx` snapshot); exec runs shared MUC txn helpers on the
   writer (`muc_join`/`muc_leave`/`muc_config`/`muc_owner_destroy`/
-  `muc_cancel_destroy`/`muc_admin`/`muc_subject`/`muc_archive`/`muc_leave_bg`
-  gate selectors), single-tx Q2 reconfigure destroy, single-tx subject+room
+  `muc_cancel_destroy`/`muc_admin`/`muc_subject`/`muc_archive`/`muc_leave_bg`/
+  `muc_sweep` gate selectors), single-tx Q2 reconfigure destroy, single-tx subject+room
   archive row and single-tx groupchat room row + per-distinct-bare user mirror
   rows with committed room/leaf UIDs (including test-hook rollback phases);
   M3/M4 state-owner helpers in `mdg_muc.[ch]` (`mdg_muc_prepare_presence`,
@@ -405,7 +413,14 @@ and `regionq` are linked PRIVATE.
   `mdg_async_writes_it` adds `muc_archive` commit-before-emit with room+MAM
   barrier and three-client mirror fanout, rollback, two-connection ordering,
   timeout-late, closed-sender cleanup and direct `workers=1` groupchat
-  regression; `mdg_async_writes_it` covers roster set commit-before-emit, gate
+  regression. M5 MUC unit tests cover sweep request/response codec
+  roundtrip/bounds/corrupt, sync-vs-async expired-locked/active/unexpired/
+  DB-only parity and output ordering, held-gate commit-only with timeout
+  expiry disabled, rollback/retry, stale generation, duplicate/unknown
+  completion and op_ctx free-once; mailbox `mdg_async_writes_it` adds sweep
+  skipped while another MUC write is pending, held-sweep past timeout with no
+  error, commit destroy and rollback/retry; `mdg_worker_sweep_it` asserts the
+  async sweep path completes; `mdg_async_writes_it` covers roster set commit-before-emit, gate
   rollback + budget error/no push, timeout once + late push to second resource,
   closed/superseded suppression, remove ordered behind pending set, presence
   subscription commit-before-emit/rollback-budget/cross-connection dependency/

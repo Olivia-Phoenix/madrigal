@@ -2326,28 +2326,20 @@ static void mdg_server_worker_tick(void *ctx, mdg_state_owner *owner)
         srv->worker_next_muc_sweep_ms =
             now + mdg_server_worker_muc_interval_ms();
     if (now >= srv->worker_next_muc_sweep_ms) {
-        if (srv->write_gate &&
-            mdg_write_gate_blocked(srv->write_gate, NULL, 0)) {
-            /* Skip/reschedule the sweep while an async write gate holds
-             * state; the next interval retries it. */
-            srv->worker_next_muc_sweep_ms =
-                now + mdg_server_worker_muc_interval_ms();
-        } else {
-            mdg_out out;
+        /*
+         * Submit only when no write is pending and the gate has no queued
+         * actions; GLOBAL sweep key then defers later events until completion.
+         * Never fall back to a synchronous sweep on the state owner.
+         */
+        if (srv->async && mdg_async_writes_pending(srv->async) == 0 &&
+            (!srv->write_gate || mdg_write_gate_count(srv->write_gate) == 0)) {
+            int submitted = 0;
 
-            memset(&out, 0, sizeof out);
-            if (mdg_muc_sweep(&srv->muc, (int64_t)xp_wall_ms(), &out) == 0) {
-                if (out.count > 0)
-                    (void)mdg_state_owner_queue_out_routed(srv->state_owner,
-                                                           &out);
-            } else {
-                mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
-                        "muc sweep failed");
-            }
-            mdg_out_free(&out);
-            srv->worker_next_muc_sweep_ms =
-                now + mdg_server_worker_muc_interval_ms();
+            (void)mdg_muc_async_sweep(srv->async, &srv->muc,
+                                      (int64_t)xp_wall_ms(), &submitted);
         }
+        srv->worker_next_muc_sweep_ms =
+            now + mdg_server_worker_muc_interval_ms();
     }
     remaining = srv->worker_next_muc_sweep_ms > now
                     ? srv->worker_next_muc_sweep_ms - now

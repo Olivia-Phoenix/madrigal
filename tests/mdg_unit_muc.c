@@ -10709,6 +10709,548 @@ static void test_async_muc_groupchat_continuation_edges(void)
 }
 
 
+/* ---- M5 async MUC sweep codec tests ------------------------------------ */
+
+static void test_async_muc_sweep_codec_roundtrip(void)
+{
+    mdg_muc_sweep_request req;
+    mdg_muc_sweep_response resp;
+    unsigned char buf[MDG_ASYNC_MUC_SWEEP_REQUEST_CAP];
+    size_t need;
+    size_t packed = 0;
+
+    memset(&req, 0, sizeof req);
+    req.now_ms = 123456789;
+    need = mdg_muc_sweep_request_size(&req);
+    CHECK(need > 0 && need <= MDG_ASYNC_MUC_SWEEP_REQUEST_CAP);
+    CHECK(mdg_muc_sweep_request_pack(buf, need, &req, &packed) == 0 &&
+          packed == need);
+    {
+        mdg_muc_sweep_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_request_unpack(buf, need, &ur) == 0);
+        CHECK(ur.now_ms == req.now_ms);
+    }
+    req.now_ms = 0;
+    need = mdg_muc_sweep_request_size(&req);
+    CHECK(need > 0);
+    CHECK(mdg_muc_sweep_request_pack(buf, need, &req, &packed) == 0);
+    {
+        mdg_muc_sweep_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_request_unpack(buf, need, &ur) == 0);
+        CHECK(ur.now_ms == 0);
+    }
+    req.now_ms = INT64_MAX;
+    need = mdg_muc_sweep_request_size(&req);
+    CHECK(need > 0);
+    CHECK(mdg_muc_sweep_request_pack(buf, need, &req, &packed) == 0);
+    {
+        mdg_muc_sweep_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_request_unpack(buf, need, &ur) == 0);
+        CHECK(ur.now_ms == INT64_MAX);
+    }
+    req.now_ms = -1;
+    CHECK(mdg_muc_sweep_request_size(&req) == 0);
+
+    memset(&resp, 0, sizeof resp);
+    resp.outcome = MDG_MUC_OP_OK;
+    resp.removed_count = 0;
+    need = mdg_muc_sweep_response_size(&resp);
+    CHECK(need > 0 && need <= MDG_ASYNC_MUC_SWEEP_RESPONSE_CAP);
+    CHECK(mdg_muc_sweep_response_pack(buf, need, &resp, &packed) == 0 &&
+          packed == need);
+    {
+        mdg_muc_sweep_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_response_unpack(buf, need, &ur) == 0);
+        CHECK(ur.outcome == MDG_MUC_OP_OK && ur.removed_count == 0);
+    }
+    resp.removed_count = 7;
+    need = mdg_muc_sweep_response_size(&resp);
+    CHECK(need > 0);
+    CHECK(mdg_muc_sweep_response_pack(buf, need, &resp, &packed) == 0);
+    {
+        mdg_muc_sweep_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_response_unpack(buf, need, &ur) == 0);
+        CHECK(ur.outcome == MDG_MUC_OP_OK && ur.removed_count == 7);
+    }
+    resp.removed_count = UINT32_MAX;
+    CHECK(mdg_muc_sweep_response_size(&resp) > 0);
+    resp.outcome = MDG_MUC_OP_STORE_FAILURE;
+    resp.removed_count = 0;
+    need = mdg_muc_sweep_response_size(&resp);
+    CHECK(need > 0);
+    CHECK(mdg_muc_sweep_response_pack(buf, need, &resp, &packed) == 0);
+    {
+        mdg_muc_sweep_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_response_unpack(buf, need, &ur) == 0);
+        CHECK(ur.outcome == MDG_MUC_OP_STORE_FAILURE &&
+              ur.removed_count == 0);
+    }
+    resp.removed_count = 1;
+    CHECK(mdg_muc_sweep_response_size(&resp) == 0);
+    resp.outcome = (mdg_muc_outcome)99;
+    resp.removed_count = 0;
+    CHECK(mdg_muc_sweep_response_size(&resp) == 0);
+}
+
+static void test_async_muc_sweep_codec_corrupt(void)
+{
+    mdg_muc_sweep_request req;
+    mdg_muc_sweep_response resp;
+    unsigned char buf[MDG_ASYNC_MUC_SWEEP_REQUEST_CAP + 2u];
+    unsigned char tmp[MDG_ASYNC_MUC_SWEEP_REQUEST_CAP + 2u];
+    size_t need;
+    size_t packed = 0;
+    size_t i;
+    uint32_t v;
+
+    memset(&req, 0, sizeof req);
+    req.now_ms = 987654321;
+    need = mdg_muc_sweep_request_size(&req);
+    CHECK(need > 0);
+    CHECK(mdg_muc_sweep_request_pack(buf, need, &req, &packed) == 0);
+    for (i = 0; i < need; i++) {
+        mdg_muc_sweep_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_request_unpack(buf, i, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    tmp[need] = 0;
+    {
+        mdg_muc_sweep_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_request_unpack(tmp, need + 1, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 2;
+    memcpy(tmp, &v, sizeof v);
+    {
+        mdg_muc_sweep_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_request_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 1;
+    memcpy(tmp + 4, &v, sizeof v);
+    {
+        mdg_muc_sweep_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_request_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    memset(tmp + 8, 0xff, 8);
+    {
+        mdg_muc_sweep_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_request_unpack(tmp, need, &ur) != 0);
+    }
+    memset(buf, 0, MDG_ASYNC_MUC_SWEEP_REQUEST_CAP + 1u);
+    {
+        mdg_muc_sweep_request ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_request_unpack(
+                  buf, MDG_ASYNC_MUC_SWEEP_REQUEST_CAP + 1u, &ur) != 0);
+    }
+
+    memset(&resp, 0, sizeof resp);
+    resp.outcome = MDG_MUC_OP_OK;
+    resp.removed_count = 3;
+    need = mdg_muc_sweep_response_size(&resp);
+    CHECK(need > 0);
+    CHECK(mdg_muc_sweep_response_pack(buf, need, &resp, &packed) == 0);
+    for (i = 0; i < need; i++) {
+        mdg_muc_sweep_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_response_unpack(buf, i, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    tmp[need] = 0;
+    {
+        mdg_muc_sweep_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_response_unpack(tmp, need + 1, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 2;
+    memcpy(tmp, &v, sizeof v);
+    {
+        mdg_muc_sweep_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_response_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 99;
+    memcpy(tmp + 4, &v, sizeof v);
+    {
+        mdg_muc_sweep_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_response_unpack(tmp, need, &ur) != 0);
+    }
+    memcpy(tmp, buf, need);
+    v = 1;
+    memcpy(tmp + 12, &v, sizeof v);
+    {
+        mdg_muc_sweep_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_response_unpack(tmp, need, &ur) != 0);
+    }
+    memset(&resp, 0, sizeof resp);
+    resp.outcome = MDG_MUC_OP_STORE_FAILURE;
+    resp.removed_count = 0;
+    need = mdg_muc_sweep_response_size(&resp);
+    CHECK(need > 0);
+    CHECK(mdg_muc_sweep_response_pack(buf, need, &resp, &packed) == 0);
+    memcpy(tmp, buf, need);
+    v = 1;
+    memcpy(tmp + 8, &v, sizeof v);
+    {
+        mdg_muc_sweep_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_response_unpack(tmp, need, &ur) != 0);
+    }
+    memset(buf, 0, MDG_ASYNC_MUC_SWEEP_RESPONSE_CAP + 1u);
+    {
+        mdg_muc_sweep_response ur;
+
+        memset(&ur, 0, sizeof ur);
+        CHECK(mdg_muc_sweep_response_unpack(
+                  buf, MDG_ASYNC_MUC_SWEEP_RESPONSE_CAP + 1u, &ur) != 0);
+    }
+}
+
+
+/* ---- M5 async MUC sweep parity/continuation tests ---------------------- */
+
+static void m5_set_lock_ms(const char *ms)
+{
+    m3_set_env("MDG_TEST_MUC_LOCK_MS", ms);
+}
+
+static void m5_make_locked(fixture *f, const mdg_session *s, const char *room,
+                           const char *nick)
+{
+    mdg_out out;
+
+    memset(&out, 0, sizeof out);
+    join_ok(f, s, room, nick, &out);
+    drop_out(&out);
+}
+
+static void m5_make_active(fixture *f, const char *room, const char *nick)
+{
+    mdg_out out;
+    char xml[1024];
+
+    join_ok(f, &f->alice_r1, room, nick, &out);
+    drop_out(&out);
+    snprintf(xml, sizeof xml,
+             "<iq type='set' id='act' to='%s'>"
+             "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+             "<x xmlns='jabber:x:data' type='submit'/></query></iq>",
+             room);
+    CHECK(handle_iq(f, &f->alice_r1, xml, &out) == 0);
+    drop_out(&out);
+}
+
+static void m5_setup_sweep_fixture(fixture *f, const char *zroom,
+                                   const char *aroom, const char *active,
+                                   const char *unexpired, const char *dbonly)
+{
+    int64_t now = (int64_t)xp_wall_ms();
+
+    m5_set_lock_ms("100");
+    m5_make_locked(f, &f->alice_r1, zroom, "n1");
+    m5_make_locked(f, &f->bob_r1, aroom, "n2");
+    m5_set_lock_ms("600000");
+    m5_make_locked(f, &f->alice_r1, unexpired, "u1");
+    m5_make_active(f, active, "a1");
+    CHECK(seed_room_raw(f->store, dbonly, "alice@example.test", now - 1000,
+                        100, NULL, 0, 0) == 0);
+    m5_set_lock_ms(NULL);
+}
+
+static void test_async_muc_sweep_txn_parity(void)
+{
+    fixture fs;
+    fixture fa;
+    muc_capture cs;
+    muc_capture ca;
+    muc_async_env ea;
+    mdg_out out;
+    const char *zroom = "zsweep@conference.example.test";
+    const char *aroom = "asweep@conference.example.test";
+    const char *active = "active@conference.example.test";
+    const char *unexpired = "fresh@conference.example.test";
+    const char *dbonly = "dbsweep@conference.example.test";
+    int64_t future;
+    int submitted = 0;
+    bool found = true;
+
+    memset(&fs, 0, sizeof fs);
+    memset(&fa, 0, sizeof fa);
+    memset(&cs, 0, sizeof cs);
+    memset(&ca, 0, sizeof ca);
+    memset(&ea, 0, sizeof ea);
+    if (fixture_init(&fs) != 0 || fixture_init(&fa) != 0)
+        return;
+    m5_setup_sweep_fixture(&fs, zroom, aroom, active, unexpired, dbonly);
+    m5_setup_sweep_fixture(&fa, zroom, aroom, active, unexpired, dbonly);
+    future = (int64_t)xp_wall_ms() + 200000;
+    CHECK(env_init(&ea, &fa, &ca) == 0);
+    memset(&out, 0, sizeof out);
+    CHECK(mdg_muc_sweep(&fs.muc, future, &out) == 0);
+    cap_append(&fs, &cs, &out);
+    drop_out(&out);
+    CHECK(cs.count == 2);
+    if (cs.count == 2) {
+        CHECK_STR(cs.items[0].label, "bob");
+        CHECK_STR(cs.items[1].label, "alice");
+    }
+    ea.cap = &ca;
+    CHECK(mdg_muc_async_sweep(ea.a, &fa.muc, future, &submitted) == 1);
+    CHECK(submitted == 1);
+    env_pump_done(&ea, 5000);
+    CHECK(ca.count == 2);
+    CHECK(cap_equal(&cs, &ca));
+    if (ca.count == 2) {
+        CHECK_STR(ca.items[0].label, "bob");
+        CHECK_STR(ca.items[1].label, "alice");
+        CHECK(cap_bytes_contains(&ca, 0, "unavailable"));
+        CHECK(cap_bytes_contains(&ca, 1, "unavailable"));
+    }
+    CHECK(mdg_muc_room_exists(&fs.muc, zroom) == 0);
+    CHECK(mdg_muc_room_exists(&fa.muc, zroom) == 0);
+    CHECK(mdg_muc_room_exists(&fs.muc, aroom) == 0);
+    CHECK(mdg_muc_room_exists(&fa.muc, aroom) == 0);
+    CHECK(mdg_muc_room_exists(&fa.muc, active) == 1);
+    CHECK(mdg_muc_room_exists(&fa.muc, unexpired) == 1);
+    CHECK(mdg_muc_occupant_count(&fa.muc, active) == 1);
+    CHECK(mdg_muc_occupant_count(&fa.muc, unexpired) == 1);
+    CHECK(store_room_exists(fs.store, dbonly, &found) == 0 && !found);
+    found = true;
+    CHECK(store_room_exists(fa.store, dbonly, &found) == 0 && !found);
+    found = true;
+    CHECK(store_room_exists(fa.store, zroom, &found) == 0 && !found);
+    found = true;
+    CHECK(store_room_exists(fa.store, aroom, &found) == 0 && !found);
+    CHECK(store_room_exists(fa.store, active, &found) == 0 && found);
+    CHECK(store_room_exists(fa.store, unexpired, &found) == 0 && found);
+    cap_reset(&cs);
+    cap_reset(&ca);
+    env_destroy(&ea);
+    fixture_destroy(&fs);
+    fixture_destroy(&fa);
+}
+
+static int g_m5_ctx_free_count;
+
+static void m5_free_sweep_ctx(void *vp)
+{
+    mdg_muc_sweep_ctx *ctx = (mdg_muc_sweep_ctx *)vp;
+
+    if (!ctx)
+        return;
+    g_m5_ctx_free_count++;
+    free(ctx->candidates);
+    free(ctx);
+}
+
+static void test_async_muc_sweep_continuation_commit_only(void)
+{
+    fixture f;
+    muc_capture cap;
+    muc_async_env e;
+    char gate[1024];
+    const char *room = "gsweep@conference.example.test";
+    const char *room2 = "gsweep2@conference.example.test";
+    const char *room3 = "gsweep3@conference.example.test";
+    const char *room4 = "gsweep4@conference.example.test";
+    int64_t future;
+    int submitted = 0;
+    bool found = true;
+
+    memset(&f, 0, sizeof f);
+    memset(&cap, 0, sizeof cap);
+    memset(&e, 0, sizeof e);
+    gate[0] = '\0';
+    if (fixture_init(&f) != 0)
+        return;
+    m5_set_lock_ms("100");
+    m5_make_locked(&f, &f.alice_r1, room, "n1");
+    m5_set_lock_ms(NULL);
+    future = (int64_t)xp_wall_ms() + 100000;
+    if (env_init(&e, &f, &cap) != 0) {
+        fixture_destroy(&f);
+        return;
+    }
+
+    /* Held sweep: no RAM drop/presence until release; no timeout expiry. */
+    m3_gate_init(&f, gate, sizeof gate, "muc_sweep");
+    CHECK(mdg_muc_async_sweep(e.a, &f.muc, future, &submitted) == 1);
+    CHECK(submitted == 1);
+    CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+    CHECK(cap.count == 0);
+    CHECK(mdg_muc_room_exists(&f.muc, room) == 1);
+    CHECK(mdg_async_writes_pending(e.a) == 1);
+    mdg_async_test_expire_pending(e.a);
+    mdg_async_poll(e.a);
+    CHECK(cap.count == 0);
+    CHECK(mdg_muc_room_exists(&f.muc, room) == 1);
+    CHECK(mdg_async_writes_pending(e.a) == 1);
+    CHECK(m3_gate_write(gate, "release") == 0);
+    env_pump_done(&e, 5000);
+    CHECK(cap.count == 1);
+    if (cap.count == 1) {
+        CHECK_STR(cap.items[0].label, "alice");
+        CHECK(cap_bytes_contains(&cap, 0, "unavailable"));
+        CHECK(cap_bytes_contains(&cap, 0, "destroy"));
+    }
+    CHECK(mdg_muc_room_exists(&f.muc, room) == 0);
+    found = true;
+    CHECK(store_room_exists(f.store, room, &found) == 0 && !found);
+    CHECK(mdg_async_writes_pending(e.a) == 0);
+    m3_gate_clear(gate);
+    cap_reset(&cap);
+
+    /* Gate fail rollback: RAM/DB intact, no output; retry succeeds. */
+    m5_set_lock_ms("100");
+    m5_make_locked(&f, &f.alice_r1, room2, "n2");
+    m5_set_lock_ms(NULL);
+    m3_gate_init(&f, gate, sizeof gate, "muc_sweep");
+    CHECK(m3_gate_write(gate, "release") == 0);
+    CHECK(m3_gate_write(gate, "fail") == 0);
+    CHECK(mdg_muc_async_sweep(e.a, &f.muc, future, &submitted) == 1);
+    CHECK(submitted == 1);
+    env_pump_done(&e, 5000);
+    CHECK(cap.count == 0);
+    CHECK(mdg_muc_room_exists(&f.muc, room2) == 1);
+    CHECK(store_room_exists(f.store, room2, &found) == 0 && found);
+    CHECK(mdg_async_writes_pending(e.a) == 0);
+    m3_gate_clear(gate);
+    CHECK(mdg_muc_async_sweep(e.a, &f.muc, future, &submitted) == 1);
+    CHECK(submitted == 1);
+    env_pump_done(&e, 5000);
+    CHECK(cap.count == 1);
+    CHECK(mdg_muc_room_exists(&f.muc, room2) == 0);
+    found = true;
+    CHECK(store_room_exists(f.store, room2, &found) == 0 && !found);
+    cap_reset(&cap);
+
+    /* Stale generation candidate is skipped: no RAM drop or output. */
+    m5_set_lock_ms("100");
+    m5_make_locked(&f, &f.alice_r1, room3, "n3");
+    m5_set_lock_ms(NULL);
+    m3_gate_init(&f, gate, sizeof gate, "muc_sweep");
+    CHECK(mdg_muc_async_sweep(e.a, &f.muc, future, &submitted) == 1);
+    CHECK(submitted == 1);
+    CHECK(m3_wait_gate(&e, gate, "reached", 3000) == 1);
+    CHECK(mdg_muc_test_bump_room_gen(&f.muc, room3) == 0);
+    CHECK(m3_gate_write(gate, "release") == 0);
+    env_pump_done(&e, 5000);
+    CHECK(cap.count == 0);
+    CHECK(mdg_muc_room_exists(&f.muc, room3) == 1);
+    found = true;
+    CHECK(store_room_exists(f.store, room3, &found) == 0 && !found);
+    m3_gate_clear(gate);
+    cap_reset(&cap);
+
+    /* Synthetic duplicate completion applies once; op_ctx freed once. */
+    m5_set_lock_ms("100");
+    m5_make_locked(&f, &f.alice_r1, room4, "n4");
+    m5_set_lock_ms(NULL);
+    {
+        mdg_muc_sweep_ctx *ctx =
+            (mdg_muc_sweep_ctx *)calloc(1, sizeof *ctx);
+        mdg_muc_sweep_response resp;
+        unsigned char *payload;
+        size_t plen;
+        size_t packed = 0;
+        uint64_t token;
+
+        CHECK(ctx != NULL);
+        if (ctx) {
+            ctx->now_ms = future;
+            ctx->candidate_count = 1;
+            ctx->candidates = (mdg_muc_sweep_candidate *)calloc(
+                1, sizeof *ctx->candidates);
+            CHECK(ctx->candidates != NULL);
+            if (ctx->candidates) {
+                snprintf(ctx->candidates[0].bare,
+                         sizeof ctx->candidates[0].bare, "%s", room4);
+                ctx->candidates[0].gen =
+                    mdg_muc_test_room_gen(&f.muc, room4);
+            }
+            memset(&resp, 0, sizeof resp);
+            resp.outcome = MDG_MUC_OP_OK;
+            resp.removed_count = 1;
+            plen = mdg_muc_sweep_response_size(&resp);
+            CHECK(plen > 0);
+            payload = (unsigned char *)malloc(plen);
+            CHECK(payload != NULL);
+            if (payload) {
+                CHECK(mdg_muc_sweep_response_pack(payload, plen, &resp,
+                                                  &packed) == 0 &&
+                      packed == plen);
+                g_m5_ctx_free_count = 0;
+                cap_reset(&cap);
+                e.cap = &cap;
+                e.conn_current = 1;
+                e.current = &f.alice_r1;
+                token = mdg_async_test_add_pending(
+                    e.a, &mdg_async_desc_muc_sweep,
+                    (mdg_conn_id)(uintptr_t)f.alice_r1.conn,
+                    f.alice_r1.serial, f.alice_r1.bare, f.alice_r1.full,
+                    NULL, NULL, 0, ctx, m5_free_sweep_ctx);
+                CHECK(token != 0);
+                mdg_async_test_complete(e.a, token, XMP_OK, NULL, payload,
+                                        plen);
+                CHECK(cap.count == 1);
+                CHECK(g_m5_ctx_free_count == 1);
+                CHECK(mdg_muc_room_exists(&f.muc, room4) == 0);
+                mdg_async_test_complete(e.a, token, XMP_OK, NULL, payload,
+                                        plen);
+                CHECK(cap.count == 1);
+                CHECK(g_m5_ctx_free_count == 1);
+                mdg_async_test_complete(e.a, token + 12345u, XMP_OK, NULL,
+                                        payload, plen);
+                CHECK(cap.count == 1);
+                CHECK(g_m5_ctx_free_count == 1);
+                free(payload);
+            } else {
+                free(ctx->candidates);
+                free(ctx);
+            }
+        }
+    }
+    cap_reset(&cap);
+    env_destroy(&e);
+    fixture_destroy(&f);
+}
+
+
 int main(void)
 {
     if (xp_io_global_init() != 0) {
@@ -10737,6 +11279,10 @@ int main(void)
     test_async_muc_groupchat_txn_and_fanout_parity();
     test_async_muc_groupchat_rollback_hook();
     test_async_muc_groupchat_continuation_edges();
+    test_async_muc_sweep_codec_roundtrip();
+    test_async_muc_sweep_codec_corrupt();
+    test_async_muc_sweep_txn_parity();
+    test_async_muc_sweep_continuation_commit_only();
     test_room_view_and_visit();
     test_target_classification();
     test_restore_and_sweep();
