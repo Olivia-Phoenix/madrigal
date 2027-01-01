@@ -110,7 +110,7 @@ and `regionq` are linked PRIVATE.
   keys); `mdg_async_writes_pending` and `mdg_async_keys_blocked` feed the Task
   2 write gate; `MDG_TEST_HOOKS`-only `mdg_async_test_fail_next_submit(count)`
   forces the next submit(s) to fail without creating pending entries, and the
-  M7 sync-write tripwire (`MDG_NOTE_SYNC_WRITE()` no-op in production,
+  Phase 4.3 sync-write tripwire (`MDG_NOTE_SYNC_WRITE()` no-op in production,
   `mdg_async_test_note_sync_write/count/reset` in test builds) counts
   synchronous handler `xmp_write_begin` sites (MUC via `muc_sync_write_begin`
   wrappers; presence/roster/message/MAM inline wrappers; MUC startup restore is
@@ -135,12 +135,12 @@ and `regionq` are linked PRIVATE.
   still pushed; timeout/detach/duplicate handling); bounded per-connection
   deferred-stanza FIFO (64 stanzas / 512 KiB) preserves exact per-connection
   response order; shutdown/destroy drops pending/deferred state and frees
-  op_ctx without emitting replies. Production worker mode submits roster get
-  reads, MAM prefs set writes, valid non-remove roster set writes, presence
-  subscription/denied-probe writes and valid roster remove sets (remove via
-  `mdg_roster_async_remove` after `mdg_roster_parse_remove_set`), message
-  archive and async offline-take writes; remaining write handlers are still
-  sync until their tasks),
+  op_ctx without emitting replies. Production worker mode submits all
+  persistence writes through async descriptors (MAM prefs set, non-remove
+  roster set, presence subscription/denied-probe and roster remove side
+  effects, message archive, offline take, MUC join/create/leave/config/admin/
+  subject/groupchat archive/sweep and session-end background leave chain) plus
+  roster get reads; direct `workers=1` mode remains synchronous),
   `mdg_mam_async.[ch]` (Phase 4.3 Task 3 MAM prefs set async
   descriptor + bounded mdg_aw codec: 16-byte request/response headers, owner
   JID, sorted/deduped always/never lists <=64 each, response cap
@@ -149,29 +149,34 @@ and `regionq` are linked PRIVATE.
   via shared prefs builders; timeout/late/detached suppression; submit failure
   maps `wait`/`internal-server-error`; state-owner precheck validates/parses
   and measures canonical prefs synchronously without DB before submit with
-  `acct` account key), `mdg_write_gate.[ch]` (Phase 4.3 Task 2 state-owner write-ordering gate:
-  global transitional mode blocks new worker events while
-  `mdg_async_writes_pending() > 0` including expired pending writes; keyed-mode
-  foundation uses `mdg_async_keys_blocked` for account/room/archive keys:
-  `mdg_write_keys_for_stanza` returns sender account + addressed bare
-  account/room (deduped, max 4) plus `ARCHIVE` for MAM IQs with a direct
-  `urn:xmpp:mam:2` `query`/`metadata`/`prefs` child; `mdg_write_keys_for_event`
-  adds occupied-room keys from `mdg_muc_session_room_keys` for close/ready/
-  drain/session-end (`root == NULL`) and non-MUC global unavailable presence,
-  collapsing >4 keys to one `GLOBAL`; `mdg_write_keys_for_bind` returns the
-  unbound `acct` key (`authcid@domain`); worker gate events (stanza/close/
-  ready/drain/bind) use these helpers; bounded FIFO 256 actions / 1 MiB, FIFO-prefix replay stops
-  when an action submits a write; overflow fails closed by returning error,
-  marking offending conn for close after pending writes clear and dropping only
-  that conn's queued actions; action ownership held until replay/drop/destroy
-  via free_action; `mdg_state_owner_take_event_arena()` lets `on_event`
-  transfer a deferred worker arena to the gate without copying. In
-  `mdg_server` worker mode the gate is initialized with global mode on; worker
-  events (bind/stanza/ready/close/drain) defer through the gate while blocked,
-  MUC sweep is skipped/rescheduled safely, completions/timeouts still poll,
-  pending overflows close offending conns via worker close requests, and
-  replay runs when writes clear; direct `workers=1` mode creates no gate and
-  is unchanged), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
+  `acct` account key), `mdg_write_gate.[ch]` (Phase 4.3 keyed state-owner
+  write-ordering gate: `mdg_async_keys_blocked` matches ACCOUNT/ROOM exact
+  values, zero-length ARCHIVE against ARCHIVE, and zero-key/GLOBAL pending
+  writes against every query; `mdg_write_keys_for_stanza` returns sender
+  account + addressed bare account/room (deduped, max 4) plus `ARCHIVE` for
+  MAM IQs with a direct `urn:xmpp:mam:2` `query`/`metadata`/`prefs` child;
+  `mdg_write_keys_for_event` adds occupied-room keys from
+  `mdg_muc_session_room_keys` for close/ready/drain/session-end (`root ==
+  NULL`) and non-MUC global unavailable presence, collapsing >4 keys to one
+  `GLOBAL`; `mdg_write_keys_for_bind` returns the unbound `acct` key
+  (`authcid@domain`); worker gate events (stanza/close/ready/drain/bind) use
+  these helpers; while no action is queued, events with unblocked keys
+  dispatch even while another key's write is pending, but once any action is
+  queued every later action is deferred and replay is strict FIFO-prefix
+  (stopping at the first blocked head and immediately after an action submits
+  a write); bounded FIFO 256 actions / 1 MiB; overflow fails closed by
+  returning error, marking offending conn for close after pending writes clear
+  and dropping only that conn's queued actions; action ownership held until
+  replay/drop/destroy via free_action;
+  `mdg_state_owner_take_event_arena()` lets `on_event` transfer a deferred
+  worker arena to the gate without copying. `mdg_server` worker mode creates
+  the gate without any global mode; blocked CONN_CLOSE early-detaches the
+  async conn and blocked BIND_REQ early-detaches a superseded old conn, while
+  bound close/ready/drain events carry occupied-room keys; MUC sweep is
+  skipped/rescheduled while writes or gate actions are pending, completions/
+  timeouts still poll, pending overflows close offending conns via worker
+  close requests, and replay runs when writes clear. Direct `workers=1` mode
+  creates no gate and is unchanged), `mdg_worker_msg.[ch]` (internal Phase 3 worker wire protocol: arena-allocated
   `mdg_wm` envelopes for `CONN_OPEN`/`CONN_READY`/`STANZA`/`CONN_CLOSE`/`BIND_REQ`/
   `BIND_RESP`/`DELIVERY`/`DRAIN_START`/`STOP` with opaque `uint64_t` connection
   ids, worker index, strict size/offset/count validation, socket-take and
@@ -285,8 +290,11 @@ and `regionq` are linked PRIVATE.
   superseded while keeping shared other-occupant side effects, timeout emits
   mapped presence/message/IQ wait+internal errors once; duplicate late
   completion ignored and op_ctx freed once; server worker MUC presence/message/
-  IQ dispatch branches route through the wrappers, reads/validation fallback
-  sync; direct `workers=1` unchanged),
+  IQ dispatch branches route through the wrappers and only fall back to the
+  sync handler for validation/read-only/RAM-only no-write paths; submit
+  failures always map errors and never call a sync write, and test builds log
+  an error if a worker-mode MUC fallback reaches a synchronous write (covered
+  by the `MDG_TEST_LOG_SYNC_WRITES=1` tripwire); direct `workers=1` unchanged),
   `mdg_presence.[ch]` (RAM-only per-session presence state, RFC 6121 presence
   rules and Appendix A subscription transitions, pending re-delivery, removal
   side effects, directed target list with geometric vector growth and a hashed
@@ -378,7 +386,7 @@ and `regionq` are linked PRIVATE.
   `cmake --build --preset <p>`, `ctest --preset <p> --output-on-failure`; focused
   adds `-R '^mdg_router$'`. Or run `../xmpp-build/scripts/run-tests.sh` /
   `run-tests.ps1` (`madrigal` is the last runner item).
-- **Tests (43):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
+- **Tests (47):** `mdg_settings`, `mdg_regionq_link`, `mdg_auth`,
   `mdg_cli_it`, `mdg_jid`, `mdg_stanza`, `mdg_worker_msg`, `mdg_delivery`,
   `mdg_worker`, `mdg_registry`, `mdg_roster`,
   `mdg_presence`, `mdg_message`, `mdg_router`, `mdg_mam`, `mdg_disco`,
@@ -395,21 +403,32 @@ and `regionq` are linked PRIVATE.
   `mdg_muc_async_verify_it` (M7 tripwire: workers=2 run exercises all MUC
   join/config/admin/archive/subject/leave/cancel/destroy/sweep/close-chain ops
   and asserts `mdg_test_hook sync_writes=0`; direct workers=1 run asserts
-  `sync_writes>0` and synchronous behavior; separately registered so
-  `mdg_async_writes_it` stays under the Windows 60 s timeout),
+  `sync_writes>0` and synchronous behavior; separately registered from the
+  async-writes suite),
   `mdg_workers_stress_it` (workers=3 multi-client concurrent login/presence/
   routed messages plus two-room persistent MUC stress with concurrent
-  bodies/subjects, config reconfigure, 3-client join/leave churn, delivery and
-  SQLite room/archive-row checks and no-error log assertions),
-  `mdg_write_gate` (global/expired-write blocking, keyed conflict/FIFO-prefix
-  replay, overflow fail-closed conn close/selective drop, stale action skip,
-  stop-on-submit, key extraction) and `mdg_async_writes_it` (workers=2
-  mailbox synthetic held write blocks conn B stanza and conn C close until
-  release then ordered replay with continuation output before replay; MAM
-  prefs set gate scenarios cover no result/DB change before release, rollback
-  error/no change, timeout once + late commit with suppressed duplicate reply,
-  closed/superseded requester suppression, and direct workers=1 synchronous
-  prefs set with no gate), and `mdg_async` / `mdg_async_it` (Phase 4.2/4.3
+  bodies/subjects, config reconfigure, 3-client join/leave churn, keyed
+  concurrent-room independence and same-room FIFO under the test gate,
+  delivery and SQLite room/archive-row checks and no-error log assertions),
+  `mdg_write_gate` (keyed account/room/archive conflict vs unrelated dispatch,
+  expired-write same-key blocking, strict FIFO-prefix replay, overflow
+  fail-closed conn close/selective drop, stale action skip, stop-on-submit, key
+  extraction and archive-key/MAM barrier) and the split async-write suite
+  sharing `test_mdg_async_writes_it` by group: `mdg_async_writes_it` (gate,
+  MAM prefs set and direct workers=1 synchronous checks),
+  `mdg_async_writes_roster_it` (roster/subscription/removal mailbox flows),
+  `mdg_async_writes_message_it` (message archive and offline take),
+  `mdg_async_writes_muc_it` (MUC config/admin/join/archive/sweep mailbox
+  flows), and `mdg_async_writes_keyed_it` (Task 8 keyed regressions:
+  concurrent rooms independent, two-connection same-room FIFO, archive key
+  blocks MAM only, occupied-room close keys, bind supersede account key,
+  four-room leave-chain GLOBAL fallback, timeout-late keys/FIFO/no duplicate
+  reply, early-detach close/bind, and FIFO-prefix no overtake). The split keeps
+  every CTest target safely below the Windows 60 s timeout; each group runs
+  all prior per-handler commit-before-emit/rollback/timeout/detach/supersede
+  assertions unchanged, and the synthetic picked-write test now also proves an
+  unrelated account's stanza proceeds while the held key blocks same-account
+  stanza/close in FIFO order. `mdg_async` / `mdg_async_it` (Phase 4.2/4.3
   Task 1 async DB service: wire
   primitive bounds, codec round-trip/corrupt payload bounds, generic pending
   roundtrip with keys/op_ctx/root, write timeout keeps entry/keys until late
@@ -439,43 +458,47 @@ and `regionq` are linked PRIVATE.
   outcast, members-only, reserved nick, nick-in-use, maxusers), leave
   continuations, subject rollback/timeout-late/stale/superseded, detached
   compensation success/failure/duplicate op_ctx free-once, and held-gate
-  commit-before-emit; mailbox `mdg_async_writes_it` adds `muc_join`/`muc_leave`/
-  `muc_leave_bg`/`muc_subject` held-gate, rollback, timeout-late, closed
-  initiator, active-empty timeout-disabled/fallback, two-connection ordering,
-  and direct `workers=1` join/subject/leave regression. M4 MUC unit tests
+  commit-before-emit; mailbox `mdg_async_writes_muc_it` adds `muc_join`/
+  `muc_leave`/`muc_leave_bg`/`muc_subject` held-gate, rollback, timeout-late,
+  closed initiator, active-empty timeout-disabled/fallback, two-connection
+  ordering, and the split suite's direct `workers=1` join/subject/leave
+  regression. M4 MUC unit tests
   cover groupchat archive codec roundtrip/bounds/corrupt, sync-vs-async room+
   per-bare mirror rows/UID map/origin fields/stripped blob parity/anonymized
   variant, rollback hook phases/retry, missing-map skip/stale-gen, duplicate
   op_ctx free-once, timeout-late/detached/superseded fanout; mailbox
-  `mdg_async_writes_it` adds `muc_archive` commit-before-emit with room+MAM
+  `mdg_async_writes_muc_it` adds `muc_archive` commit-before-emit with room+MAM
   barrier and three-client mirror fanout, rollback, two-connection ordering,
-  timeout-late, closed-sender cleanup and direct `workers=1` groupchat
+  timeout-late, closed-sender cleanup and the direct `workers=1` groupchat
   regression. M5 MUC unit tests cover sweep request/response codec
   roundtrip/bounds/corrupt, sync-vs-async expired-locked/active/unexpired/
   DB-only parity and output ordering, held-gate commit-only with timeout
   expiry disabled, rollback/retry, stale generation, duplicate/unknown
-  completion and op_ctx free-once; mailbox `mdg_async_writes_it` adds sweep
-  skipped while another MUC write is pending, held-sweep past timeout with no
-  error, commit destroy and rollback/retry; M6 MUC unit tests cover background
+  completion and op_ctx free-once; mailbox `mdg_async_writes_muc_it` adds
+  sweep skipped while another MUC write is pending, held-sweep past timeout
+  with no error, commit destroy and rollback/retry; M6 MUC unit tests cover
+  background
   leave codec roundtrip/corrupt/bounds, sync_out planning/empty queue, multi-
   room chain keys/global collapse/timeout-disabled/pending-one-at-a-time/
   deferred callback and closed-session snapshot apply, gate/first/next-submit
   failure fail-safe + DB rollback persistence, and sync-vs-async RAM/DB/output
-  parity; mailbox `mdg_async_writes_it` covers deferred session release for a
-  closed locked-room owner; `mdg_it_workers_it` covers global-unavailable
+  parity; mailbox `mdg_async_writes_muc_it` covers deferred session release
+  for a closed locked-room owner; `mdg_it_workers_it` covers global-unavailable
   leave chain (session stays active), close with a held room write (deferred
   close replay/cleanup, no early presence), same-full rebind, failure rollback
   release and deferred session-end presence ordering; `mdg_workers_stress_it`
   closes concurrent MUC occupants through the chain with no error logs;
   `mdg_worker_sweep_it` asserts the async sweep path completes;
-  `mdg_async_writes_it` covers roster set commit-before-emit, gate
+  `mdg_async_writes_roster_it` covers roster set commit-before-emit, gate
   rollback + budget error/no push, timeout once + late push to second resource,
   closed/superseded suppression, remove ordered behind pending set, presence
   subscription commit-before-emit/rollback-budget/cross-connection dependency/
-  timeout-late/closed-superseded, roster remove commit-before-emit/rollback,
-  message archive commit-before-emit/retry/target-dependency/rollback/timeout-
-  late/closed-superseded, offline-take commit-before-emit/rollback-retry/
-  late-close and direct workers=1 unchanged. `mdg_message` covers Task 6
+  timeout-late/closed-superseded, and roster remove commit-before-emit/
+  rollback; `mdg_async_writes_message_it` covers message archive
+  commit-before-emit/retry/target-dependency/rollback/timeout-late/
+  closed-superseded and offline-take commit-before-emit/rollback-retry/
+  late-close; `mdg_async_writes_it` keeps direct workers=1 unchanged.
+  `mdg_message` covers Task 6
   archive/offline codec roundtrip/corrupt/over-cap/blob bounds, sync-vs-async
   online/offline/denied/plain/hidden parity, rollback/duplicate outcome/
   duplicate-token op_ctx free-once, timeout-late, detach, offline-take
@@ -521,7 +544,7 @@ and `regionq` are linked PRIVATE.
   builds with `MDG_TEST_HOOKS` accept `MDG_TEST_WORKERS=N` to force mailbox mode
   with N workers including `N=1` for test-only integration runs; worker-mode
   test hooks also read `MDG_TEST_MUC_SWEEP_MS` and `MDG_TEST_MUC_LOCK_MS`; the
-  M7 tripwire logs its count on shutdown when test env
+  sync-write tripwire logs its count on shutdown when test env
   `MDG_TEST_LOG_SYNC_WRITES=1`).
   `bench/bench_server.c` accepts `--server-workers N` (default 1) to compare
   direct vs mailbox worker counts and `--muc-iters N` (default 0) for the MUC
@@ -606,8 +629,8 @@ and `regionq` are linked PRIVATE.
   route to `mdg_roster_async_set` (account key, shared parse/txn helpers,
   response outcome + stored item DTO), and valid remove sets route to
   `mdg_roster_async_remove` (account keys sender+contact, shared remove txn
-  snapshots, exact sync result/push/side-effect outputs); malformed sets remain
-  on the sync handler protected by the global gate; async continuation emits
+  snapshots, exact sync result/push/side-effect outputs); malformed sets are
+  validation-only no-write paths on the sync handler; async continuation emits
   the exact sync result/pushes on commit, maps budget/store/commit failures to
   the same errors with rollback/no pushes, suppresses initiator reply on
   timeout/detach while still pushing committed changes to other active owner
@@ -723,8 +746,8 @@ and `regionq` are linked PRIVATE.
   transition); live messages may interleave with later batches. In worker mode
   archive-affecting body-bearing normal/chat messages (route != silent) submit
   the Task 6 message archive async WRITE (acct sender+target keys); validation,
-  plain/non-archive deliveries and errors fall back to sync under the global
-  gate. Continuation re-resolves current registry/presence targets after commit
+  plain/non-archive deliveries and errors are no-write sync paths. Continuation
+  re-resolves current registry/presence targets after commit
   and emits exact archived/plain outputs (stanza-id/plain/offline behavior
   unchanged), suppresses stale detached initiator conn-token output but still
   delivers to current targets; timeout emits one error once, late commit still
@@ -805,7 +828,7 @@ and `regionq` are linked PRIVATE.
   commit using current presence/registry RAM, preserves exact sync order, and
   suppresses stale initiator output on timeout/close/supersede while still
   applying contact/other-resource side effects; authorized probes/read-only and
-  validation fallbacks stay sync under the global gate. Pre-approval
+  validation fallbacks stay on no-write sync paths. Pre-approval
   unsupported (`approved` ignored,
   `subscribed` without pending ignored). Logs are
   `YYYY-MM-DDTHH:MM:SS.mmmZ <level> <component>: <message>` on stdout (rejects
@@ -986,8 +1009,9 @@ and `regionq` are linked PRIVATE.
   DB, exit 0). Limits: localpart/domain/resource/path 1024, JID 3073; roster
   name/group raw max 1024 bytes, groups max 64, serialized item max 8192 bytes,
   roster query max 32768 bytes (mailbox-mode async roster get uses the same
-  builders/budget and exact wire results; direct mode and all non-get roster
-  paths remain synchronous); MAM preferences max 64 JIDs per list
+  builders/budget and exact wire results; direct `workers=1` mode remains
+  synchronous while worker mode submits all writes asynchronously); MAM
+  preferences max 64 JIDs per list
   (`MDG_MAM_PREFS_MAX_JIDS`), serialized prefs max 32768 bytes
   (`MDG_MAM_PREFS_XML_MAX`), disco result max 32768 bytes
   (`MDG_DISCO_XML_MAX`); presence max serialized stanza 32768 bytes
@@ -1018,19 +1042,28 @@ and `regionq` are linked PRIVATE.
   connections continue immediately); bounded defer queue overflow closes the
   offending connection. Service/consumer destruction is ordered before state
   owner destruction and after workers join so no wake uses a dead loop.
-  Transitional write invariant (Phase 4.3 Tasks 2-7): the service writer thread
-  handles converted writes (MAM prefs set, non-remove roster set, presence
-  subscription/denied-probe writes, roster removal side effects, message
-  archive writes, offline-take writes, MUC join/create, locked/active-empty
-  client leave, subject and groupchat archive/mirror writes, and MUC owner
-  config/reconfigure/destroy, admin affiliation/role writes) while the global
-  write gate blocks
-  worker dispatch until pending writes complete;
-  unconverted synchronous writes still run on the
-  state owner only in quiescent gate intervals under the borrowed persistence
-  handle's impl mutex. Never submit an async WRITE concurrently with
-  synchronous writes on that handle; later tasks remove the remaining
-  synchronous writes.
+  Final worker-mode write contract (Phase 4.3 Task 8): in production
+  worker/mailbox mode every persistence write is an async descriptor executed
+  on the service writer thread: MAM prefs set, non-remove roster set, presence
+  subscription/denied-probe and roster removal side effects, message archive
+  and offline-take writes, MUC join/create, locked/active-empty/background
+  client leave, subject and groupchat archive/mirror writes, MUC
+  config/reconfigure/owner-destroy/cancel/admin writes, detached join-create
+  compensation and the global sweep. No handler runs a synchronous write
+  concurrently with a pending async write; validation/read-only and RAM-only
+  paths may fall back to sync handlers but must not reach a sync write (MUC
+  test builds log an error if one does, and the `MDG_TEST_LOG_SYNC_WRITES=1`
+  tripwire proves `sync_writes=0` in worker mode). Handlers carry ordering
+  keys (`acct:<bare>`, `room:<bare>`, zero-length `ARCHIVE`, or `GLOBAL` when
+  key sets overflow / for sweep / >3-room leave chain); the keyed gate lets
+  unrelated keys proceed while no action is queued and replays queued actions
+  only in strict FIFO-prefix order. Pending writes keep their entry, keys and
+  `op_ctx` across timeout, close/detach and supersede through late completion
+  (timeout emits its mapped error once, late completion applies shared
+  side effects with `reply_allowed=0` and no duplicate initiator reply, then
+  releases keys); no raw state/session/room pointers cross the async gap.
+  Direct `workers=1` remains fully synchronous with no gate and no async
+  service. The `workers` config default remains `1`.
 - **Roadmap/reference:** `../Research/2026-12-26-madrigal-skeleton-design.md`
   (base behavior spec and §11 roadmap); `../Research/2026-12-26-madrigal-roster-design.md`
   (roster store + roster IQ slice);
