@@ -43,12 +43,13 @@ struct mdg_muc;
  * with reply_allowed == 0 before removing the entry/freeing op_ctx/releasing
  * keys. Unknown/duplicate/late completion tokens are ignored.
  *
- * Transitional invariant: production worker mode still submits only roster
- * get reads (the service writer thread is idle and never receives a write
- * request). Synchronous writes remain on the state-owner thread under the
- * persistence impl mutex. Never submit an async WRITE concurrently with
- * synchronous writes on the same handle; Phase 4.3 handler tasks migrate writes
- * under the write-ordering gate.
+ * Final worker-mode write contract (Phase 4.3 Task 8): every persistence
+ * write in production worker mode is submitted as an async WRITE on the
+ * service writer thread. The state-owner write gate orders those writes by
+ * account/room/archive key intersection (FIFO-prefix replay, fail-closed
+ * GLOBAL), and handlers never run a synchronous write concurrently with a
+ * pending async write. Direct workers=1 mode remains fully synchronous and
+ * never submits async work.
  *
  * Per-connection ordering rule: while a connection has a pending async op or
  * deferred stanzas, later inbound stanzas for that connection are deep copied

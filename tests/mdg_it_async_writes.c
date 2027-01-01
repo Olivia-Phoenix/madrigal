@@ -455,6 +455,7 @@ static void test_mailbox_gate_blocks_and_replays(void)
     mdg_tc *a = NULL;
     mdg_tc *b = NULL;
     mdg_tc *c = NULL;
+    mdg_tc *d = NULL;
     unsigned port = 0;
     char *gate = NULL;
     int cont_pos;
@@ -471,18 +472,27 @@ static void test_mailbox_gate_blocks_and_replays(void)
             a = new_client(loop);
             b = new_client(loop);
             c = new_client(loop);
-            if (a && b && c && connect_login(a, port, "r1") == 0 &&
+            d = new_client(loop);
+            if (a && b && c && d &&
+                connect_login(a, port, "r1") == 0 &&
                 connect_login(b, port, "r2") == 0 &&
-                connect_login(c, port, "r3") == 0) {
+                connect_login(c, port, "r3") == 0 &&
+                connect_account(d, port, "alice", "secret", "r4") == 0) {
                 send_synthetic_write(a, "hold1");
                 CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
                                      3000) == 1);
 
-                /* Conn B stanza is deferred by the global write gate. */
+                /* Unrelated alice account is not blocked while admin's
+                 * write holds its key and no action is queued yet. */
+                send_disco_get(d, "d1");
+                expect_result_id(d, "unrelated D disco result", "d1",
+                                 DISCO_NS);
+
+                /* Same-account conn B stanza is deferred by keyed gate. */
                 send_disco_get(b, "b1");
                 expect_no_stanza(b, "B deferred while write pending", 150);
 
-                /* Conn C close event is deferred too (state close log absent). */
+                /* Once B is queued, same-account conn C close waits too. */
                 CHECK(mdg_tc_close(c) == 0);
                 (void)mdg_tc_pump(c, 100);
                 CHECK(mdg_test_wait_log(g_log, "connection closed 3",
@@ -512,6 +522,7 @@ static void test_mailbox_gate_blocks_and_replays(void)
     mdg_tc_destroy(a);
     mdg_tc_destroy(b);
     mdg_tc_destroy(c);
+    mdg_tc_destroy(d);
     if (loop)
         xp_io_destroy(loop);
     stop_server(&child, "mailbox write gate scenario");
@@ -6315,52 +6326,1030 @@ static void test_muc_sweep_vs_pending_write(void)
 }
 
 
-int main(void)
+/* ---- Task 8 keyed-gate regressions ------------------------------------- */
+
+static int wait_log_at_least(mdg_tc *tc, const char *needle, int min_count,
+                             int timeout_ms)
 {
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        if (log_count(needle) >= min_count)
+            return 1;
+        if (xp_wall_ms() >= deadline)
+            return 0;
+        if (tc)
+            (void)mdg_tc_pump(tc, 5);
+        else
+            mdg_thread_sleep_ms(5);
+    }
+}
+
+static void settle_presence_deliveries(mdg_tc *a, mdg_tc *b)
+{
+    /* Let worker delivery-triggered DRAIN_START events reach the state owner
+     * while no write is pending, so later keyed holds are deterministic. */
+    mdg_thread_sleep_ms(150);
+    drain_fast(a);
+    drain_fast(b);
+}
+
+static void expect_groupchat_id(mdg_tc *tc, const char *label, const char *id,
+                                int timeout_ms)
+{
+    sp_node *s = collect_stanza(tc, label, timeout_ms);
+
+    if (!s)
+        return;
+    CHECK(s->local && strcmp(s->local, "message") == 0);
+    CHECK(mdg_sp_attr(s, "type") &&
+          strcmp(mdg_sp_attr(s, "type"), "groupchat") == 0);
+    CHECK(mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0);
+    mdg_tc_stanza_free(s);
+}
+
+static void expect_no_stanza_id(mdg_tc *tc, const char *label, const char *id,
+                                int timeout_ms)
+{
+    uint64_t deadline = xp_wall_ms() + (uint64_t)timeout_ms;
+
+    while (xp_wall_ms() < deadline) {
+        sp_node *s = NULL;
+        int rem = (int)(deadline - xp_wall_ms());
+        int r;
+
+        if (rem <= 0)
+            break;
+        if (rem > 50)
+            rem = 50;
+        r = mdg_tc_collect_stanza(tc, rem, &s);
+        if (r == 1 && s) {
+            if (mdg_sp_attr(s, "id") && strcmp(mdg_sp_attr(s, "id"), id) == 0) {
+                fprintf(stderr, "FAIL [%s]: unexpected stanza id '%s'\n",
+                        label, id);
+                g_failures++;
+            }
+            mdg_tc_stanza_free(s);
+        } else if (r == -1) {
+            break;
+        }
+    }
+}
+
+static const char *const g_keyed_persist_fields =
+    "<field var='FORM_TYPE'><value>"
+    "http://jabber.org/protocol/muc#roomconfig"
+    "</value></field>"
+    "<field var='muc#roomconfig_persistentroom'><value>1</value></field>"
+    "<field var='muc#roomconfig_changesubject'><value>1</value></field>"
+    "<field var='muc#roomconfig_maxusers'><value>50</value></field>";
+
+static void test_keyed_muc_concurrent_rooms_independent(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "muc_config", NULL, "500") ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            const char *room_a = "kindepa@conference.example.test";
+            const char *room_b = "kindepb@conference.example.test";
+            char xml[512];
+
+            a = new_client(loop);
+            b = new_client(loop);
+            CHECK(a != NULL && b != NULL);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"), "1") ==
+                      0);
+                muc_join_creator(a, room_a, "n1");
+                muc_owner_send(a, "acta", room_a,
+                               g_keyed_persist_fields);
+                expect_result_id(a, "keyed concurrent activate A", "acta",
+                                 NULL);
+                muc_join_creator(b, room_b, "n1");
+                muc_owner_send(b, "actb", room_b,
+                               g_keyed_persist_fields);
+                expect_result_id(b, "keyed concurrent activate B", "actb",
+                                 NULL);
+                drain_fast(a);
+                drain_fast(b);
+                settle_presence_deliveries(a, b);
+
+                /* Hold a config write on room A. */
+                gate_remove_files(gate);
+                muc_owner_send(a, "holda", room_a,
+                               g_keyed_persist_fields);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+
+                /* A body-less groupchat message in room B is RAM-only and
+                 * unrelated to room A's keys; it must dispatch immediately. */
+                snprintf(xml, sizeof xml,
+                         "<message id='plainb' type='groupchat' "
+                         "to='%s'/>", room_b);
+                send_muc_xml(b, xml);
+                expect_groupchat_id(b, "room B independent dispatch",
+                                    "plainb", 1500);
+                CHECK(file_exists(gate_suffix(gate, "reached")) == 1);
+
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_result_id(a, "held room A config result", "holda",
+                                 NULL);
+                CHECK(child.running != 0);
+            } else {
+                CHECK(0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "keyed muc concurrent rooms");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_keyed_muc_two_connections_same_room_fifo(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "muc_archive", NULL, "500") ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            const char *room = "kififo@conference.example.test";
+            int def_before;
+
+            a = new_client(loop);
+            b = new_client(loop);
+            CHECK(a != NULL && b != NULL);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                muc_join_creator(a, room, "n1");
+                muc_owner_send(a, "act", room, g_keyed_persist_fields);
+                expect_result_id(a, "keyed fifo activate", "act", NULL);
+                muc_join_active(b, room, "n2");
+                drain_fast(a);
+                drain_fast(b);
+                settle_presence_deliveries(a, b);
+
+                gate_remove_files(gate);
+                send_message_body(a, "fifoa", room, "groupchat", "first");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                def_before = log_count("write gate deferred event kind 2");
+                send_message_body(b, "fifob", room, "groupchat", "second");
+                CHECK(wait_log_at_least(
+                          b, "write gate deferred event kind 2",
+                          def_before + 1, 3000) == 1);
+                expect_no_stanza(a, "same-room fifo held alice", 60);
+                expect_no_stanza(b, "same-room fifo held bob", 60);
+
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_muc_groupchat_copy(a, "fifo alice first", room,
+                                          "first", "alice@example.test/r1",
+                                          "alice@example.test", NULL, 0,
+                                          NULL, 0);
+                expect_muc_groupchat_copy(b, "fifo bob first", room,
+                                          "first", "bob@example.test/r1",
+                                          "bob@example.test", NULL, 0,
+                                          NULL, 0);
+                expect_muc_groupchat_copy(a, "fifo alice second", room,
+                                          "second", "alice@example.test/r1",
+                                          "alice@example.test", NULL, 0,
+                                          NULL, 0);
+                expect_muc_groupchat_copy(b, "fifo bob second", room,
+                                          "second", "bob@example.test/r1",
+                                          "bob@example.test", NULL, 0, NULL,
+                                          0);
+                CHECK(db_muc_message_count(room) == 2);
+                CHECK(child.running != 0);
+            } else {
+                CHECK(0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "keyed muc same room fifo");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_keyed_archive_key_blocks_mam_only(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server_ex(&child, &port, gate, "muc_archive", NULL, "500") ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            const char *room = "kiarch@conference.example.test";
+            int def_before;
+
+            a = new_client(loop);
+            b = new_client(loop);
+            CHECK(a != NULL && b != NULL);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                muc_join_creator(a, room, "n1");
+                muc_owner_send(a, "act", room, g_keyed_persist_fields);
+                expect_result_id(a, "keyed archive activate", "act", NULL);
+                muc_join_active(b, room, "n2");
+                drain_fast(a);
+                drain_fast(b);
+                settle_presence_deliveries(a, b);
+
+                gate_remove_files(gate);
+                send_message_body(a, "archhold", room, "groupchat",
+                                  "archheld");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+
+                /* Non-MAM traffic from bob's account is not blocked by the
+                 * pending archive key. */
+                send_disco_get(b, "nondisc");
+                expect_result_id(b, "non-MAM disco proceeds", "nondisc",
+                                 DISCO_NS);
+
+                /* A MAM read requests the archive key and must wait. */
+                def_before = log_count("write gate deferred event kind 2");
+                send_mam_groupchat_query(b, "mamwait", "bob@example.test");
+                CHECK(wait_log_at_least(
+                          b, "write gate deferred event kind 2",
+                          def_before + 1, 3000) == 1);
+                expect_no_stanza(b, "MAM held by archive key", 100);
+
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_muc_groupchat_copy(a, "archive late alice", room,
+                                          "archheld",
+                                          "alice@example.test/r1",
+                                          "alice@example.test", NULL, 0,
+                                          NULL, 0);
+                expect_muc_groupchat_copy(b, "archive late bob", room,
+                                          "archheld", "bob@example.test/r1",
+                                          "bob@example.test", NULL, 0,
+                                          NULL, 0);
+                expect_mam_groupchat(b, "MAM proceeds after archive commit",
+                                     "mamwait", "archheld");
+                CHECK(db_muc_message_count(room) == 1);
+                CHECK(child.running != 0);
+            } else {
+                CHECK(0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "keyed archive blocks MAM only");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_keyed_session_close_occupied_rooms(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    mdg_tc *c = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (mdg_test_write_file(gate_suffix(gate, "release"), "1") != 0) {
+        mdg_test_remove_dir(g_dir);
+        CHECK(0);
+        return;
+    }
+    if (start_server_ex(&child, &port, gate, "muc_config", NULL, "500") ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            const char *room = "kiclose@conference.example.test";
+            int close_before;
+            int def_before;
+
+            a = new_client(loop);
+            b = new_client(loop);
+            c = new_client(loop);
+            CHECK(a != NULL && b != NULL && c != NULL);
+            if (a && b && c &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0 &&
+                connect_login(c, port, "r1") == 0) {
+                muc_join_creator(a, room, "n1");
+                muc_owner_send(a, "act", room, g_keyed_persist_fields);
+                expect_result_id(a, "keyed close activate", "act", NULL);
+                muc_join_active(b, room, "n2");
+                drain_fast(a);
+                drain_fast(b);
+                drain_fast(c);
+                settle_presence_deliveries(a, b);
+
+                gate_remove_files(gate);
+                muc_owner_send(a, "holdc", room,
+                               g_keyed_persist_fields);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+
+                /* Non-occupant admin close is unrelated to room A's write. */
+                close_before = log_count(
+                    "state close event for connection");
+                CHECK(mdg_tc_close(c) == 0);
+                (void)mdg_tc_pump(c, 50);
+                CHECK(wait_log_at_least(
+                          a, "state close event for connection",
+                          close_before + 1, 3000) == 1);
+
+                /* Bob occupies room A, so his close requests room A's key. */
+                def_before = log_count("write gate deferred event kind 3");
+                CHECK(mdg_tc_close(b) == 0);
+                (void)mdg_tc_pump(b, 50);
+                CHECK(wait_log_at_least(
+                          b, "write gate deferred event kind 3",
+                          def_before + 1, 3000) == 1);
+                CHECK(log_count("state close event for connection") ==
+                      close_before + 1);
+
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_result_id(a, "held room config result", "holdc",
+                                 NULL);
+                CHECK(wait_log_at_least(
+                          a, "state close event for connection",
+                          close_before + 2, 3000) == 1);
+                CHECK(db_muc_room_exists(room) == 1);
+                CHECK(child.running != 0);
+            } else {
+                CHECK(0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    mdg_tc_destroy(c);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "keyed session close occupied rooms");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_keyed_bind_supersede_account_key(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    mdg_tc *c = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char err[256];
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server(&child, &port, gate) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            int def4_before;
+            int detach_before;
+            int cont_before;
+            int saw_hold1 = 0;
+            sp_node *s = NULL;
+            uint64_t deadline;
+
+            a = new_client(loop);
+            b = new_client(loop);
+            c = new_client(loop);
+            CHECK(a != NULL && b != NULL && c != NULL);
+            if (a && b && c && connect_login(a, port, "r1") == 0) {
+                send_synthetic_write(a, "holdbind");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+
+                /* Unrelated alice account bind proceeds while admin write
+                 * is held; no global pause. */
+                CHECK(connect_account(b, port, "alice", "secret", "r1") ==
+                      0);
+                CHECK(mdg_tc_is_ready(b) == 1);
+
+                /* Rebind admin/r1 is keyed to admin's account and waits;
+                 * early detach suppresses the old holder's late output. */
+                def4_before = log_count("write gate deferred event kind 4");
+                detach_before = log_count(
+                    "write gate detaching superseded connection");
+                cont_before = log_count("test write continuation delivered");
+                memset(err, 0, sizeof err);
+                CHECK(mdg_tc_connect(c, "127.0.0.1", port, "example.test",
+                                     "admin", "adminpw", "r1", err,
+                                     sizeof err) == 0);
+                deadline = xp_wall_ms() + 3000u;
+                while (xp_wall_ms() < deadline &&
+                       !(log_count("write gate deferred event kind 4") >
+                             def4_before &&
+                         log_count("write gate detaching superseded "
+                                   "connection") > detach_before))
+                    (void)mdg_tc_pump(c, 2);
+                CHECK(log_count("write gate deferred event kind 4") >
+                      def4_before);
+                CHECK(log_count("write gate detaching superseded "
+                                "connection") > detach_before);
+                CHECK(mdg_tc_is_ready(c) == 0);
+
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(mdg_tc_wait_ready(c, 5000) == 1);
+                CHECK(mdg_tc_wait_closed(a, 5000) == 1);
+                CHECK(log_count("test write continuation delivered") ==
+                      cont_before);
+                while (mdg_tc_collect_stanza(a, 10, &s) == 1) {
+                    if (mdg_sp_attr(s, "id") &&
+                        strcmp(mdg_sp_attr(s, "id"), "holdbind") == 0)
+                        saw_hold1 = 1;
+                    mdg_tc_stanza_free(s);
+                    s = NULL;
+                }
+                CHECK(!saw_hold1);
+                CHECK(mdg_tc_is_ready(b) == 1);
+                CHECK(child.running != 0);
+            } else {
+                CHECK(0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    mdg_tc_destroy(c);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "keyed bind supersede account key");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_keyed_multiple_rooms_leave_chain_global_fallback(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    static const char *const rooms[4] = {
+        "kichain1@conference.example.test",
+        "kichain2@conference.example.test",
+        "kichain3@conference.example.test",
+        "kichain4@conference.example.test"
+    };
+    size_t i;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (mdg_test_write_file(gate_suffix(gate, "release"), "1") != 0) {
+        mdg_test_remove_dir(g_dir);
+        CHECK(0);
+        return;
+    }
+    if (start_server_ex(&child, &port, gate, "muc_leave_bg", NULL, "500") ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            int def_before;
+
+            a = new_client(loop);
+            b = new_client(loop);
+            CHECK(a != NULL && b != NULL);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                for (i = 0; i < 4; i++)
+                    muc_join_creator(b, rooms[i], "n1");
+                drain_fast(a);
+                drain_fast(b);
+                settle_presence_deliveries(a, b);
+
+                gate_remove_files(gate);
+                CHECK(mdg_tc_close(b) == 0);
+                (void)mdg_tc_pump(b, 50);
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+
+                /* The 4-room leave chain keys collapse to GLOBAL, so even an
+                 * unrelated account's stanza waits behind it. */
+                def_before = log_count("write gate deferred event kind 2");
+                send_disco_get(a, "chainprobe");
+                CHECK(wait_log_at_least(
+                          a, "write gate deferred event kind 2",
+                          def_before + 1, 3000) == 1);
+                expect_no_stanza(a, "global leave chain defers probe", 100);
+
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_result_id(a, "probe after leave chain", "chainprobe",
+                                 DISCO_NS);
+                CHECK(mdg_test_wait_log(
+                          g_log,
+                          "deferred session cleanup finished for "
+                          "bob@example.test/r1",
+                          5000) == 1);
+                for (i = 0; i < 4; i++)
+                    CHECK(wait_db_muc_gone(rooms[i], 5000) == 1);
+                CHECK(child.running != 0);
+            } else {
+                CHECK(0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "keyed leave chain global fallback");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_keyed_muc_timeout_late_keeps_keys(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (mdg_test_write_file(gate_suffix(gate, "release"), "1") != 0) {
+        mdg_test_remove_dir(g_dir);
+        CHECK(0);
+        return;
+    }
+    if (start_server_ex(&child, &port, gate, "muc_archive", NULL, "200") ==
+        0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            const char *room = "kitimeout@conference.example.test";
+            int def_before;
+
+            a = new_client(loop);
+            b = new_client(loop);
+            CHECK(a != NULL && b != NULL);
+            if (a && b &&
+                connect_account(a, port, "alice", "secret", "r1") == 0 &&
+                connect_account(b, port, "bob", "secret", "r1") == 0) {
+                muc_join_creator(a, room, "n1");
+                muc_owner_send(a, "act", room, g_keyed_persist_fields);
+                expect_result_id(a, "keyed timeout activate", "act", NULL);
+                muc_join_active(b, room, "n2");
+                drain_fast(a);
+                drain_fast(b);
+                settle_presence_deliveries(a, b);
+
+                gate_remove_files(gate);
+                send_message_body(a, "gto", room, "groupchat", "latebody");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                expect_muc_stanza_error(a, "keyed archive timeout error",
+                                        "message", "gto", "wait",
+                                        "internal-server-error", room);
+                CHECK(wait_log_at_least(
+                          a, "async muc archive timed out", 1, 3000) == 1);
+                expect_no_stanza(a, "keyed timeout single error", 60);
+                CHECK(db_muc_message_count(room) == 0);
+
+                /* Expired entry still holds ROOM and ARCHIVE keys. */
+                def_before = log_count("write gate deferred event kind 2");
+                send_mam_groupchat_query(b, "mamlate", "bob@example.test");
+                CHECK(wait_log_at_least(
+                          b, "write gate deferred event kind 2",
+                          def_before + 1, 3000) == 1);
+                send_message_body(b, "gto2", room, "groupchat",
+                                  "secondbody");
+                CHECK(wait_log_at_least(
+                          b, "write gate deferred event kind 2",
+                          def_before + 2, 3000) == 1);
+                CHECK(db_muc_message_count(room) == 0);
+
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                /* Late first commit fans out to bob only; queued MAM read
+                 * runs next, then second body commits in FIFO order. */
+                expect_muc_groupchat_copy(b, "late timeout bob", room,
+                                          "latebody",
+                                          "bob@example.test/r1",
+                                          "bob@example.test", NULL, 0,
+                                          NULL, 0);
+                expect_mam_groupchat(b, "MAM after late timeout completion",
+                                     "mamlate", "latebody");
+                expect_muc_groupchat_copy(b, "second body bob after MAM",
+                                          room, "secondbody",
+                                          "bob@example.test/r1",
+                                          "bob@example.test", NULL, 0, NULL,
+                                          0);
+                expect_muc_groupchat_copy(a, "second body alice after MAM",
+                                          room, "secondbody",
+                                          "alice@example.test/r1",
+                                          "alice@example.test", NULL, 0,
+                                          NULL, 0);
+                expect_no_stanza_id(a, "no duplicate timeout reply", "gto",
+                                    80);
+                CHECK(log_count("async muc archive timed out") == 1);
+                CHECK(db_muc_message_count(room) == 2);
+                CHECK(child.running != 0);
+            } else {
+                CHECK(0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "keyed timeout late keeps keys");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_keyed_gate_early_detach_close_bind(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    mdg_tc *c = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+    char err[256];
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server(&child, &port, gate) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            int close_before;
+            int def_before;
+            int replay_before;
+            int cont_before = log_count("test write continuation delivered");
+
+            a = new_client(loop);
+            CHECK(a != NULL);
+            if (a && connect_login(a, port, "r1") == 0) {
+                /* Close while its own write is pending: early async detach
+                 * suppresses late output, replay closes the connection. */
+                send_synthetic_write(a, "holdclose");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                close_before = log_count(
+                    "state close event for connection");
+                def_before = log_count("write gate deferred event kind 3");
+                replay_before = log_count(
+                    "write gate replay event kind 3");
+                CHECK(mdg_tc_close(a) == 0);
+                (void)mdg_tc_pump(a, 50);
+                CHECK(wait_log_at_least(
+                          NULL, "write gate deferred event kind 3",
+                          def_before + 1, 3000) == 1);
+                CHECK(log_count("state close event for connection") ==
+                      close_before);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(wait_log_at_least(
+                          NULL, "state close event for connection",
+                          close_before + 1, 3000) == 1);
+                CHECK(wait_log_at_least(
+                          NULL, "write gate replay event kind 3",
+                          replay_before + 1, 3000) == 1);
+                CHECK(log_count("test write continuation delivered") ==
+                      cont_before);
+            } else {
+                CHECK(0);
+            }
+
+            /* Superseding bind while the old conn's write is pending:
+             * early detach old async conn, replay bind after release. */
+            gate_remove_files(gate);
+            if (!b)
+                b = new_client(loop);
+            if (!c)
+                c = new_client(loop);
+            CHECK(b != NULL && c != NULL);
+            if (b && c && connect_login(b, port, "r1") == 0) {
+                int def4_before;
+                int detach_before;
+                uint64_t deadline;
+
+                send_synthetic_write(b, "holdbind2");
+                CHECK(wait_file_pump(b, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+                def4_before = log_count(
+                    "write gate deferred event kind 4");
+                detach_before = log_count(
+                    "write gate detaching superseded connection");
+                memset(err, 0, sizeof err);
+                CHECK(mdg_tc_connect(c, "127.0.0.1", port, "example.test",
+                                     "admin", "adminpw", "r1", err,
+                                     sizeof err) == 0);
+                deadline = xp_wall_ms() + 3000u;
+                while (xp_wall_ms() < deadline &&
+                       !(log_count("write gate deferred event kind 4") >
+                             def4_before &&
+                         log_count("write gate detaching superseded "
+                                   "connection") > detach_before))
+                    (void)mdg_tc_pump(c, 2);
+                CHECK(log_count("write gate deferred event kind 4") >
+                      def4_before);
+                CHECK(log_count("write gate detaching superseded "
+                                "connection") > detach_before);
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                CHECK(mdg_tc_wait_ready(c, 5000) == 1);
+                CHECK(mdg_tc_wait_closed(b, 5000) == 1);
+                CHECK(log_count("test write continuation delivered") ==
+                      cont_before);
+                CHECK(child.running != 0);
+            } else {
+                CHECK(0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    mdg_tc_destroy(c);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "keyed early detach close bind");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+static void test_keyed_fifo_prefix_no_overtake(void)
+{
+    int before = g_failures;
+    mdg_test_child child;
+    xp_io *loop = NULL;
+    mdg_tc *a = NULL;
+    mdg_tc *b = NULL;
+    unsigned port = 0;
+    char *gate = NULL;
+
+    memset(&child, 0, sizeof child);
+    if (setup_dirs(2) != 0)
+        return;
+    gate = gate_path();
+    if (start_server(&child, &port, gate) == 0) {
+        loop = xp_io_create();
+        CHECK(loop != NULL);
+        if (loop) {
+            int def_before;
+
+            a = new_client(loop);
+            b = new_client(loop);
+            CHECK(a != NULL && b != NULL);
+            if (a && b && connect_login(a, port, "r1") == 0 &&
+                connect_account(b, port, "alice", "secret", "r1") == 0) {
+                send_synthetic_write(a, "fifohold");
+                CHECK(wait_file_pump(a, gate_suffix(gate, "reached"),
+                                     3000) == 1);
+
+                /* Same-key action queues first, then unrelated alice action
+                 * must wait behind it (FIFO prefix, no overtaking). */
+                def_before = log_count("write gate deferred event kind 2");
+                send_disco_get(a, "conflict");
+                CHECK(wait_log_at_least(
+                          a, "write gate deferred event kind 2",
+                          def_before + 1, 3000) == 1);
+                send_disco_get(b, "unrelatedwait");
+                CHECK(wait_log_at_least(
+                          a, "write gate deferred event kind 2",
+                          def_before + 2, 3000) == 1);
+                expect_no_stanza(b, "unrelated waits behind FIFO queue",
+                                 100);
+
+                CHECK(mdg_test_write_file(gate_suffix(gate, "release"),
+                                          "1") == 0);
+                expect_result_id(a, "held synthetic result", "fifohold",
+                                 TEST_WRITE_NS);
+                expect_result_id(a, "conflict result after release",
+                                 "conflict", DISCO_NS);
+                expect_result_id(b, "unrelated FIFO replay result",
+                                 "unrelatedwait", DISCO_NS);
+                CHECK(child.running != 0);
+            } else {
+                CHECK(0);
+            }
+        }
+    }
+    mdg_tc_destroy(a);
+    mdg_tc_destroy(b);
+    if (loop)
+        xp_io_destroy(loop);
+    stop_server(&child, "keyed FIFO prefix");
+    if (g_failures != before) {
+        char *log = NULL;
+
+        if (mdg_test_read_log(g_log, &log) == 0 && log)
+            fprintf(stderr, "--- server log ---\n%s\n--- end ---\n", log);
+        free(log);
+    }
+    mdg_test_remove_dir(g_dir);
+}
+
+int main(int argc, char **argv)
+{
+    const char *group = argc > 1 ? argv[1] : "all";
+    int all = strcmp(group, "all") == 0;
+    int gate = all || strcmp(group, "gate") == 0;
+    int roster = all || strcmp(group, "roster") == 0;
+    int message = all || strcmp(group, "message") == 0;
+    int muc = all || strcmp(group, "muc") == 0;
+    int keyed = all || strcmp(group, "keyed") == 0;
+
+    if (!all && !gate && !roster && !message && !muc && !keyed) {
+        fprintf(stderr, "usage: %s [all|gate|roster|message|muc|keyed]\n",
+                argv[0]);
+        return 2;
+    }
     if (xp_io_global_init() != 0) {
         fprintf(stderr, "FAIL: socket init failed\n");
         return 1;
     }
-    test_mailbox_gate_blocks_and_replays();
-    test_prefs_set_commit_before_emit();
-    test_prefs_set_rollback();
-    test_prefs_set_timeout_late();
-    test_prefs_set_closed_drops_output();
-    test_prefs_set_superseded_drops_output();
-    test_roster_set_commit_before_emit();
-    test_roster_set_rollback_and_budget();
-    test_roster_set_timeout_late();
-    test_roster_set_closed_and_superseded();
-    test_roster_set_superseded_drops_output();
-    test_roster_remove_ordered_behind_set();
-    test_subscription_commit_before_emit();
-    test_subscription_rollback_and_budget();
-    test_subscription_cross_connection_dependency();
-    test_subscription_timeout_late();
-    test_subscription_closed_and_superseded();
-    test_remove_commit_before_emit_and_rollback();
-    test_archive_commit_before_emit_and_retry();
-    test_archive_target_dependency();
-    test_archive_rollback_and_retry();
-    test_archive_timeout_late();
-    test_archive_sender_closed_and_superseded();
-    test_offline_take_commit_before_emit();
-    test_offline_take_rollback_retry();
-    test_offline_take_late_close();
-    test_muc_activate_commit_before_emit_rollback();
-    test_muc_reconfigure_single_tx_victim_and_destroy();
-    test_muc_owner_destroy_and_cancel_commit_before_emit();
-    test_muc_admin_commit_before_emit_rollback();
-    test_muc_config_timeout_late_and_closed();
-    test_muc_join_leave_subject_mailbox();
-    test_muc_archive_commit_before_emit_mirrors_and_mam();
-    test_muc_sweep_vs_pending_write();
-    test_direct_mode_not_gated();
+    if (gate) {
+        test_mailbox_gate_blocks_and_replays();
+        test_prefs_set_commit_before_emit();
+        test_prefs_set_rollback();
+        test_prefs_set_timeout_late();
+        test_prefs_set_closed_drops_output();
+        test_prefs_set_superseded_drops_output();
+        test_direct_mode_not_gated();
+    }
+    if (roster) {
+        test_roster_set_commit_before_emit();
+        test_roster_set_rollback_and_budget();
+        test_roster_set_timeout_late();
+        test_roster_set_closed_and_superseded();
+        test_roster_set_superseded_drops_output();
+        test_roster_remove_ordered_behind_set();
+        test_subscription_commit_before_emit();
+        test_subscription_rollback_and_budget();
+        test_subscription_cross_connection_dependency();
+        test_subscription_timeout_late();
+        test_subscription_closed_and_superseded();
+        test_remove_commit_before_emit_and_rollback();
+    }
+    if (message) {
+        test_archive_commit_before_emit_and_retry();
+        test_archive_target_dependency();
+        test_archive_rollback_and_retry();
+        test_archive_timeout_late();
+        test_archive_sender_closed_and_superseded();
+        test_offline_take_commit_before_emit();
+        test_offline_take_rollback_retry();
+        test_offline_take_late_close();
+    }
+    if (muc) {
+        test_muc_activate_commit_before_emit_rollback();
+        test_muc_reconfigure_single_tx_victim_and_destroy();
+        test_muc_owner_destroy_and_cancel_commit_before_emit();
+        test_muc_admin_commit_before_emit_rollback();
+        test_muc_config_timeout_late_and_closed();
+        test_muc_join_leave_subject_mailbox();
+        test_muc_archive_commit_before_emit_mirrors_and_mam();
+        test_muc_sweep_vs_pending_write();
+    }
+    if (keyed) {
+        test_keyed_muc_concurrent_rooms_independent();
+        test_keyed_muc_two_connections_same_room_fifo();
+        test_keyed_archive_key_blocks_mam_only();
+        test_keyed_session_close_occupied_rooms();
+        test_keyed_bind_supersede_account_key();
+        test_keyed_multiple_rooms_leave_chain_global_fallback();
+        test_keyed_muc_timeout_late_keeps_keys();
+        test_keyed_gate_early_detach_close_bind();
+        test_keyed_fifo_prefix_no_overtake();
+    }
     xp_io_global_cleanup();
     if (g_failures) {
-        fprintf(stderr, "mdg_it_async_writes: %d failure(s)\n", g_failures);
+        fprintf(stderr, "mdg_it_async_writes[%s]: %d failure(s)\n", group,
+                g_failures);
         return 1;
     }
-    printf("mdg_it_async_writes: all checks passed\n");
+    printf("mdg_it_async_writes[%s]: all checks passed\n", group);
     return 0;
 }

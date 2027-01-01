@@ -23,7 +23,6 @@ typedef struct mdg_gate_node {
 
 struct mdg_write_gate {
     mdg_async *async;
-    int global_mode;
     mdg_gate_node *head;
     mdg_gate_node *tail;
     size_t count;
@@ -74,7 +73,6 @@ mdg_write_gate *mdg_write_gate_create(mdg_async *async)
     if (!g)
         return NULL;
     g->async = async;
-    g->global_mode = 0;
     return g;
 }
 
@@ -226,15 +224,7 @@ static int head_blocked(const mdg_write_gate *g, const mdg_gate_node *n)
 {
     if (!g->async)
         return 0;
-    if (g->global_mode)
-        return mdg_async_writes_pending(g->async) > 0;
     return mdg_async_keys_blocked(g->async, n->keys, n->key_count);
-}
-
-void mdg_write_gate_set_global(mdg_write_gate *g, int global)
-{
-    if (g)
-        g->global_mode = global != 0;
 }
 
 int mdg_write_gate_blocked(const mdg_write_gate *g,
@@ -246,16 +236,7 @@ int mdg_write_gate_blocked(const mdg_write_gate *g,
         return 1;
     if (!g->async)
         return 0;
-    if (g->global_mode)
-        return mdg_async_writes_pending(g->async) > 0;
     return mdg_async_keys_blocked(g->async, keys, key_count);
-}
-
-int mdg_write_gate_writes_pending(const mdg_write_gate *g)
-{
-    if (!g || !g->async)
-        return 0;
-    return mdg_async_writes_pending(g->async) > 0;
 }
 
 void mdg_write_gate_replay(mdg_write_gate *g)

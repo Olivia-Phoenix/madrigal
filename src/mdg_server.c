@@ -1814,6 +1814,9 @@ static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
         mdg_muc_is_target(&srv->muc, root)) {
         mdg_out mout;
         int rc;
+#ifdef MDG_TEST_HOOKS
+        size_t sync_writes_before = mdg_async_test_sync_write_count();
+#endif
 
         memset(&mout, 0, sizeof mout);
         if (srv->worker_mode && srv->async &&
@@ -1862,6 +1865,13 @@ static int mdg_server_dispatch_stanza(mdg_server *srv, mdg_session *session,
         } else {
             rc = mdg_muc_handle_iq(&srv->muc, session, root, &mout);
         }
+#ifdef MDG_TEST_HOOKS
+        if (srv->worker_mode &&
+            mdg_async_test_sync_write_count() != sync_writes_before) {
+            mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
+                    "worker mode reached a synchronous MUC write path");
+        }
+#endif
         if (rc != 0) {
             mdg_log(MDG_LOG_ERROR, MDG_SRV_COMPONENT,
                     "muc handling failed");
@@ -3388,7 +3398,6 @@ mdg_server *mdg_server_create(const mdg_config *cfg, xa_db *db,
             mdg_srv_set_err(err, err_cap, "cannot create write gate");
             goto fail;
         }
-        mdg_write_gate_set_global(srv->write_gate, 1);
         mdg_state_owner_set_tick(srv->state_owner, mdg_server_worker_tick,
                                  srv);
         mdg_state_owner_set_tick_ms(srv->state_owner,

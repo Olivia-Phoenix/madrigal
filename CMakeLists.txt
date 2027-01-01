@@ -374,7 +374,17 @@ if(MDG_BUILD_TESTS)
         MDG_BINARY="$<TARGET_FILE:madrigald>"
         MDG_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/certs")
     mdg_enable_warnings(test_mdg_async_writes_it)
-    add_test(NAME mdg_async_writes_it COMMAND test_mdg_async_writes_it)
+    # Split the async-write suite by group so each CTest target stays safely
+    # below the 60 s Windows debug timeout while sharing one executable.
+    add_test(NAME mdg_async_writes_it COMMAND test_mdg_async_writes_it gate)
+    add_test(NAME mdg_async_writes_roster_it
+        COMMAND test_mdg_async_writes_it roster)
+    add_test(NAME mdg_async_writes_message_it
+        COMMAND test_mdg_async_writes_it message)
+    add_test(NAME mdg_async_writes_muc_it
+        COMMAND test_mdg_async_writes_it muc)
+    add_test(NAME mdg_async_writes_keyed_it
+        COMMAND test_mdg_async_writes_it keyed)
 
     add_executable(test_mdg_muc_async_verify_it
         tests/mdg_it_muc_async_verify.c

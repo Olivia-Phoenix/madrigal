@@ -260,11 +260,13 @@ static int check_order(gate_ctx *ctx, const int *expected, size_t count)
     return 1;
 }
 
-static void test_global_gate_blocks_until_write_done(void)
+static void test_keyed_gate_blocks_conflicts_not_unrelated(void)
 {
     fixture f;
     gate_ctx ctx;
     mdg_write_gate *gate;
+    mdg_async_key key_a;
+    mdg_async_key key_b;
     mdg_conn_id close_conn = 0;
     uint64_t token;
     static const int expect[3] = { 1, 2, 3 };
@@ -281,26 +283,32 @@ static void test_global_gate_blocks_until_write_done(void)
         fixture_destroy(&f);
         return;
     }
-    mdg_write_gate_set_global(gate, 1);
+    make_key(&key_a, MDG_ASYNC_KEY_ACCOUNT, "alice@example.test");
+    make_key(&key_b, MDG_ASYNC_KEY_ACCOUNT, "bob@example.test");
     token = fixture_add_write(&f, (mdg_conn_id)0x10,
                               "alice@example.test");
     CHECK(token != 0);
     CHECK(mdg_async_writes_pending(f.async) == 1);
-    CHECK(mdg_write_gate_blocked(gate, NULL, 0) == 1);
+    CHECK(mdg_write_gate_blocked(gate, &key_a, 1) == 1);
+    CHECK(mdg_write_gate_blocked(gate, &key_b, 1) == 0);
 
-    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x101, NULL, 0, 1, 100) ==
+    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x101, &key_a, 1, 1,
+                       100) == 0);
+    CHECK(mdg_write_gate_blocked(gate, &key_b, 1) == 1);
+    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x102, &key_a, 1, 2,
+                       100) == 0);
+    CHECK(enqueue_item(gate, &ctx, MDG_WM_CONN_NONE, &key_a, 1, 3, 100) ==
           0);
-    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x102, NULL, 0, 2, 100) ==
-          0);
-    CHECK(enqueue_item(gate, &ctx, MDG_WM_CONN_NONE, NULL, 0, 3, 100) == 0);
     CHECK(mdg_write_gate_count(gate) == 3);
     mdg_write_gate_replay(gate);
     CHECK(ctx.order_count == 0);
     CHECK(mdg_write_gate_count(gate) == 3);
 
-    /* Expired write still blocks until its completion arrives. */
+    /* Expired write still blocks same-key actions until completion. */
     fixture_expire_poll(&f);
     CHECK(mdg_async_writes_pending(f.async) == 1);
+    CHECK(mdg_write_gate_blocked(gate, &key_a, 1) == 1);
+    CHECK(mdg_async_keys_blocked(f.async, &key_b, 1) == 0);
     mdg_write_gate_replay(gate);
     CHECK(ctx.order_count == 0);
     CHECK(mdg_write_gate_count(gate) == 3);
@@ -318,11 +326,13 @@ static void test_global_gate_blocks_until_write_done(void)
     fixture_destroy(&f);
 }
 
-static void test_expired_write_still_blocks(void)
+static void test_expired_write_still_blocks_same_key(void)
 {
     fixture f;
     gate_ctx ctx;
     mdg_write_gate *gate;
+    mdg_async_key key_a;
+    mdg_async_key key_b;
     uint64_t token;
     static const int expect[1] = { 7 };
 
@@ -338,14 +348,16 @@ static void test_expired_write_still_blocks(void)
         fixture_destroy(&f);
         return;
     }
-    mdg_write_gate_set_global(gate, 1);
+    make_key(&key_a, MDG_ASYNC_KEY_ACCOUNT, "alice@example.test");
+    make_key(&key_b, MDG_ASYNC_KEY_ACCOUNT, "bob@example.test");
     token = fixture_add_write(&f, (mdg_conn_id)0x20, "alice@example.test");
     CHECK(token != 0);
     fixture_expire_poll(&f);
     CHECK(mdg_async_writes_pending(f.async) == 1);
-    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x201, NULL, 0, 7, 64) ==
+    CHECK(mdg_write_gate_blocked(gate, &key_a, 1) == 1);
+    CHECK(mdg_write_gate_blocked(gate, &key_b, 1) == 0);
+    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x201, &key_a, 1, 7, 64) ==
           0);
-    CHECK(mdg_write_gate_blocked(gate, NULL, 0) == 1);
     mdg_write_gate_replay(gate);
     CHECK(ctx.order_count == 0);
     fixture_complete(&f, token);
@@ -381,7 +393,6 @@ static void test_keyed_mode_blocks_only_conflicts(void)
         fixture_destroy(&f);
         return;
     }
-    mdg_write_gate_set_global(gate, 0);
     make_key(&key_a, MDG_ASYNC_KEY_ACCOUNT, "a@example.test");
     make_key(&key_b, MDG_ASYNC_KEY_ACCOUNT, "b@example.test");
     make_key(&key_c, MDG_ASYNC_KEY_ACCOUNT, "c@example.test");
@@ -394,12 +405,14 @@ static void test_keyed_mode_blocks_only_conflicts(void)
     keys[0] = key_a;
     CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x302, keys, 1, 1, 64) == 0);
     keys[0] = key_c;
+    CHECK(mdg_write_gate_blocked(gate, &key_c, 1) == 1);
     CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x303, keys, 1, 3, 64) == 0);
 
     /* B is at the head and unblocked; A blocks the rest (FIFO prefix). */
     mdg_write_gate_replay(gate);
     CHECK(check_order(&ctx, expect_b_only, 1));
     CHECK(mdg_write_gate_count(gate) == 2);
+    CHECK(mdg_write_gate_blocked(gate, &key_c, 1) == 1);
 
     fixture_complete(&f, token);
     mdg_write_gate_replay(gate);
@@ -416,6 +429,7 @@ static void test_overflow_fails_closed(void)
     fixture f;
     gate_ctx ctx;
     mdg_write_gate *gate;
+    mdg_async_key key_a;
     uint64_t token;
     mdg_conn_id close_conn = 0;
     gate_item *rejected;
@@ -433,17 +447,21 @@ static void test_overflow_fails_closed(void)
         fixture_destroy(&f);
         return;
     }
-    mdg_write_gate_set_global(gate, 1);
+    make_key(&key_a, MDG_ASYNC_KEY_ACCOUNT, "a@example.test");
     token = fixture_add_write(&f, (mdg_conn_id)0x40, "a@example.test");
     CHECK(token != 0);
 
-    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0xa1, NULL, 0, 1, 10) == 0);
-    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0xa1, NULL, 0, 2, 10) == 0);
-    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0xb1, NULL, 0, 3, 10) == 0);
-    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0xb1, NULL, 0, 4, 10) == 0);
+    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0xa1, &key_a, 1, 1, 10) ==
+          0);
+    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0xa1, &key_a, 1, 2, 10) ==
+          0);
+    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0xb1, &key_a, 1, 3, 10) ==
+          0);
+    CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0xb1, &key_a, 1, 4, 10) ==
+          0);
     for (i = 0; i < 252; i++) {
-        CHECK(enqueue_item(gate, &ctx, MDG_WM_CONN_NONE, NULL, 0, 100 + i,
-                           10) == 0);
+        CHECK(enqueue_item(gate, &ctx, MDG_WM_CONN_NONE, &key_a, 1,
+                           100 + i, 10) == 0);
     }
     CHECK(mdg_write_gate_count(gate) ==
           MDG_WRITE_GATE_MAX_ACTIONS);
@@ -454,7 +472,7 @@ static void test_overflow_fails_closed(void)
     CHECK(rejected != NULL);
     {
         int rc = mdg_write_gate_defer_conn(
-            gate, (mdg_conn_id)0xb1, NULL, 0, action_cb, &ctx, rejected,
+            gate, (mdg_conn_id)0xb1, &key_a, 1, action_cb, &ctx, rejected,
             action_free, 10);
 
         CHECK(rc != 0);
@@ -483,7 +501,7 @@ static void test_overflow_fails_closed(void)
 
         CHECK(big != NULL);
         CHECK(mdg_write_gate_defer_conn(
-                  gate, (mdg_conn_id)0xc1, NULL, 0, action_cb, &ctx, big,
+                  gate, (mdg_conn_id)0xc1, &key_a, 1, action_cb, &ctx, big,
                   action_free, MDG_WRITE_GATE_MAX_BYTES + 1) != 0);
         action_free(big);
         CHECK(mdg_write_gate_count(gate) == 0);
@@ -515,7 +533,6 @@ static void test_stale_action_skipped(void)
         fixture_destroy(&f);
         return;
     }
-    mdg_write_gate_set_global(gate, 0);
     CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x501, NULL, 0, 1, 16) == 0);
     stale = make_item(&ctx, 2, 0); /* closed/superseded session */
     CHECK(stale != NULL);
@@ -551,7 +568,6 @@ static void test_replay_stops_on_submit(void)
         fixture_destroy(&f);
         return;
     }
-    mdg_write_gate_set_global(gate, 0);
     ctx.stop_id = 1;
     CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x601, NULL, 0, 1, 16) == 0);
     CHECK(enqueue_item(gate, &ctx, (mdg_conn_id)0x602, NULL, 0, 2, 16) == 0);
@@ -874,7 +890,7 @@ static void test_muc_event_keys(void)
     fixture_destroy(&f);
 }
 
-static void test_gate_archive_key_blocks_only_archive_requests(void)
+static void test_keyed_archive_key_blocks_mam_only(void)
 {
     fixture f;
     gate_ctx ctx;
@@ -906,7 +922,6 @@ static void test_gate_archive_key_blocks_only_archive_requests(void)
         fixture_destroy(&f);
         return;
     }
-    mdg_write_gate_set_global(gate, 0);
     make_key(&archive_key, MDG_ASYNC_KEY_ARCHIVE, "");
     make_key(&room_key, MDG_ASYNC_KEY_ROOM, "room@conference.example.test");
     make_key(&account_key, MDG_ASYNC_KEY_ACCOUNT, "alice@example.test");
@@ -975,15 +990,15 @@ int main(void)
         fprintf(stderr, "FAIL: platform I/O init failed\n");
         return 1;
     }
-    test_global_gate_blocks_until_write_done();
-    test_expired_write_still_blocks();
+    test_keyed_gate_blocks_conflicts_not_unrelated();
+    test_expired_write_still_blocks_same_key();
     test_keyed_mode_blocks_only_conflicts();
     test_overflow_fails_closed();
     test_stale_action_skipped();
     test_replay_stops_on_submit();
     test_key_extraction();
     test_muc_event_keys();
-    test_gate_archive_key_blocks_only_archive_requests();
+    test_keyed_archive_key_blocks_mam_only();
     xp_io_global_cleanup();
     if (g_failures) {
         fprintf(stderr, "mdg_unit_write_gate: %d failure(s)\n", g_failures);

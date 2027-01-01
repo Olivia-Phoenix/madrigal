@@ -1,8 +1,13 @@
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
 #include "mdg_settings.h"
 #include "mdg_stanza.h"
 #include "mdg_test_client.h"
 #include "mdg_test_support.h"
 #include "mdg_test_template.h"
+#include "mdg_thread.h"
 #include "sqlite3.h"
 #include "xmpp_auth_sqlite.h"
 #include "xmpp_i18n.h"
@@ -30,6 +35,45 @@ static char g_cfg[MDG_TEST_PATH_MAX];
 static char g_db[MDG_TEST_PATH_MAX];
 static char g_madrigal_db[MDG_TEST_PATH_MAX];
 static char g_log[MDG_TEST_PATH_MAX];
+static char g_gate[MDG_TEST_PATH_MAX];
+
+static void set_env(const char *name, const char *value)
+{
+#ifdef _WIN32
+    (void)_putenv_s(name, value ? value : "");
+#else
+    if (value)
+        setenv(name, value, 1);
+    else
+        unsetenv(name);
+#endif
+}
+
+static int file_exists(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+
+    if (!f)
+        return 0;
+    fclose(f);
+    return 1;
+}
+
+static int wait_file_pump(mdg_tc *tc, const char *path, int timeout_ms)
+{
+    uint64_t deadline = xp_io_now_ms(NULL) + (uint64_t)timeout_ms;
+
+    for (;;) {
+        if (file_exists(path))
+            return 1;
+        if (xp_io_now_ms(NULL) >= deadline)
+            return 0;
+        if (tc)
+            (void)mdg_tc_pump(tc, 1);
+        else
+            mdg_thread_sleep_ms(1);
+    }
+}
 
 static int seed_accounts(xa_db *db, void *ctx)
 {
@@ -420,7 +464,23 @@ int main(void)
         xp_io_global_cleanup();
         return 1;
     }
+    if (mdg_test_path_join(g_gate, sizeof g_gate, g_dir, "stress_gate") !=
+        0) {
+        fprintf(stderr, "FAIL: gate path failed\n");
+        xp_io_global_cleanup();
+        return 1;
+    }
+    {
+        char release_path[MDG_TEST_PATH_MAX + 16];
+
+        snprintf(release_path, sizeof release_path, "%s.release", g_gate);
+        CHECK(mdg_test_write_file(release_path, "1") == 0);
+    }
+    set_env("MDG_TEST_ASYNC_GATE", g_gate);
+    set_env("MDG_TEST_ASYNC_GATE_OP", "muc_archive");
     CHECK(mdg_test_spawn_bg(argv, g_log, &child) == 0);
+    set_env("MDG_TEST_ASYNC_GATE", NULL);
+    set_env("MDG_TEST_ASYNC_GATE_OP", NULL);
     if (mdg_test_wait_log(g_log, "listening on 127.0.0.1:", 10000) != 1) {
         fprintf(stderr, "FAIL: server did not listen\n");
         g_failures++;
@@ -658,6 +718,106 @@ int main(void)
         CHECK(!mdg_tc_had_error(clients[3]));
         CHECK(db_muc_stress_count(0) == 2);
         CHECK(db_muc_stress_count(1) >= 8);
+
+        /* Keyed gate under workers=3 using two fresh persistent rooms: while
+         * a room-A archive write is held, a room-B RAM-only groupchat dispatch
+         * proceeds independently; then two connections' room-A bodies queue
+         * FIFO and deliver in order. */
+        {
+            const char *krooms[2] = {
+                "keyedrooma@conference.example.test",
+                "keyedroomb@conference.example.test"
+            };
+            char reached[MDG_TEST_PATH_MAX + 16];
+            char release[MDG_TEST_PATH_MAX + 16];
+            char kxml[2048];
+            sp_node *s;
+
+            snprintf(reached, sizeof reached, "%s.reached", g_gate);
+            snprintf(release, sizeof release, "%s.release", g_gate);
+
+            for (r = 0; r < 2; r++) {
+                int ci = 4 + r;
+
+                snprintf(kxml, sizeof kxml,
+                         "<presence id='kj%d' to='%s/n1'>"
+                         "<x xmlns='http://jabber.org/protocol/muc'/>"
+                         "</presence>", r, krooms[r]);
+                CHECK(send_xml(clients[ci], kxml) == 0);
+                drain_briefly(clients[ci], 80);
+                snprintf(kxml, sizeof kxml,
+                         "<iq type='set' id='kact%d' to='%s'>"
+                         "<query xmlns='http://jabber.org/protocol/muc#owner'>"
+                         "<x xmlns='jabber:x:data' type='submit'>%s</x>"
+                         "</query></iq>", r, krooms[r], act_fields);
+                CHECK(send_xml(clients[ci], kxml) == 0);
+                snprintf(kxml, sizeof kxml, "kact%d", r);
+                expect_iq_id(clients[ci], kxml);
+            }
+            drain_briefly(clients[4], 80);
+            drain_briefly(clients[5], 80);
+
+            remove(reached);
+            remove(release);
+            snprintf(kxml, sizeof kxml,
+                     "<message type='groupchat' id='khold1' to='%s'>"
+                     "<body>keyed-hold</body></message>", krooms[0]);
+            CHECK(send_xml(clients[4], kxml) == 0);
+            CHECK(wait_file_pump(clients[4], reached, 3000) == 1);
+
+            snprintf(kxml, sizeof kxml,
+                     "<message type='groupchat' id='kindep' to='%s'/>",
+                     krooms[1]);
+            CHECK(send_xml(clients[5], kxml) == 0);
+            s = collect_matching(clients[5], 2000, match_message_id,
+                                 "kindep", 50);
+            CHECK(s != NULL);
+            mdg_tc_stanza_free(s);
+
+            CHECK(mdg_test_write_file(release, "1") == 0);
+            s = collect_matching(clients[4], 3000, match_message_id,
+                                 "khold1", 50);
+            CHECK(s != NULL);
+            mdg_tc_stanza_free(s);
+
+            /* Join user5 to room A, then verify two-connection FIFO. */
+            snprintf(kxml, sizeof kxml,
+                     "<presence id='kjoin5' to='%s/n5'>"
+                     "<x xmlns='http://jabber.org/protocol/muc'/>"
+                     "</presence>", krooms[0]);
+            CHECK(send_xml(clients[5], kxml) == 0);
+            mdg_thread_sleep_ms(100);
+            drain_briefly(clients[4], 80);
+            drain_briefly(clients[5], 80);
+            remove(reached);
+            remove(release);
+
+            snprintf(kxml, sizeof kxml,
+                     "<message type='groupchat' id='kfifo1' to='%s'>"
+                     "<body>keyed-first</body></message>", krooms[0]);
+            CHECK(send_xml(clients[4], kxml) == 0);
+            CHECK(wait_file_pump(clients[4], reached, 3000) == 1);
+            snprintf(kxml, sizeof kxml,
+                     "<message type='groupchat' id='kfifo2' to='%s'>"
+                     "<body>keyed-second</body></message>", krooms[0]);
+            CHECK(send_xml(clients[5], kxml) == 0);
+            drain_briefly(clients[4], 120);
+
+            CHECK(mdg_test_write_file(release, "1") == 0);
+            for (i = 4; i <= 5; i++) {
+                static const char *const order_ids[2] = {
+                    "kfifo1", "kfifo2"
+                };
+                size_t oi;
+
+                for (oi = 0; oi < 2; oi++) {
+                    s = collect_matching(clients[i], 5000, match_message_id,
+                                         order_ids[oi], 50);
+                    CHECK(s != NULL);
+                    mdg_tc_stanza_free(s);
+                }
+            }
+        }
     }
 
 close_clients:

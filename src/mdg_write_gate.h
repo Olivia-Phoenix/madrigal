@@ -12,21 +12,17 @@
 #include <stdint.h>
 
 /*
- * State-owner write-ordering gate (Phase 4.3 Task 2).
+ * State-owner write-ordering gate (Phase 4.3 Task 2/8).
  *
- * While any async WRITE pending entry exists (including expired entries whose
- * completion has not arrived), transitional global mode defers new
- * state-owner worker actions into a bounded FIFO instead of dispatching them.
- * Completions/timeouts are still polled; once no write is pending, replay
- * executes queued actions in FIFO-prefix order (stopping immediately after an
- * action submits a new write, and stopping at an action whose keys/target
- * conditions are blocked in keyed mode). The gate stores action ownership and
- * releases it via free_action on replay, conn drop or destroy.
- *
- * Keyed-mode foundation: actions carry normalized account/room keys; an action
- * is released only when the head's keys are not blocked by any pending write
- * (mdg_async_keys_blocked). In transitional global mode every pending write
- * blocks all new actions regardless of keys.
+ * Actions carry normalized account/room/archive keys. While no action is
+ * queued, an incoming action whose keys are not blocked by any pending WRITE
+ * (including expired entries whose completion has not arrived) dispatches
+ * immediately, so unrelated keys proceed independently. Once an action is
+ * queued, every later action is deferred (FIFO-prefix semantics), and replay
+ * executes queued actions strictly in FIFO-prefix order: it stops at the first
+ * head whose keys are blocked and immediately after an action submits a new
+ * write. The gate stores action ownership and releases it via free_action on
+ * replay, conn drop or destroy.
  *
  * Queue bound: MDG_WRITE_GATE_MAX_ACTIONS actions / MDG_WRITE_GATE_MAX_BYTES
  * bytes. Overflow fails closed: defer_conn returns nonzero (caller keeps the
@@ -63,23 +59,16 @@ int mdg_write_gate_defer_conn(mdg_write_gate *g, mdg_conn_id conn,
                               mdg_gate_action_fn fn, void *ctx, void *action,
                               void (*free_action)(void *), size_t bytes);
 
-/* Replays FIFO-prefix while the head is unblocked (global: no pending writes;
- * keyed: mdg_async_keys_blocked false for the head's keys). Stops after an
- * action submits a new write (callback returns nonzero or pending write count
- * increases). */
+/* Replays FIFO-prefix while the head is unblocked (mdg_async_keys_blocked
+ * false for the head's keys). Stops after an action submits a new write
+ * (callback returns nonzero or pending write count increases). */
 void mdg_write_gate_replay(mdg_write_gate *g);
 
-/* Global transitional mode on/off. Server worker mode enables it for Tasks
- * 2-7; direct mode never creates a gate. */
-void mdg_write_gate_set_global(mdg_write_gate *g, int global);
-
 /* True when a new action must be deferred: the gate queue is non-empty, or
- * global mode has pending writes, or keyed mode has blocked keys. */
+ * the action's keys intersect a pending write. Direct mode never creates a
+ * gate. */
 int mdg_write_gate_blocked(const mdg_write_gate *g,
                            const mdg_async_key *keys, size_t key_count);
-
-/* Convenience read used by server dispatch/tick. */
-int mdg_write_gate_writes_pending(const mdg_write_gate *g);
 
 /* Drops all queued actions attributed to conn (free_action called). */
 void mdg_write_gate_drop_conn(mdg_write_gate *g, mdg_conn_id conn);
