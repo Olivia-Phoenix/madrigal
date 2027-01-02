@@ -7,12 +7,17 @@ preferences, core MUC and XEP-0030 service discovery
 (`madrigald`, library target `madrigal_core`, C prefix `mdg_`), built on
 `XmppConnection`, `xmpp-auth`,
 `xmpp-platform` (including its `xp_io` proactor), `xmpp-i18n`, `xmpp-sqlite`,
-`xmpp-crypto`, `xmpp-persistence`, `op_hashtable`, `StanzaParser` and
-`StanzaGenerator`. License: MIT + NO CLAUDE (MITNC-1.0).
+`xmpp-crypto`, `xmpp-persistence`, `regionq`, `op_hashtable`, `StanzaParser`
+and `StanzaGenerator`. License: MIT + NO CLAUDE (MITNC-1.0).
 
 ## Scope of the current build
 
-- c2s only, single configured domain, one event-loop thread.
+- c2s only, single configured domain. By default (`workers = 1`) the server
+  runs on one event-loop thread; `workers = 2..64` enables the optional worker
+  pool: an acceptor thread hands connections to worker threads with their own
+  I/O loops, while one state-owner thread owns sessions, presence, MUC,
+  registry and persistence writes (which run asynchronously on a dedicated
+  writer thread). `workers` defaults to `1`.
 - Dual-stack (IPv4 + IPv6) listeners with STARTTLS required; PLAIN and EXTERNAL
   are disabled; SCRAM-SHA-256 and SCRAM-SHA-1 (plus their channel-bound `-PLUS`
   variants, mapped to the same verifiers and verified by `XmppConnection`)
@@ -65,7 +70,8 @@ Out of scope for now: pre-approval (the `approved` attribute and RFC 6121
 §3.4), offline presence storage, roster versioning (XEP-0237),
 message carbons/receipts, S2S/federation, self-registration, in-band commands,
 stream-management resumption, EXTERNAL/mTLS, virtual hosting, io_uring/IOCP
-proactor backends, worker pools, packaging and a command-line client. Live
+proactor backends, sharded multi-worker application state, packaging and a
+command-line client. Live
 presence state is RAM-only; the
 roster store persists `subscription`/`ask` and pending-subscription state, and
 the message store persists delivered and pending offline archive rows. See the
@@ -84,13 +90,14 @@ and the messaging design
 
 Siblings required next to this repository: `XmppConnection`, `xmpp-auth`,
 `xmpp-platform`, `xmpp-i18n`, `xmpp-sqlite`, `xmpp-crypto`, `xmpp-persistence`,
-`op_hashtable`, `StanzaParser` and `StanzaGenerator`. They are added as
-subprojects through the cache variables `XMPP_CONNECTION_DIR`, `XMPP_AUTH_DIR`,
-`XMPP_PLATFORM_DIR`, `XMPP_PERSISTENCE_DIR`, `XMPP_I18N_DIR`, `XMPP_CRYPTO_DIR`,
-`XMPP_SQLITE_DIR` and `OP_HASHTABLE_DIR` (defaults `../XmppConnection`,
-`../xmpp-auth`, `../xmpp-platform`, `../xmpp-persistence`, `../xmpp-i18n`,
-`../xmpp-crypto`, `../xmpp-sqlite`, `../op_hashtable`); the nested test suites
-are disabled. The shared pinned dependency prefix (mbedTLS 3.6.4 +
+`regionq`, `op_hashtable`, `StanzaParser` and `StanzaGenerator`. They are added
+as subprojects through the cache variables `XMPP_CONNECTION_DIR`,
+`XMPP_AUTH_DIR`, `XMPP_PLATFORM_DIR`, `XMPP_PERSISTENCE_DIR`, `XMPP_I18N_DIR`,
+`XMPP_CRYPTO_DIR`, `XMPP_SQLITE_DIR`, `XMPP_REGIONQ_DIR` and
+`OP_HASHTABLE_DIR` (defaults `../XmppConnection`, `../xmpp-auth`,
+`../xmpp-platform`, `../xmpp-persistence`, `../xmpp-i18n`, `../xmpp-crypto`,
+`../xmpp-sqlite`, `../regionq`, `../op_hashtable`); the nested test suites are
+disabled. The shared pinned dependency prefix (mbedTLS 3.6.4 +
 Expat 2.7.1) is provisioned once with:
 
 ```bash
@@ -126,7 +133,7 @@ cmake --preset win-debug; cmake --build --preset win-debug; ctest --preset win-d
 
 The whole workspace matrix is run with `../xmpp-build/scripts/run-tests.sh`
 (Linux) or `../xmpp-build/scripts/run-tests.ps1` (Windows); `madrigal` is the
-last runner item. The twenty-one CTest targets are:
+last runner item. The original CTest targets are:
 
 | Test | Kind |
 | --- | --- |
@@ -151,6 +158,23 @@ last runner item. The twenty-one CTest targets are:
 | `mdg_mam_it` | integration: MAM queries, preferences and archive decisions over loopback and restart |
 | `mdg_muc_it` | integration: MUC rooms, configuration, groupchat, moderation and room MAM over loopback |
 | `mdg_disco_it` | integration: server/account/MUC service/room service discovery, room list, locked rooms and restart persistence over loopback |
+
+The full suite has 47 CTest targets in `linux-debug`: the targets above plus
+`mdg_regionq_link`, `mdg_worker_msg`, `mdg_delivery`, `mdg_worker`,
+`mdg_workers_it`, `mdg_worker_sweep_it`, `mdg_async`, `mdg_async_it`,
+`mdg_write_gate`, the split async-write integration groups
+(`mdg_async_writes_it`, `mdg_async_writes_roster_it`,
+`mdg_async_writes_message_it`, `mdg_async_writes_muc_it`,
+`mdg_async_writes_keyed_it`), `mdg_muc_async_verify_it`,
+`mdg_workers_stress_it`, and ten mailbox-mode duplicates of the existing
+integration tests (`mdg_cli_it_mailbox`, `mdg_server_it_mailbox`,
+`mdg_routing_it_mailbox`, `mdg_routing_it_mailbox1w`,
+`mdg_roster_it_mailbox`, `mdg_presence_it_mailbox`, `mdg_message_it_mailbox`,
+`mdg_mam_it_mailbox`, `mdg_muc_it_mailbox`, `mdg_disco_it_mailbox`). The
+worker/async tests cover protocol/codec bounds, the keyed write-ordering gate,
+per-handler rollback/commit-before-emit/timeout/detach behavior, MUC async
+configuration/archive/sweep/session-end paths, sync-write tripwires and
+multi-worker stress.
 
 Focused run example: `ctest --preset linux-debug -R '^mdg_router$'`. The
 integration tests spawn the built `madrigald` on loopback with temporary auth
@@ -178,9 +202,11 @@ per-connection memory plus server CPU reporting (Linux `/proc/<pid>/status`
 and `/proc/<pid>/stat`); `--workers N` runs N separate worker processes, each
 with its own client loop, for concurrent login batches and independent
 presence-fan-out broadcasters so server-side ceilings are not masked by one
-client process; `--db-sync full|normal` selects the benchmark server's
-`madrigal_db` sync mode, and `--help` lists its iteration, client, batch, pair,
-worker, payload and window knobs. On GCC/Clang builds it additionally builds
+client process; `--server-workers N` selects the benchmark server's worker
+count (default 1), `--muc-iters N` runs the MUC groupchat/config workload, and
+`--db-sync full|normal` selects the benchmark server's `madrigal_db` sync mode;
+`--help` lists its iteration, client, batch, pair, worker, payload and window
+knobs. On GCC/Clang builds it additionally builds
 `bench_recipient_list` and `bench_directed_list` for the presence
 recipient-list and directed target-list helpers and `bench_out` for the
 `mdg_out` append list (`--target-ms` is the only option for these three).
@@ -206,6 +232,8 @@ auth_db = auth.db
 madrigal_db = madrigal.db
 db_sync = full
 log_level = info
+workers = 1
+# muc_domain = conference.example.test
 ```
 
 | Key | Required | Description |
@@ -219,6 +247,8 @@ log_level = info
 | `auth_db` | yes | `xmpp-auth` SQLite database path (created if missing). |
 | `madrigal_db` | server: yes | `xmpp-persistence` SQLite database path for durable server state (roster store, message archive, MAM preferences and pending offline queue, schema v5; created if missing). Required for `run`; optional for CLI subcommands but validated if present. |
 | `db_sync` | no | SQLite `synchronous` mode for `madrigal_db`: `full` (default; commits fsync and survive power loss) or `normal` (WAL `synchronous=NORMAL`; faster archived-message commits, survives application crashes, but recent commits can be lost on power loss or OS crash). |
+| `muc_domain` | no | Canonical domain for MUC service; must differ from `domain`. Absent disables MUC. |
+| `workers` | no | `1` (default) runs the direct single-thread loop. `2..64` enables the worker pool with an acceptor, worker I/O loops, one state-owner thread and asynchronous persistence writes. Invalid/out-of-range values are rejected. |
 | `log_level` | no | `error`, `warn`, `info` (default) or `debug`. |
 
 The CLI subcommands (`bootstrap`, `account add`, `account password`) parse and
@@ -687,5 +717,5 @@ MAM preferences and service discovery design
 [`../Research/2026-12-29-madrigal-mam-prefs-disco-design.md`](../Research/2026-12-29-madrigal-mam-prefs-disco-design.md)
 (plan: [`../Research/2026-12-29-madrigal-mam-prefs-disco-plan.md`](../Research/2026-12-29-madrigal-mam-prefs-disco-plan.md)).
 Later slices cover S2S, virtual hosting,
-worker pool, io_uring/IOCP proactor backends, packaging, policy enforcement,
-pre-approval, offline presence and more.
+sharding worker state, io_uring/IOCP proactor backends, packaging, policy
+enforcement, pre-approval, offline presence and more.
